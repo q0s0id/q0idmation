@@ -207,11 +207,15 @@ pub fn transcode_mp4_to_q0v(path: &Path) -> Result<Vec<u8>, String> {
         if frame_paths.is_empty() {
             return Err("mp4 contained no video frames".to_string());
         }
+        let fps = rounded_fps(fps_num, fps_den)?;
+        let timeline_frames = u32::try_from(frame_paths.len())
+            .map_err(|_| "mp4 contains too many frames for q0v".to_string())?;
         let spec = Q0vSpec {
             width,
             height,
-            fps_num,
-            fps_den,
+            fps,
+            timeline_frames,
+            video: true,
             audio: false,
             audio_sample_rate: 0,
             audio_channels: 0,
@@ -396,7 +400,7 @@ fn unpack_ratio(value: u64) -> (u32, u32) {
     ((value >> 32) as u32, value as u32)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, all(unix, not(target_os = "android"))))]
 fn rounded_fps(numerator: u32, denominator: u32) -> Result<u32, String> {
     if numerator == 0 || denominator == 0 {
         return Err("decoded mp4 frame rate is invalid".to_string());

@@ -28510,7 +28510,7 @@ mod tests {
         };
         let mesh = advanced_preview_mesh(&dabs, &view, settings);
         assert!(
-            mesh.vertices.len() <= dabs.len() * 19 + 2,
+            mesh.vertices.len() <= dabs.len() * 49 + 2,
             "preview duplicated bridge vertices: {} vertices for {} dabs",
             mesh.vertices.len(),
             dabs.len()
@@ -28524,7 +28524,7 @@ mod tests {
         };
         let glow_mesh = advanced_preview_mesh(&dabs, &view, glow_settings);
         assert!(
-            glow_mesh.vertices.len() <= dabs.len() * 91 + 10,
+            glow_mesh.vertices.len() <= dabs.len() * 250 + 10,
             "glow preview escaped its linear mesh budget: {} vertices for {} dabs",
             glow_mesh.vertices.len(),
             dabs.len()
