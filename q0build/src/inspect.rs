@@ -9,6 +9,7 @@ use crate::runtimes::Target;
 
 pub struct ProjectReport {
     pub name: String,
+    pub format: String,
     pub file_bytes: u64,
     pub stage: (u16, u16),
     pub fps: u16,
@@ -17,6 +18,7 @@ pub struct ProjectReport {
     pub scenes: Vec<String>,
     pub symbols: usize,
     pub layers: usize,
+    pub raster_layers: usize,
     pub longest_timeline: u16,
     pub placements: usize,
     pub scripts: usize,
@@ -42,23 +44,96 @@ fn asset_weight(asset: &Asset) -> (&'static str, u64) {
         ),
         Asset::Q0v(video) => ("video", video.bytes.len() as u64),
         Asset::Rig(_) => ("rig", 256),
-        Asset::Model(_) => ("3D model", 4096),
+        Asset::Model(model) => (
+            "3D model",
+            q0s_format::three::wire::model_to_bytes(&model.data)
+                .map_or(4096, |bytes| bytes.len() as u64),
+        ),
+        Asset::Raster(raster) => (
+            "raster",
+            (raster.tiles.len() * q0s_format::pixels::TILE_BYTES) as u64,
+        ),
     }
 }
 
-pub fn load_project(path: &Path) -> Result<(ProjectV2, u64), String> {
-    let bytes = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    let project = q0s_format::v2::parse(&bytes).map_err(|error| {
-        if bytes.starts_with(b"Q0S\0") || bytes.starts_with(b"Q1S\0") {
-            "an older q0s format: it plays and packs as it is; open and save it in q0editor to see its details here and to re-pack it".to_string()
-        } else {
-            format!("{} is not a q0s movie ({error})", path.display())
+/// Human-readable description of a `.q0s`/`.q1s` container and its body version.
+pub fn format_label(bytes: &[u8]) -> String {
+    let version = bytes
+        .get(4..6)
+        .map(|raw| u16::from_le_bytes([raw[0], raw[1]]))
+        .unwrap_or(0);
+    if bytes.starts_with(b"Q0S\0") {
+        if version == q0s_format::q0s_v2::Q0S_VERSION_PACKED {
+            if let Some(body) = bytes
+                .get(6..8)
+                .map(|raw| u16::from_le_bytes([raw[0], raw[1]]))
+            {
+                return format!("q0s v{version} (packed, body v{body})");
+            }
+            return format!("q0s v{version} (packed)");
         }
-    })?;
-    Ok((project, bytes.len() as u64))
+        return format!("q0s v{version}");
+    }
+    if bytes.starts_with(b"Q1S\0") {
+        if version == q0s_format::v2::Q1S_CONTAINER_PACKED {
+            if let Some(body) = bytes
+                .get(6..8)
+                .map(|raw| u16::from_le_bytes([raw[0], raw[1]]))
+            {
+                return format!("q1s v{body} (packed)");
+            }
+            return format!("q1s v{version} (packed)");
+        }
+        return format!("q1s v{version}");
+    }
+    if bytes.starts_with(b"Q0V\0") {
+        return "q0v media".to_string();
+    }
+    "unknown".to_string()
 }
 
-pub fn project_report(project: &ProjectV2, file_bytes: u64) -> ProjectReport {
+/// Parses a modern `.q0s` (v2..v42 packed, body up to v51) or `.q1s`
+/// (v2..v51 / v900 packed) into a `ProjectV2`.
+pub fn parse_project_bytes(bytes: &[u8]) -> Result<ProjectV2, String> {
+    if bytes.starts_with(b"Q0S\0") {
+        if q0s_format::is_q0s_v2(bytes) {
+            return q0s_format::parse_q0s_v2(bytes)
+                .map_err(|error| format!("could not read q0s movie ({error})"));
+        }
+        if bytes.get(4..6) == Some(&1_u16.to_le_bytes()) {
+            return Err(
+                "legacy q0s v1 bitmap movie: it plays and packs as it is; open and save it in q0editor to see its details here and to re-pack it"
+                    .to_string(),
+            );
+        }
+        let version = bytes
+            .get(4..6)
+            .map(|raw| u16::from_le_bytes([raw[0], raw[1]]))
+            .unwrap_or(0);
+        return Err(format!("unsupported q0s version v{version}"));
+    }
+    if bytes.starts_with(b"Q1S\0") {
+        if bytes.get(4..6) == Some(&1_u16.to_le_bytes()) {
+            return Err(
+                "legacy q1s v1 project: it converts and packs as it is; open and save it in q0editor to see its details here"
+                    .to_string(),
+            );
+        }
+        return q0s_format::v2::parse(bytes)
+            .map_err(|error| format!("could not read q1s project ({error})"));
+    }
+    Err("not a q0s or q1s movie".to_string())
+}
+
+pub fn load_project(path: &Path) -> Result<(ProjectV2, u64, String), String> {
+    let bytes = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let format = format_label(&bytes);
+    let project =
+        parse_project_bytes(&bytes).map_err(|error| format!("{}: {error}", path.display()))?;
+    Ok((project, bytes.len() as u64, format))
+}
+
+pub fn project_report(project: &ProjectV2, file_bytes: u64, format: String) -> ProjectReport {
     let mut by_kind: Vec<(&'static str, usize, u64)> = Vec::new();
     let mut largest: Vec<(String, &'static str, u64)> = Vec::new();
     for asset in &project.assets {
@@ -89,8 +164,14 @@ pub fn project_report(project: &ProjectV2, file_bytes: u64) -> ProjectReport {
         scripts += 1;
         script_lines += source.1.lines().count();
     }
+    let raster_layers = project
+        .layer_metadata
+        .values()
+        .filter(|meta| meta.raster)
+        .count();
     ProjectReport {
         name: project.meta.name.clone(),
+        format,
         file_bytes,
         stage: (project.meta.stage_width, project.meta.stage_height),
         fps: project.meta.fps,
@@ -105,6 +186,7 @@ pub fn project_report(project: &ProjectV2, file_bytes: u64) -> ProjectReport {
             .collect(),
         symbols: project.q0rgs.len(),
         layers: project.q0rgs.iter().map(|q0rg| q0rg.layers.len()).sum(),
+        raster_layers,
         longest_timeline: project
             .q0rgs
             .iter()
@@ -161,6 +243,22 @@ pub fn script_sources(project: &ProjectV2) -> Vec<(String, String)> {
                     ),
                     script.source.clone(),
                 )
+            }),
+    );
+    sources.extend(
+        project
+            .runtime
+            .project_graph
+            .nodes
+            .iter()
+            .filter(|node| node.kind == q0s_format::v2::ProjectDependencyKind::Q0lang)
+            .filter_map(|node| match &node.source {
+                q0s_format::v2::ProjectDependencySource::Embedded(bytes) => {
+                    let source = String::from_utf8(bytes.clone()).ok()?;
+                    (!source.trim().is_empty())
+                        .then(|| (format!("{} (embedded q0lang)", node.alias), source))
+                }
+                q0s_format::v2::ProjectDependencySource::External(_) => None,
             }),
     );
     sources
@@ -268,5 +366,110 @@ mod tests {
         assert!(issues[0].place.contains("Stage"));
         project.q0rgs[0].script = "x = 1\n".into();
         assert!(check_scripts(&project).1.is_empty());
+    }
+
+    #[test]
+    fn inspector_reads_latest_v51_packed_q0s_and_q1s_and_embedded_scripts() {
+        let mut raster = q0s_format::pixels::RasterAsset::new(5);
+        raster.put(
+            q0s_format::pixels::PixelRect::new(0, 0, 8, 8),
+            &vec![255; 8 * 8 * 4],
+        );
+        let mut project = q0s_format::v2::ProjectV2 {
+            meta: q0s_format::v2::ProjectMeta {
+                name: "Latest".into(),
+                fps: 30,
+                stage_width: 640,
+                stage_height: 360,
+                background_color: q0s_format::v2::Rgba {
+                    r: 12,
+                    g: 34,
+                    b: 56,
+                    a: 255,
+                },
+                entry_q0rg_id: 1,
+            },
+            assets: vec![Asset::Raster(raster)],
+            asset_names: Default::default(),
+            asset_appearances: Default::default(),
+            layer_metadata: [(
+                q0s_format::v2::LayerKey::new(1, 1),
+                q0s_format::v2::LayerMetadata {
+                    raster: true,
+                    fx: q0s_format::v2::LayerFx {
+                        outline: Some(q0s_format::v2::Outline2d {
+                            width: 2.0,
+                            color: q0s_format::v2::Rgba {
+                                r: 0,
+                                g: 0,
+                                b: 0,
+                                a: 255,
+                            },
+                        }),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+            audio_clips: Vec::new(),
+            runtime: Default::default(),
+            q0rgs: vec![q0s_format::v2::Q0rg {
+                q0rg_id: 1,
+                name: "Stage".into(),
+                frame_count: 1,
+                script: String::new(),
+                layers: vec![q0s_format::v2::Layer {
+                    layer_id: 1,
+                    timeline_frame_count: None,
+                    name: "Raster".into(),
+                    explicit_keyframes: vec![0],
+                    placements: vec![q0s_format::v2::Placement {
+                        pivot: None,
+                        instance_id: 1,
+                        frame: 0,
+                        target: q0s_format::v2::Target::Asset(5),
+                        transform: q0s_format::v2::Transform2D::IDENTITY,
+                        tween: q0s_format::v2::Tween::None,
+                        fx: q0s_format::v2::PlacementFx {
+                            outline: Some(q0s_format::v2::Outline2d {
+                                width: 1.5,
+                                color: q0s_format::v2::Rgba {
+                                    r: 255,
+                                    g: 0,
+                                    b: 0,
+                                    a: 255,
+                                },
+                            }),
+                            ..Default::default()
+                        },
+                    }],
+                }],
+            }],
+        };
+        project
+            .runtime
+            .project_graph
+            .nodes
+            .push(q0s_format::v2::ProjectDependencyNode {
+                node_id: 1,
+                parent_node_id: None,
+                alias: "startup".into(),
+                kind: q0s_format::v2::ProjectDependencyKind::Q0lang,
+                source: q0s_format::v2::ProjectDependencySource::Embedded(b"x = 1\n".to_vec()),
+            });
+
+        let q0s = q0s_format::write_q0s_v2(&project).expect("write q0s v42");
+        assert!(format_label(&q0s).contains("body v51"));
+        let parsed_q0s = parse_project_bytes(&q0s).expect("parse q0s v42");
+        let report = project_report(&parsed_q0s, q0s.len() as u64, format_label(&q0s));
+        assert_eq!(report.raster_layers, 1);
+        assert_eq!(report.scripts, 1);
+
+        let q1s = q0s_format::v2::write_packed(&project).expect("write q1s v900");
+        assert!(format_label(&q1s).contains("v51 (packed)"));
+        let parsed_q1s = parse_project_bytes(&q1s).expect("parse q1s v900");
+        assert_eq!(check_scripts(&parsed_q1s).0, 1);
     }
 }

@@ -36,6 +36,7 @@ impl SaveFile {
 
     /// A movie opened in the player keeps its saves under the player's data,
     /// named after the file.
+    #[cfg(feature = "native-ui")]
     pub fn for_movie(movie: &Path) -> Option<Self> {
         let folder = super::settings::Settings::path()?.parent()?.join("saves");
         let stem = movie.file_stem()?.to_string_lossy();
@@ -402,6 +403,15 @@ struct InstanceLock {
     _mutex: isize,
     #[cfg(not(windows))]
     _file: File,
+    #[cfg(not(windows))]
+    path: PathBuf,
+}
+
+#[cfg(not(windows))]
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 impl InstanceLock {
@@ -424,16 +434,26 @@ impl InstanceLock {
         }
         #[cfg(not(windows))]
         {
-            // Creating the file fails while another copy holds it; a copy
-            // that crashed leaves it behind, so stale files older than the
-            // last boot would need clearing by hand.
+            use std::io::Write as _;
+
             let path = std::env::temp_dir().join(format!("q0qir-{app_id}.lock"));
-            let file = OpenOptions::new()
+            // If a previous copy crashed and left a lock file behind, clear it
+            // when its PID is no longer alive on Linux.
+            #[cfg(target_os = "linux")]
+            if let Ok(contents) = std::fs::read_to_string(&path) {
+                if let Ok(pid) = contents.trim().parse::<u32>() {
+                    if pid != 0 && !Path::new(&format!("/proc/{pid}")).exists() {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                }
+            }
+            let mut file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&path)
                 .ok()?;
-            Some(Self { _file: file })
+            let _ = write!(file, "{}", std::process::id());
+            Some(Self { _file: file, path })
         }
     }
 }

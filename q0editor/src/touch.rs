@@ -57,6 +57,15 @@ impl TouchLayout {
             drawer
         };
     }
+
+    pub(crate) fn on_audio_placed(&mut self) {
+        self.drawer = Drawer::Closed;
+        self.timeline_open = true;
+    }
+
+    pub(crate) fn on_stage_item_placed(&mut self) {
+        self.drawer = Drawer::Closed;
+    }
 }
 
 /// The one bar across the top: menus, documents, undo and the panel toggles.
@@ -414,6 +423,15 @@ fn latch(ui: &mut Ui, on: &mut bool, label: &str, hint: &str) {
 }
 
 fn timeline(app: &mut EditorApp, ctx: &Context) {
+    // Dragging an audio asset out of the Library drawer needs a visible
+    // timeline target even when the timeline was folded to the transport bar.
+    if !app.touch.timeline_open
+        && egui::DragAndDrop::payload::<crate::state::LibraryDragPayload>(ctx).is_some_and(
+            |payload| crate::panels::library::library_drag_item_is_audio_only(app, *payload),
+        )
+    {
+        app.touch.timeline_open = true;
+    }
     if app.touch.timeline_open {
         let screen = ctx.screen_rect().height();
         egui::TopBottomPanel::bottom("touch_timeline")

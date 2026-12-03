@@ -10,6 +10,7 @@ pub mod parenting;
 pub mod parser;
 pub mod particles;
 pub mod physics;
+pub mod pixels;
 pub mod q0lang;
 pub mod q0s_v2;
 pub mod q0s_writer;
@@ -27,7 +28,8 @@ pub use migrate::migrate_v1_to_v2;
 pub use model::{Background, Bitmap, Header, Movie, Placement, MAGIC, SUPPORTED_VERSION};
 pub use parser::parse_q0s;
 pub use q0s_v2::{
-    is_q0s_v2, parse_q0s_v2, write_q0s_v2, Q0S_V2_MAGIC, Q0S_V2_VERSION, Q0S_VERSION_CURRENT,
+    is_q0s_v2, parse_q0s_v2, write_q0s_v2, write_q0s_v2_with_level, Q0S_V2_MAGIC, Q0S_V2_VERSION,
+    Q0S_VERSION_CURRENT,
 };
 pub use q0s_writer::write_q0s;
 pub use q1s::{

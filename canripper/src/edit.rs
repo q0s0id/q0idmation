@@ -149,7 +149,11 @@ pub fn can_replace_with_image(document: &Document, reference: &PreviewRef) -> bo
         (PreviewRef::QProjectAsset { path, asset_id, .. }, DocumentData::QProject(root)) => {
             with_project_at_path(root, path, |project| {
                 Ok(project.assets.iter().any(|asset| {
-                    asset.id() == *asset_id && matches!(asset, Asset::Bitmap(_) | Asset::Vector(_))
+                    asset.id() == *asset_id
+                        && matches!(
+                            asset,
+                            Asset::Bitmap(_) | Asset::Vector(_) | Asset::Raster(_)
+                        )
                 }))
             })
             .unwrap_or(false)
@@ -204,20 +208,48 @@ fn replace_with_rgba(
                     .iter()
                     .position(|asset| asset.id() == *asset_id)
                     .ok_or_else(|| format!("asset {asset_id} is missing"))?;
-                if !matches!(project.assets[index], Asset::Bitmap(_) | Asset::Vector(_)) {
+                if !matches!(
+                    project.assets[index],
+                    Asset::Bitmap(_) | Asset::Vector(_) | Asset::Raster(_)
+                ) {
                     return Err(
-                        "only vector graphics and bitmaps can be replaced by an image".to_string(),
+                        "only vector graphics, bitmaps, and raster drawings can be replaced by an image"
+                            .to_string(),
                     );
                 }
                 let original_asset = project.assets[index].clone();
                 let original_appearance = project.asset_appearances.get(asset_id).cloned();
-                project.assets[index] = Asset::Bitmap(v2::BitmapAsset {
-                    asset_id: *asset_id,
-                    width,
-                    height,
-                    rgba: rgba.clone().into(),
-                });
-                project.asset_appearances.remove(asset_id);
+                if let Asset::Raster(existing) = &project.assets[index] {
+                    let (ox, oy) = existing
+                        .exact_bounds()
+                        .map_or((0, 0), |rect| (rect.x0, rect.y0));
+                    let mut premul = rgba.clone();
+                    for px in premul.as_chunks_mut::<4>().0 {
+                        let a = u16::from(px[3]);
+                        px[0] = ((u16::from(px[0]) * a + 127) / 255) as u8;
+                        px[1] = ((u16::from(px[1]) * a + 127) / 255) as u8;
+                        px[2] = ((u16::from(px[2]) * a + 127) / 255) as u8;
+                    }
+                    let mut replacement = q0s_format::pixels::RasterAsset::new(*asset_id);
+                    replacement.put(
+                        q0s_format::pixels::PixelRect::new(
+                            ox,
+                            oy,
+                            ox + i32::from(width),
+                            oy + i32::from(height),
+                        ),
+                        &premul,
+                    );
+                    project.assets[index] = Asset::Raster(replacement);
+                } else {
+                    project.assets[index] = Asset::Bitmap(v2::BitmapAsset {
+                        asset_id: *asset_id,
+                        width,
+                        height,
+                        rgba: rgba.clone().into(),
+                    });
+                    project.asset_appearances.remove(asset_id);
+                }
                 if let Err(error) = q0s_format::v2::validate(project) {
                     project.assets[index] = original_asset;
                     if let Some(appearance) = original_appearance {
@@ -354,8 +386,12 @@ fn serialize_nested_like(original: &[u8], project: &ProjectV2) -> Result<Vec<u8>
         return Ok(bytes);
     }
     if original.starts_with(b"Q1S\0") {
-        let bytes =
-            v2::write(project).map_err(|error| format!("serialize embedded q1s: {error}"))?;
+        let bytes = if original.get(4..6) == Some(&v2::Q1S_CONTAINER_PACKED.to_le_bytes()) {
+            v2::write_packed(project)
+        } else {
+            v2::write(project)
+        }
+        .map_err(|error| format!("serialize embedded q1s: {error}"))?;
         let parsed =
             v2::parse(&bytes).map_err(|error| format!("embedded q1s parse-back: {error}"))?;
         if !v2::wire_equivalent(&parsed, project) {
@@ -511,6 +547,37 @@ mod tests {
         assert_eq!(
             project.q0rgs[0].layers[0].placements[0].target,
             v2::Target::Asset(7)
+        );
+    }
+
+    #[test]
+    fn replacing_raster_asset_with_image_keeps_it_a_raster_asset() {
+        let mut proj = project("raster-replace");
+        let mut raster = q0s_format::pixels::RasterAsset::new(7);
+        raster.put(
+            q0s_format::pixels::PixelRect::new(10, 20, 12, 22),
+            &[255; 2 * 2 * 4],
+        );
+        proj.assets[0] = Asset::Raster(raster);
+        let bytes = q0s_format::write_q0s_v2(&proj).unwrap();
+        let mut document = Document::from_bytes("raster.q0s".into(), bytes).unwrap();
+        let target = PreviewRef::QProjectAsset {
+            path: Vec::new(),
+            asset_id: 7,
+            kind: crate::document::AssetVisualKind::Raster,
+        };
+        assert!(can_replace_with_image(&document, &target));
+        replace_with_rgba(&mut document, &target, 3, 4, vec![200; 3 * 4 * 4]).unwrap();
+        let DocumentData::QProject(project) = &document.data else {
+            panic!()
+        };
+        let Asset::Raster(updated) = &project.assets[0] else {
+            panic!("expected raster asset after replacement");
+        };
+        let bounds = updated.exact_bounds().expect("non-empty raster");
+        assert_eq!(
+            (bounds.x0, bounds.y0, bounds.width(), bounds.height()),
+            (10, 20, 3, 4)
         );
     }
 }

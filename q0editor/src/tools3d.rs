@@ -174,6 +174,7 @@ struct Object {
 }
 
 /// Does this project have 3D, so the tools are worth showing?
+#[allow(dead_code)]
 pub(crate) fn offered(project: &ProjectV2) -> bool {
     frame::project_uses_3d(project)
 }
@@ -1182,7 +1183,7 @@ type QuickView = (&'static str, &'static str, Option<(f32, f32)>);
 /// The 3D bar over the stage's top-left corner, whenever the project has
 /// 3D: the four tools, and with one of them on, where to look from.
 pub(crate) fn view_bar(app: &mut EditorApp, ui: &mut Ui, canvas: Rect) {
-    if !offered(&app.state.project) {
+    if !app.state.project_uses_3d() {
         return;
     }
     let accent = app.settings.theme.accent.to_color32();

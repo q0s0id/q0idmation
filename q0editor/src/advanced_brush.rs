@@ -218,15 +218,41 @@ pub fn advanced_begin(
 pub fn advanced_add_sample(
     stroke: &mut AdvancedBrushStroke,
     settings: AdvancedBrushSettings,
-    sample: AdvancedBrushSample,
+    mut sample: AdvancedBrushSample,
 ) {
+    // Carry real stylus pressure across pressureless gaps and backfill any
+    // leading pressureless prefix so Windows pen input never stamps a 100%
+    // max-size blob on start or tap.
+    let last_pressure = stroke.samples.iter().rev().find_map(|s| s.pressure);
+    if let Some(pressure) = sample.pressure {
+        if last_pressure.is_none() {
+            for previous in &mut stroke.samples {
+                if previous.pressure.is_none() {
+                    previous.pressure = Some(pressure);
+                }
+            }
+        }
+    } else if let Some(pressure) = last_pressure {
+        sample.pressure = Some(pressure);
+    }
+
     if stroke
         .samples
         .last()
         .is_some_and(|last| distance(last.position, sample.position) <= 1.0e-5)
     {
+        let stationary_tap = stroke.samples.len() == 1;
         if let Some(last) = stroke.samples.last_mut() {
-            *last = sample;
+            let pressure = if stationary_tap {
+                match (last.pressure, sample.pressure) {
+                    (Some(prev), Some(curr)) => Some(prev.max(curr)),
+                    (prev, curr) => curr.or(prev),
+                }
+            } else {
+                sample.pressure.or(last.pressure)
+            };
+            last.pressure = pressure;
+            last.time_seconds = sample.time_seconds;
         }
     } else {
         stroke.samples.push(sample);
@@ -240,8 +266,80 @@ pub fn advanced_dabs(stroke: &AdvancedBrushStroke) -> Vec<AdvancedDab> {
     build_dabs(&stroke.samples, stroke.settings)
 }
 
-pub fn advanced_finish(stroke: AdvancedBrushStroke) -> MultiPolygon<f64> {
-    dabs_to_coverage(&build_dabs(&stroke.samples, stroke.settings))
+fn trim_stylus_liftoff_tail(samples: &mut Vec<AdvancedBrushSample>, pressure_size: bool) {
+    if !pressure_size || samples.len() < 3 {
+        return;
+    }
+    let Some(last_sample) = samples.last() else {
+        return;
+    };
+    let Some(last_pressure) = last_sample.pressure else {
+        return;
+    };
+    let first_time = samples[0].time_seconds;
+    let last_time = last_sample.time_seconds;
+    if (last_time - first_time) <= 1.0e-4 || !(last_time - first_time).is_finite() {
+        return;
+    }
+    const LIFTOFF_WINDOW_SECS: f64 = 0.045;
+    let max_trim = (samples.len() - 2).min(8);
+    let min_keep_idx = samples.len() - 1 - max_trim;
+
+    let mut ramp_start = samples.len() - 1;
+    let mut prev_p = last_pressure;
+    for idx in (min_keep_idx..samples.len() - 1).rev() {
+        let sample = samples[idx];
+        if last_time - sample.time_seconds > LIFTOFF_WINDOW_SECS {
+            break;
+        }
+        let Some(p) = sample.pressure else {
+            break;
+        };
+        if p + 0.01 >= prev_p {
+            prev_p = p;
+            ramp_start = idx;
+        } else {
+            break;
+        }
+    }
+
+    if ramp_start < samples.len() - 1 {
+        let peak_before_drop = prev_p;
+        let drop = peak_before_drop - last_pressure;
+        let is_cliff = drop >= 0.25 && peak_before_drop >= (last_pressure * 1.6).max(0.25);
+        if is_cliff {
+            samples.truncate(ramp_start + 1);
+        }
+    }
+}
+
+fn enforce_smooth_dab_envelope(dabs: &mut [AdvancedDab], roundness: f32) {
+    if dabs.len() < 2 {
+        return;
+    }
+    const MAX_RADIUS_SLOPE: f32 = 0.65;
+    for i in 1..dabs.len() {
+        let dist = distance(dabs[i - 1].center, dabs[i].center);
+        let floor = dabs[i - 1].major_radius - MAX_RADIUS_SLOPE * dist;
+        if dabs[i].major_radius < floor {
+            dabs[i].major_radius = floor;
+            dabs[i].minor_radius = floor * roundness;
+        }
+    }
+    for i in (1..dabs.len()).rev() {
+        let dist = distance(dabs[i - 1].center, dabs[i].center);
+        let floor = dabs[i].major_radius - MAX_RADIUS_SLOPE * dist;
+        if dabs[i - 1].major_radius < floor {
+            dabs[i - 1].major_radius = floor;
+            dabs[i - 1].minor_radius = floor * roundness;
+        }
+    }
+}
+
+pub fn advanced_finish(mut stroke: AdvancedBrushStroke) -> MultiPolygon<f64> {
+    let settings = stroke.settings.sanitized();
+    trim_stylus_liftoff_tail(&mut stroke.samples, settings.pressure_size);
+    dabs_to_coverage(&build_dabs(&stroke.samples, settings))
 }
 
 fn build_dabs(
@@ -266,7 +364,7 @@ fn build_dabs(
     }
     let total_length = *lengths.last().unwrap_or(&0.0);
 
-    positions
+    let mut dabs: Vec<AdvancedDab> = positions
         .iter()
         .enumerate()
         .map(|(index, &position)| {
@@ -283,6 +381,7 @@ fn build_dabs(
             let taper_factor = taper_factor(
                 lengths[index],
                 total_length,
+                settings.size,
                 settings.taper_start,
                 settings.taper_end,
             );
@@ -304,7 +403,11 @@ fn build_dabs(
                 opacity: f32::from(settings.color.a) / 255.0,
             }
         })
-        .collect()
+        .collect();
+    if settings.pressure_size || settings.velocity_size > 0.0 {
+        enforce_smooth_dab_envelope(&mut dabs, settings.roundness);
+    }
+    dabs
 }
 
 fn stabilized_samples(samples: &[AdvancedBrushSample], stabilizer: u8) -> Vec<AdvancedBrushSample> {
@@ -368,17 +471,29 @@ fn sample_speed(samples: &[AdvancedBrushSample], positions: &[Vec2], index: usiz
     distance(positions[a], positions[b]) / dt
 }
 
-fn taper_factor(distance_along: f32, total: f32, start: f32, end: f32) -> f32 {
+fn taper_factor(distance_along: f32, total: f32, brush_size: f32, start: f32, end: f32) -> f32 {
     if total <= 1.0e-5 {
         return 1.0;
     }
-    let start_factor = if start > 0.0 {
-        smoothstep((distance_along / (total * start)).clamp(0.0, 1.0))
+    // Keep taper length constant in stage units relative to brush size rather
+    // than scaling linearly with the total stroke length. Only scale down
+    // proportionally if the stroke itself is shorter than start + end.
+    let reference_length = brush_size.max(1.0) * 12.0;
+    let mut start_len = start.max(0.0) * reference_length;
+    let mut end_len = end.max(0.0) * reference_length;
+    let combined = start_len + end_len;
+    if combined > total && combined > 1.0e-5 {
+        let fit = total / combined;
+        start_len *= fit;
+        end_len *= fit;
+    }
+    let start_factor = if start_len > 1.0e-5 {
+        smoothstep((distance_along / start_len).clamp(0.0, 1.0))
     } else {
         1.0
     };
-    let end_factor = if end > 0.0 {
-        smoothstep(((total - distance_along) / (total * end)).clamp(0.0, 1.0))
+    let end_factor = if end_len > 1.0e-5 {
+        smoothstep(((total - distance_along) / end_len).clamp(0.0, 1.0))
     } else {
         1.0
     };
@@ -403,24 +518,39 @@ fn trajectory_angle(points: &[Vec2], index: usize) -> f32 {
     (b.y - a.y).atan2(b.x - a.x)
 }
 
+fn balanced_multi_union(mut parts: Vec<MultiPolygon<f64>>) -> MultiPolygon<f64> {
+    use geo::BooleanOps;
+    if parts.is_empty() {
+        return MultiPolygon(Vec::new());
+    }
+    while parts.len() > 1 {
+        let mut next = Vec::with_capacity(parts.len().div_ceil(2));
+        let mut iter = parts.into_iter();
+        while let Some(a) = iter.next() {
+            if let Some(b) = iter.next() {
+                next.push(a.union(&b));
+            } else {
+                next.push(a);
+            }
+        }
+        parts = next;
+    }
+    parts.pop().unwrap_or_else(|| MultiPolygon(Vec::new()))
+}
+
 fn dabs_to_coverage(dabs: &[AdvancedDab]) -> MultiPolygon<f64> {
     let Some(first) = dabs.first().copied() else {
         return MultiPolygon(Vec::new());
     };
     if dabs.len() == 1 {
-        return MultiPolygon(vec![ellipse_polygon(first, 20)]);
+        return MultiPolygon(vec![ellipse_polygon(first, 64)]);
     }
 
-    // Every bridge is the convex hull of two complete elliptical nib rings, so
-    // it already contains both endpoint dabs. Build all sweep surfaces first
-    // and union them in one balanced operation instead of repeatedly unioning
-    // a growing polygon after every pointer sample. The old left-fold became
-    // dramatically slower as a stroke grew even though no boolean work was
-    // needed until pointer-up.
+    let segments = if dabs.len() <= 8 { 48 } else { 28 };
     let mut surfaces = Vec::with_capacity(dabs.len().saturating_sub(1));
-    let mut previous_points = ellipse_points(first, 20);
+    let mut previous_points = ellipse_points(first, segments);
     for &dab in &dabs[1..] {
-        let points = ellipse_points(dab, 20);
+        let points = ellipse_points(dab, segments);
         surfaces.push(
             MultiPoint::new(
                 previous_points
@@ -434,7 +564,18 @@ fn dabs_to_coverage(dabs: &[AdvancedDab]) -> MultiPolygon<f64> {
         );
         previous_points = points;
     }
-    geo::unary_union(surfaces.iter())
+    // Chunk heavily overlapping scribble bridges before merging in a balanced
+    // tree so scribbling in place for thousands of samples collapses early
+    // instead of hitting O(N^2) intersection work inside a single unary_union.
+    const CHUNK_SIZE: usize = 48;
+    if surfaces.len() <= CHUNK_SIZE {
+        return geo::unary_union(surfaces.iter());
+    }
+    let chunks: Vec<MultiPolygon<f64>> = surfaces
+        .chunks(CHUNK_SIZE)
+        .map(|chunk| geo::unary_union(chunk.iter()))
+        .collect();
+    balanced_multi_union(chunks)
 }
 
 fn ellipse_polygon(dab: AdvancedDab, segments: usize) -> Polygon<f64> {
@@ -785,5 +926,51 @@ mod tests {
         let coverage = advanced_finish(stroke);
         assert_eq!(coverage.0.len(), 1);
         assert!(coverage.unsigned_area() > f64::from(120.0_f32 * settings.size * 0.8));
+    }
+
+    #[test]
+    fn taper_end_length_stays_constant_across_short_and_long_strokes() {
+        let settings = AdvancedBrushSettings {
+            size: 20.0,
+            stabilizer: 0,
+            smoothing: 0,
+            pressure_size: false,
+            velocity_size: 0.0,
+            taper_start: 0.0,
+            taper_end: 0.3,
+            ..AdvancedBrushSettings::default()
+        };
+        let make_stroke = |length: f32| {
+            let steps = 40;
+            let samples = (0..=steps)
+                .map(|i| {
+                    let x = length * (i as f32 / steps as f32);
+                    sample(x, 0.0, 1.0, i as f64 * 0.01)
+                })
+                .collect();
+            advanced_dabs(&AdvancedBrushStroke { samples, settings })
+        };
+        let medium = make_stroke(300.0);
+        let long = make_stroke(3000.0);
+        // At 150px before the end, both strokes are past the constant taper tail
+        // (0.3 * 20 * 12 = 72px) and should both be at full radius!
+        let medium_mid = medium
+            .iter()
+            .find(|d| (d.center.x - 150.0).abs() < 10.0)
+            .expect("medium mid dab");
+        let long_before_tail = long
+            .iter()
+            .find(|d| (d.center.x - 2850.0).abs() < 40.0)
+            .expect("long dab 150px before end");
+        assert!(
+            (medium_mid.major_radius - 10.0).abs() < 0.05,
+            "medium stroke radius = {}",
+            medium_mid.major_radius
+        );
+        assert!(
+            (long_before_tail.major_radius - 10.0).abs() < 0.05,
+            "long stroke tapered way too early: radius = {}",
+            long_before_tail.major_radius
+        );
     }
 }

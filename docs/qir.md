@@ -4,9 +4,11 @@ QIR (q0 Integrated Runtime) turns a q0s movie into an app of its own, the
 way a Flash projector carried its SWF. **Q0Build** is the program that makes
 them: Windows `.exe` (x64 and ARM64), Linux `.AppImage` and Android `.apk`.
 
-An app is q0player with a **bundle** attached: the movie, a manifest of
-settings and an icon. The runtime finds the bundle from the end of its own
-file, so nothing is unpacked to disk and the app is one file you can send.
+An app is the standalone **`q0runtime`** executable with a **bundle**
+attached: the movie, a manifest of settings and an icon. It contains no
+q0player UI or fallback — if the bundle or movie is missing or damaged, it
+opens its own error screen. The runtime finds the bundle from the end of its
+own file, so nothing is unpacked to disk and the app is one file you can send.
 
 ```text
 [manifest JSON][icon PNG][movie][trailer: 40 bytes]
@@ -16,9 +18,9 @@ trailer = "Q0QIR\0\0\x01", payload length (u64), manifest length (u32),
 
 | target | how the bundle travels |
 | --- | --- |
-| Windows | appended to `q0player.exe`; the exe's icon and file details are replaced first |
-| Linux | appended to the Linux q0player inside the AppImage's squashfs image |
-| Android | `assets/qir/app.qir` in q0player's APK, renamed to the app's package and signed |
+| Windows | appended to `q0runtime.exe`; the exe's icon and file details are replaced first |
+| Linux | appended to the Linux `q0runtime` inside the AppImage's squashfs image |
+| Android | `assets/qir/app.qir` in the Android runtime APK, renamed to the app's package and signed |
 
 ## Using Q0Build
 
@@ -50,15 +52,16 @@ q0build --build game.q0build
 
 ## Runtimes
 
-Q0Build looks in `runtimes/` beside itself, then (run from a q0idmation
-checkout) in that checkout's build outputs:
+Q0Build looks in `runtimes/` beside itself (or `q0runtime.exe` directly
+beside `q0build.exe` on Windows), then (run from a q0idmation checkout) in
+that checkout's build outputs:
 
 | target | file | build it with |
 | --- | --- | --- |
-| Windows x64 | `runtimes/windows-x64/q0player.exe` | `cargo build --release -p q0player` |
-| Windows ARM64 | `runtimes/windows-arm64/q0player.exe` | `cargo build --release -p q0player --target aarch64-pc-windows-msvc` |
-| Linux x86-64 | `runtimes/linux-x86_64/q0player` | `cargo build --release -p q0player` on Linux |
-| Android arm64 | `runtimes/android-arm64/q0player.apk` | `android\build.ps1 -Mode apk -App player` |
+| Windows x64 | `runtimes/windows-x64/q0runtime.exe` | `cargo build --release -p q0runtime` |
+| Windows ARM64 | `runtimes/windows-arm64/q0runtime.exe` | `cargo build --release -p q0runtime --target aarch64-pc-windows-msvc` |
+| Linux x86-64 | `runtimes/linux-x86_64/q0runtime` | `cargo build --release -p q0runtime` on Linux |
+| Android arm64 | `runtimes/android-arm64/q0runtime.apk` | `android\build.ps1 -Mode apk -App player` |
 
 AppImages also need the AppImage type-2 runtime. Q0Build downloads it once
 from the AppImage project with `curl`, or uses
@@ -91,5 +94,5 @@ q0window.background! "#1b1b22"   // or "stage", "black", 27, 27, 34, or null for
 The splash (off by default) has its own colour, length and line of text. It
 can show the icon, and a click, tap or key can skip it.
 
-`q0player --qir file.qir` runs any bundle as its app would; Q0Build's test
+`q0runtime --qir file.qir` runs any bundle as its app would; Q0Build's test
 runs use it.

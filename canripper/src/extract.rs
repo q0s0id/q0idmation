@@ -85,6 +85,18 @@ fn extract_q_project(project: &ProjectV2, output: &Path) -> Result<usize, String
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| format!("asset_{id:05}"));
         match asset {
+            Asset::Raster(raster) => {
+                if let Some(rect) = raster.exact_bounds() {
+                    let path = assets_dir.join(format!("{id:05}_{friendly}.png"));
+                    save_rgba_png(
+                        &path,
+                        rect.width() as u32,
+                        rect.height() as u32,
+                        &raster.compose_straight(rect),
+                    )?;
+                    files += 1;
+                }
+            }
             Asset::Bitmap(bitmap) => {
                 let path = assets_dir.join(format!("{id:05}_{friendly}.png"));
                 save_rgba_png(
@@ -185,7 +197,13 @@ fn extract_q_project(project: &ProjectV2, output: &Path) -> Result<usize, String
             made_graph_dir = true;
         }
         let ext = match node.kind {
-            ProjectDependencyKind::Movie => "q0s",
+            ProjectDependencyKind::Movie => {
+                if bytes.starts_with(b"Q1S\0") {
+                    "q1s"
+                } else {
+                    "q0s"
+                }
+            }
             ProjectDependencyKind::Q0lang => "q0l",
         };
         let path = graph_dir.join(format!(
@@ -405,6 +423,12 @@ pub fn export_selection(
         }
     }
     let (bytes, _, what) = crate::preview::node_bytes(document, Some(reference));
+    if what == "q0model" {
+        return Ok(Exported {
+            name: format!("{stem}.q0model"),
+            bytes: bytes.into_owned(),
+        });
+    }
     if what == "q0v media" || what == "embedded file" {
         let extension = sniff_extension(&bytes).unwrap_or("bin");
         return Ok(Exported {

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=q0editor
+GenericName=Vector Animation Editor
+Comment=Vector animation editor for q0idmation
+Exec=q0editor %f
+Icon=q0editor
+Terminal=false
+Categories=Graphics;2DGraphics;VectorGraphics;AudioVideo;
+MimeType=application/x-q0s-project;text/x-q0lang;
+StartupWMClass=q0editor

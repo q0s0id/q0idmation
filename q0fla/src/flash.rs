@@ -16,16 +16,17 @@ use std::sync::Arc;
 use q0s_format::geom::{CapShape, JoinShape};
 use q0s_format::transform::Affine;
 use q0s_format::v2::{
-    Asset, AudioClip, BitmapAsset, BlendMode, BlurFx, DropShadowFx, FrameLabelKey, FrameScript,
-    GlowFx, GradientFill, GradientKind, GradientStop, InstanceKey, Layer, LayerKey, LayerKind,
-    LayerMetadata, LibraryItemReference, Placement, PlacementFx, ProjectMeta, ProjectV2, Q0rg,
-    Q0rgPlayback, Q0vAsset, Rgba, Stroke, Target, TintFx, Transform2D, Tween, Vec2,
+    Asset, AudioClip, BitmapAsset, BlendMode, BlurFx, CameraKey, CameraState, DropShadowFx,
+    FrameLabelKey, FrameScript, GlowFx, GradientFill, GradientKind, GradientStop, InstanceKey,
+    Layer, LayerKey, LayerKind, LayerMetadata, LibraryItemReference, Placement, PlacementFx,
+    ProjectMeta, ProjectV2, Q0rg, Q0rgPlayback, Q0vAsset, Rgba, Stroke, Target, TintFx,
+    Transform2D, Tween, Vec2,
 };
 use swf::avm1::types::{Action, Value as AsValue};
 use swf::{
-    AudioCompression, ButtonState, CharacterId, ColorTransform, FillStyle, LineCapStyle,
-    LineJoinStyle, LineStyle, Matrix, PlaceObject, PlaceObjectAction, ShapeRecord, ShapeStyles,
-    SoundEvent, SoundFormat, SwfStr, Tag, TextAlign,
+    AudioCompression, ButtonActionCondition, ButtonState, CharacterId, ColorTransform, FillStyle,
+    LineCapStyle, LineJoinStyle, LineStyle, Matrix, PlaceObject, PlaceObjectAction, ShapeRecord,
+    ShapeStyles, SoundEvent, SoundFormat, SwfStr, Tag, TextAlign,
 };
 
 use crate::xfl_content::{
@@ -102,6 +103,8 @@ pub fn import_swf_bytes(bytes: &[u8], name: &str) -> Result<ImportedProject, Imp
         fonts: HashMap::new(),
         sounds: HashMap::new(),
         exports: HashMap::new(),
+        shape_bounds: HashMap::new(),
+        vcams: HashMap::new(),
         jpeg_tables: None,
         folders: Vec::new(),
         notes: BTreeMap::new(),
@@ -160,7 +163,26 @@ struct Shown {
     fx: PlacementFx,
     name: Option<String>,
     clip_depth: Option<u16>,
+    /// Active `(mask_depth, clip_depth)` clipping this depth on the current frame.
+    masked_by: Option<(u16, u16)>,
     instance: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum DepthStream {
+    Normal { masked_by: Option<(u16, u16)> },
+    Mask { clip_depth: u16 },
+}
+
+impl Shown {
+    fn stream(&self) -> DepthStream {
+        match self.clip_depth {
+            Some(clip_depth) => DepthStream::Mask { clip_depth },
+            None => DepthStream::Normal {
+                masked_by: self.masked_by,
+            },
+        }
+    }
 }
 
 struct Converter {
@@ -178,6 +200,10 @@ struct Converter {
     sounds: HashMap<CharacterId, ImportedSound>,
     /// Linkage names from ExportAssets.
     exports: HashMap<CharacterId, String>,
+    /// Local bounding boxes `(center_x, center_y, width, height)` in pixels for SWF shapes.
+    shape_bounds: HashMap<CharacterId, (f32, f32, f32, f32)>,
+    /// Flash V-Cam sprites (`camControl`), mapped to their local viewport `(cx, cy, w, h)`.
+    vcams: HashMap<CharacterId, (f32, f32, f32, f32)>,
     jpeg_tables: Option<Vec<u8>>,
     /// Library items and the folder each goes in.
     folders: Vec<(LibraryItemReference, &'static str)>,
@@ -314,25 +340,26 @@ fn empty_shape() -> RawShape {
     }
 }
 
-/// A DefineShape's records as the edges q0fla turns into paths. Styles that
-/// a record introduces get indices after the earlier ones.
-fn raw_shape(styles: &ShapeStyles, records: &[ShapeRecord]) -> RawShape {
-    let mut shape = empty_shape();
-    let mut next_fill = 1_u16;
-    let mut next_line = 1_u16;
-    let mut register = |styles: &ShapeStyles, shape: &mut RawShape| -> (u16, u16) {
-        let bases = (next_fill - 1, next_line - 1);
-        for fill in &styles.fill_styles {
-            shape.fills.insert(next_fill, fill_style(fill));
-            next_fill = next_fill.saturating_add(1);
+/// A DefineShape's records split into separate painting layers at each
+/// `StyleChangeRecord::new_styles` boundary. In SWF, `new_styles` flushes the
+/// previous fills and strokes before painting the new group on top of them.
+fn raw_shape_groups(styles: &ShapeStyles, records: &[ShapeRecord]) -> Vec<RawShape> {
+    let make_group = |styles: &ShapeStyles| -> RawShape {
+        let mut shape = empty_shape();
+        for (i, fill) in styles.fill_styles.iter().enumerate() {
+            if let Ok(id) = u16::try_from(i + 1) {
+                shape.fills.insert(id, fill_style(fill));
+            }
         }
-        for line in &styles.line_styles {
-            shape.strokes.insert(next_line, line_style(line));
-            next_line = next_line.saturating_add(1);
+        for (i, line) in styles.line_styles.iter().enumerate() {
+            if let Ok(id) = u16::try_from(i + 1) {
+                shape.strokes.insert(id, line_style(line));
+            }
         }
-        bases
+        shape
     };
-    let (mut fill_base, mut line_base) = register(styles, &mut shape);
+    let mut groups: Vec<RawShape> = Vec::new();
+    let mut shape = make_group(styles);
     let (mut x, mut y) = (0_i32, 0_i32);
     let (mut fill0, mut fill1, mut line) = (0_u16, 0_u16, 0_u16);
     let mut segments: Vec<Segment> = Vec::new();
@@ -350,25 +377,22 @@ fn raw_shape(styles: &ShapeStyles, records: &[ShapeRecord]) -> RawShape {
         match record {
             ShapeRecord::StyleChange(change) => {
                 flush(&mut segments, &mut shape, fill0, fill1, line);
-                if let Some(styles) = &change.new_styles {
-                    (fill_base, line_base) = register(styles, &mut shape);
+                if let Some(new_styles) = &change.new_styles {
+                    if !shape.edges.is_empty() {
+                        groups.push(shape);
+                    }
+                    shape = make_group(new_styles);
                     (fill0, fill1, line) = (0, 0, 0);
                 }
-                let pick = |value: u32, base: u16| {
-                    if value == 0 {
-                        0
-                    } else {
-                        base.saturating_add(value.min(u32::from(u16::MAX)) as u16)
-                    }
-                };
+                let pick = |value: u32| value.min(u32::from(u16::MAX)) as u16;
                 if let Some(value) = change.fill_style_0 {
-                    fill0 = pick(value, fill_base);
+                    fill0 = pick(value);
                 }
                 if let Some(value) = change.fill_style_1 {
-                    fill1 = pick(value, fill_base);
+                    fill1 = pick(value);
                 }
                 if let Some(value) = change.line_style {
-                    line = pick(value, line_base);
+                    line = pick(value);
                 }
                 if let Some(point) = change.move_to {
                     (x, y) = (point.x.get(), point.y.get());
@@ -400,7 +424,10 @@ fn raw_shape(styles: &ShapeStyles, records: &[ShapeRecord]) -> RawShape {
         }
     }
     flush(&mut segments, &mut shape, fill0, fill1, line);
-    shape
+    if !shape.edges.is_empty() {
+        groups.push(shape);
+    }
+    groups
 }
 
 /// A glyph's outline, placed by `affine` (glyph units to pixels), filled
@@ -525,13 +552,54 @@ fn inflate(data: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Strips the extra end and start markers old Flash wrote before JPEGs.
-fn clean_jpeg(data: &[u8]) -> &[u8] {
+/// Strips the extra end/start markers old Flash wrote before JPEGs and splices
+/// out the internal `FF D9 FF D8` boundary Flash puts between concatenated
+/// encoding tables and image data inside `DefineBitsJPEG2`/`3`.
+fn clean_jpeg(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     let mut data = data;
     while data.starts_with(&[0xFF, 0xD9, 0xFF, 0xD8]) {
         data = &data[4..];
     }
-    data
+    if !data.starts_with(&[0xFF, 0xD8]) {
+        return std::borrow::Cow::Borrowed(data);
+    }
+    let mut i = 2;
+    while i + 3 < data.len() {
+        if data[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        let mut m = i + 1;
+        while m < data.len() && data[m] == 0xFF {
+            m += 1;
+        }
+        if m >= data.len() {
+            break;
+        }
+        let marker = data[m];
+        if marker == 0xDA {
+            // Reached Start of Scan; do not scan entropy-coded image bytes.
+            break;
+        }
+        if marker == 0xD9 && m + 2 < data.len() && data[m + 1] == 0xFF && data[m + 2] == 0xD8 {
+            let mut merged = Vec::with_capacity(data.len() - 4);
+            merged.extend_from_slice(&data[..i]);
+            merged.extend_from_slice(&data[m + 3..]);
+            return std::borrow::Cow::Owned(merged);
+        }
+        if matches!(marker, 0x00 | 0x01 | 0xD0..=0xD8) {
+            i = m + 1;
+        } else if m + 2 < data.len() {
+            let seg_len = usize::from(u16::from_be_bytes([data[m + 1], data[m + 2]]));
+            if seg_len < 2 {
+                break;
+            }
+            i = m + 1 + seg_len;
+        } else {
+            break;
+        }
+    }
+    std::borrow::Cow::Borrowed(data)
 }
 
 fn decode_jpeg(data: &[u8]) -> Result<(u16, u16, Vec<u8>), String> {
@@ -539,7 +607,7 @@ fn decode_jpeg(data: &[u8]) -> Result<(u16, u16, Vec<u8>), String> {
     if data.starts_with(b"\x89PNG") || data.starts_with(b"GIF8") {
         return Err("PNG and GIF images inside SWF JPEG tags are not decoded yet".into());
     }
-    crate::xfl_content::decode_jpeg(data).map_err(|error| error.to_string())
+    crate::xfl_content::decode_jpeg(&data).map_err(|error| error.to_string())
 }
 
 /// DefineBitsLossless(2) pixels as straight RGBA.
@@ -841,9 +909,9 @@ impl Converter {
                     let joined = match self.jpeg_tables.as_ref().filter(|tables| tables.len() > 4) {
                         Some(tables) => {
                             let tables = clean_jpeg(tables);
-                            let tables = tables.strip_suffix(&[0xFF, 0xD9]).unwrap_or(tables);
+                            let tables = tables.strip_suffix(&[0xFF, 0xD9]).unwrap_or(&tables);
                             let body = clean_jpeg(jpeg_data);
-                            let body = body.strip_prefix(&[0xFF, 0xD8]).unwrap_or(body);
+                            let body = body.strip_prefix(&[0xFF, 0xD8]).unwrap_or(&body);
                             [tables, body].concat()
                         }
                         None => jpeg_data.to_vec(),
@@ -1081,9 +1149,24 @@ impl Converter {
     }
 
     fn shape(&mut self, shape: &swf::Shape) {
-        let raw = raw_shape(&shape.styles, &shape.shape);
+        let xmin = shape.shape_bounds.x_min.get() as f32 / 20.0;
+        let xmax = shape.shape_bounds.x_max.get() as f32 / 20.0;
+        let ymin = shape.shape_bounds.y_min.get() as f32 / 20.0;
+        let ymax = shape.shape_bounds.y_max.get() as f32 / 20.0;
+        self.shape_bounds.insert(
+            shape.id,
+            (
+                (xmin + xmax) * 0.5,
+                (ymin + ymax) * 0.5,
+                (xmax - xmin).abs(),
+                (ymax - ymin).abs(),
+            ),
+        );
         let name = self.item_name(shape.id, "Shape");
-        let targets = self.targets(&raw, &name);
+        let mut targets = Vec::new();
+        for group in raw_shape_groups(&shape.styles, &shape.shape) {
+            targets.extend(self.targets(&group, &name));
+        }
         self.character(shape.id, name, targets, "Shapes");
     }
 
@@ -1247,39 +1330,92 @@ impl Converter {
     }
 
     fn button(&mut self, button: &swf::Button<'_>) {
-        self.scripts.handlers += button.actions.len();
         let Some(q0rg_id) = self.alloc_q0rg() else {
             self.note("the movie has more symbols than one q0s project holds");
             return;
         };
-        let mut records: Vec<_> = button
-            .records
-            .iter()
-            .filter(|record| record.states.contains(ButtonState::UP))
-            .collect();
-        records.sort_by_key(|record| record.depth);
+        let collect_state = |state: ButtonState, invisible: bool| -> Vec<(u16, Placement)> {
+            let mut list: Vec<_> = button
+                .records
+                .iter()
+                .filter(|record| record.states.contains(state))
+                .collect();
+            list.sort_by_key(|record| record.depth);
+            list.into_iter()
+                .filter_map(|record| {
+                    let target = self.characters.get(&record.id).copied()?;
+                    let transform = affine_to_transform(matrix_px(&record.matrix))
+                        .unwrap_or(Transform2D::IDENTITY);
+                    let mut fx = color_fx(&record.color_transform);
+                    if invisible {
+                        fx.opacity = 0.0;
+                    }
+                    Some((
+                        record.depth,
+                        Placement {
+                            pivot: None,
+                            instance_id: 0,
+                            frame: 0,
+                            target,
+                            transform,
+                            tween: Tween::None,
+                            fx,
+                        },
+                    ))
+                })
+                .collect()
+        };
+
+        let mut up = collect_state(ButtonState::UP, false);
+        if up.is_empty() {
+            up = collect_state(ButtonState::HIT_TEST, true);
+        }
+        let over_raw = collect_state(ButtonState::OVER, false);
+        let down_raw = collect_state(ButtonState::DOWN, false);
+        let over = if over_raw.is_empty() {
+            up.clone()
+        } else {
+            over_raw
+        };
+        let down = if down_raw.is_empty() {
+            over.clone()
+        } else {
+            down_raw
+        };
+        let multi_state = over != up || down != up;
+        let state_frames: Vec<Vec<(u16, Placement)>> = if multi_state {
+            vec![up, over, down]
+        } else {
+            vec![up]
+        };
+        let frame_count = state_frames.len() as u16;
+
+        let mut depths: BTreeSet<u16> = BTreeSet::new();
+        for frame_records in &state_frames {
+            for (depth, _) in frame_records {
+                depths.insert(*depth);
+            }
+        }
         let mut layers = Vec::new();
-        for record in records {
-            let Some(target) = self.characters.get(&record.id).copied() else {
-                continue;
-            };
-            let transform =
-                affine_to_transform(matrix_px(&record.matrix)).unwrap_or(Transform2D::IDENTITY);
+        for depth in depths {
             let layer_id = layers.len() as u16 + 1;
+            let mut placements = Vec::new();
+            for (frame_idx, frame_records) in state_frames.iter().enumerate() {
+                for (rec_depth, placement) in frame_records {
+                    if *rec_depth == depth {
+                        let mut p = placement.clone();
+                        p.frame = frame_idx as u16;
+                        p.instance_id = self.alloc_instance();
+                        placements.push(p);
+                    }
+                }
+            }
             layers.push(Layer {
                 layer_id,
                 timeline_frame_count: None,
-                name: format!("depth {}", record.depth),
-                explicit_keyframes: vec![0],
-                placements: vec![Placement {
-                    pivot: None,
-                    instance_id: 0,
-                    frame: 0,
-                    target,
-                    transform,
-                    tween: Tween::None,
-                    fx: color_fx(&record.color_transform),
-                }],
+                name: format!("depth {depth}"),
+                explicit_keyframes: (0..frame_count).collect(),
+                placements,
             });
         }
         if layers.is_empty() {
@@ -1291,16 +1427,209 @@ impl Converter {
                 placements: Vec::new(),
             });
         }
+
+        // Translate Flash button actions (`on (release)`, `on (press)`, etc.)
+        // and hook up UP/OVER/DOWN state frames when the button has them.
+        let mut handler_blocks: Vec<(Vec<&'static str>, Vec<String>)> = Vec::new();
+        let mut needs_timeline = multi_state;
+        let mut needs_app = false;
+        let mut needs_mouse = multi_state;
+        for action in &button.actions {
+            let mut events = Vec::new();
+            if action
+                .conditions
+                .contains(ButtonActionCondition::OVER_DOWN_TO_OVER_UP)
+            {
+                events.push("mouse.click");
+            }
+            if action
+                .conditions
+                .contains(ButtonActionCondition::OVER_UP_TO_OVER_DOWN)
+            {
+                events.push("mouse.down");
+            }
+            if action
+                .conditions
+                .contains(ButtonActionCondition::IDLE_TO_OVER_UP)
+            {
+                events.push("mouse.over");
+            }
+            if action
+                .conditions
+                .contains(ButtonActionCondition::OVER_UP_TO_IDLE)
+            {
+                events.push("mouse.out");
+            }
+            if events.is_empty() {
+                self.scripts.handlers += 1;
+                continue;
+            }
+            match self.translate_body(action.action_data, true) {
+                Ok(body) => {
+                    needs_mouse = true;
+                    needs_timeline |= body.timeline;
+                    needs_app |= body.app;
+                    if !body.lines.is_empty() {
+                        handler_blocks.push((events, body.lines));
+                    }
+                }
+                Err(()) => {
+                    self.scripts.handlers += 1;
+                }
+            }
+        }
+
+        let mut script = String::new();
+        if needs_mouse {
+            script.push_str("import q0.mouse\n");
+        }
+        if needs_timeline {
+            script.push_str("import q0.timeline\n");
+        }
+        if needs_app {
+            script.push_str("import q0.app\n");
+        }
+        if multi_state {
+            script.push_str("stop!\n");
+            script.push_str("pb func _btn_over target {\n  gostop! 1\n}\n");
+            script.push_str("pb func _btn_out target {\n  gostop! 0\n}\n");
+            script.push_str("pb func _btn_down target {\n  gostop! 2\n}\n");
+            script.push_str(
+                "pb func _btn_up target {\n  if self.hovered {\n    gostop! 1\n  } else {\n    gostop! 0\n  }\n}\n",
+            );
+            script.push_str("listen mouse.over _btn_over\n");
+            script.push_str("listen mouse.out _btn_out\n");
+            script.push_str("listen mouse.down _btn_down\n");
+            script.push_str("listen mouse.up _btn_up\n");
+        }
+        for (idx, (events, lines)) in handler_blocks.into_iter().enumerate() {
+            let func_name = format!("_btn_act_{idx}");
+            script.push_str(&format!("pb func {func_name} target {{\n"));
+            for line in lines {
+                script.push_str("  ");
+                script.push_str(&line);
+                script.push('\n');
+            }
+            script.push_str("}\n");
+            for event in events {
+                script.push_str(&format!("listen {event} {func_name}\n"));
+            }
+        }
+
         let name = self.item_name(button.id, "Button");
         self.project.q0rgs.push(Q0rg {
             q0rg_id,
             name,
-            frame_count: 1,
-            script: String::new(),
+            frame_count,
+            script,
             layers,
         });
         self.file_under(LibraryItemReference::Q0rg(q0rg_id), "Buttons");
         self.characters.insert(button.id, Target::Q0rg(q0rg_id));
+    }
+
+    /// Detects Sham Bhangal's classic Flash V-Cam (`camControl` / `Stage` / `_parent`)
+    /// and returns its local viewport `(center_x, center_y, width, height)` in pixels.
+    fn detect_vcam_sprite(&self, tags: &[Tag<'_>]) -> Option<(f32, f32, f32, f32)> {
+        let mut is_vcam = false;
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for tag in tags {
+            match tag {
+                Tag::DoAction(data) => {
+                    let mut reader = swf::avm1::read::Reader::new(data, self.version);
+                    while let Ok(action) = reader.read_action() {
+                        if let Action::ConstantPool(pool) = action {
+                            let mut has_cam_control = false;
+                            let mut has_stage = false;
+                            let mut has_parent = false;
+                            for raw in &pool.strings {
+                                let s = self.text(raw);
+                                match s.as_str() {
+                                    "camControl" => has_cam_control = true,
+                                    "Stage" => has_stage = true,
+                                    "_parent" => has_parent = true,
+                                    _ => {}
+                                }
+                            }
+                            if has_cam_control && has_stage && has_parent {
+                                is_vcam = true;
+                            }
+                        }
+                    }
+                }
+                Tag::PlaceObject(place) => {
+                    if let PlaceObjectAction::Place(cid) | PlaceObjectAction::Replace(cid) =
+                        place.action
+                    {
+                        if let Some(&(cx, cy, w, h)) = self.shape_bounds.get(&cid) {
+                            let m = place
+                                .matrix
+                                .as_ref()
+                                .map(matrix_px)
+                                .unwrap_or(Affine::IDENTITY);
+                            let hw = w * 0.5;
+                            let hh = h * 0.5;
+                            for (px, py) in [
+                                (cx - hw, cy - hh),
+                                (cx + hw, cy - hh),
+                                (cx + hw, cy + hh),
+                                (cx - hw, cy + hh),
+                            ] {
+                                let pt = m.apply(Vec2::new(px, py));
+                                min_x = min_x.min(pt.x);
+                                max_x = max_x.max(pt.x);
+                                min_y = min_y.min(pt.y);
+                                max_y = max_y.max(pt.y);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !is_vcam {
+            return None;
+        }
+        if min_x.is_finite() && max_x > min_x && max_y > min_y {
+            Some((
+                (min_x + max_x) * 0.5,
+                (min_y + max_y) * 0.5,
+                max_x - min_x,
+                max_y - min_y,
+            ))
+        } else {
+            let sw = f32::from(self.project.meta.stage_width.max(1));
+            let sh = f32::from(self.project.meta.stage_height.max(1));
+            Some((0.0, 0.0, sw, sh))
+        }
+    }
+
+    fn vcam_camera_state(&self, bounds: (f32, f32, f32, f32), matrix: Affine) -> CameraState {
+        let (cx, cy, w, h) = bounds;
+        let center = matrix.apply(Vec2::new(cx, cy));
+        let sw = f32::from(self.project.meta.stage_width.max(1));
+        let sh = f32::from(self.project.meta.stage_height.max(1));
+        let world_w = (matrix.a11 * w).hypot(matrix.a21 * w).max(1.0);
+        let world_h = (matrix.a12 * h).hypot(matrix.a22 * h).max(1.0);
+        let zoom = ((sw / world_w + sh / world_h) * 0.5).clamp(0.05, 64.0);
+        let rotation = matrix.a21.atan2(matrix.a11);
+        CameraState {
+            center_x: if center.x.is_finite() {
+                center.x
+            } else {
+                sw * 0.5
+            },
+            center_y: if center.y.is_finite() {
+                center.y
+            } else {
+                sh * 0.5
+            },
+            zoom: if zoom.is_finite() { zoom } else { 1.0 },
+            rotation: if rotation.is_finite() { rotation } else { 0.0 },
+        }
     }
 
     fn sprite(&mut self, sprite: &swf::Sprite<'_>) {
@@ -1308,8 +1637,83 @@ impl Converter {
             self.note("the movie has more symbols than one q0s project holds");
             return;
         };
+        let export_name = self.exports.get(&sprite.id).cloned();
         let name = self.item_name(sprite.id, "Movie clip");
-        let q0rg = self.timeline(q0rg_id, &name, &sprite.tags, sprite.num_frames);
+        if let Some(bounds) = self.detect_vcam_sprite(&sprite.tags) {
+            self.vcams.insert(sprite.id, bounds);
+            self.scripts.translated += 1;
+            self.project.q0rgs.push(Q0rg {
+                q0rg_id,
+                name,
+                frame_count: sprite.num_frames.max(1),
+                script: String::new(),
+                layers: vec![Layer {
+                    layer_id: 1,
+                    timeline_frame_count: None,
+                    name: "V-Cam".into(),
+                    explicit_keyframes: vec![0],
+                    placements: Vec::new(),
+                }],
+            });
+            self.movie_clips.insert(q0rg_id);
+            self.file_under(LibraryItemReference::Q0rg(q0rg_id), "Movie clips");
+            self.characters.insert(sprite.id, Target::Q0rg(q0rg_id));
+            return;
+        }
+        let mut q0rg = self.timeline(q0rg_id, &name, &sprite.tags, sprite.num_frames);
+
+        // Recognize Newgrounds AS2 preloader components whose logic lives in
+        // `#initclip` / `DoInitAction` bytecode, so local `.q0s` movies pause on
+        // the preloader screen with a working Play button instead of looping ads.
+        if let Some(export) = export_name.as_deref() {
+            match export {
+                "com.newgrounds.components.APIConnector" => {
+                    let target_frame = self
+                        .project
+                        .runtime
+                        .resolve_frame_label(q0rg_id, "adPreloader")
+                        .unwrap_or(0);
+                    q0rg.script =
+                        format!("import q0.timeline\nrootstop!\ngostop! {target_frame}\n");
+                }
+                "com.newgrounds.components.FlashAd" => {
+                    q0rg.script = "import q0.timeline\ngostop! 0\n".to_string();
+                }
+                "com.newgrounds.components.Preloader" => {
+                    if let Some(loaded_frame) =
+                        self.project.runtime.resolve_frame_label(q0rg_id, "loaded")
+                    {
+                        q0rg.script = format!("import q0.timeline\ngostop! {loaded_frame}\n");
+                        let play_buttons: Vec<u16> = q0rg
+                            .layers
+                            .iter()
+                            .flat_map(|layer| &layer.placements)
+                            .filter(|p| p.frame == loaded_frame)
+                            .filter_map(|p| match p.target {
+                                Target::Q0rg(id) if !self.movie_clips.contains(&id) => Some(id),
+                                _ => None,
+                            })
+                            .collect();
+                        for btn_id in play_buttons {
+                            if let Some(btn) =
+                                self.project.q0rgs.iter_mut().find(|q| q.q0rg_id == btn_id)
+                            {
+                                if !btn.script.contains("mouse.click") {
+                                    if !btn.script.contains("import q0.mouse") {
+                                        btn.script = format!("import q0.mouse\n{}", btn.script);
+                                    }
+                                    btn.script.push_str(
+                                        "pb func _ng_play target {\n  rootrun!\n}\nlisten mouse.click _ng_play\n",
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
         self.project.q0rgs.push(q0rg);
         self.movie_clips.insert(q0rg_id);
         self.file_under(LibraryItemReference::Q0rg(q0rg_id), "Movie clips");
@@ -1323,6 +1727,7 @@ impl Converter {
             fx: PlacementFx::default(),
             name: None,
             clip_depth: None,
+            masked_by: None,
             instance,
         };
         match place.action {
@@ -1378,30 +1783,67 @@ impl Converter {
             for filter in filters {
                 match filter {
                     swf::Filter::BlurFilter(blur) => {
+                        let rx = blur.blur_x.to_f32() / 2.0;
+                        let ry = blur.blur_y.to_f32() / 2.0;
                         shown.fx.blur = Some(BlurFx {
-                            radius_x: blur.blur_x.to_f32() / 2.0,
-                            radius_y: blur.blur_y.to_f32() / 2.0,
+                            radius_x: if rx.is_finite() {
+                                rx.clamp(0.0, 512.0)
+                            } else {
+                                0.0
+                            },
+                            radius_y: if ry.is_finite() {
+                                ry.clamp(0.0, 512.0)
+                            } else {
+                                0.0
+                            },
                             quality: blur.num_passes().clamp(1, 3),
                         });
                     }
                     swf::Filter::GlowFilter(glow) if !glow.is_inner() => {
+                        let rx = glow.blur_x.to_f32() / 2.0;
+                        let ry = glow.blur_y.to_f32() / 2.0;
+                        let strength = glow.strength.to_f32();
                         shown.fx.glow = Some(GlowFx {
                             color: rgba(&glow.color),
-                            radius_x: glow.blur_x.to_f32() / 2.0,
-                            radius_y: glow.blur_y.to_f32() / 2.0,
-                            strength: glow.strength.to_f32(),
+                            radius_x: if rx.is_finite() {
+                                rx.clamp(0.0, 512.0)
+                            } else {
+                                0.0
+                            },
+                            radius_y: if ry.is_finite() {
+                                ry.clamp(0.0, 512.0)
+                            } else {
+                                0.0
+                            },
+                            strength: if strength.is_finite() {
+                                strength.clamp(0.0, 4.0)
+                            } else {
+                                0.0
+                            },
                             quality: glow.num_passes().clamp(1, 3),
                         });
                     }
                     swf::Filter::DropShadowFilter(shadow) if !shadow.is_inner() => {
                         let angle = shadow.angle.to_f32();
                         let distance = shadow.distance.to_f32();
+                        let blur = (shadow.blur_x.to_f32() + shadow.blur_y.to_f32()) / 4.0;
+                        let strength = shadow.strength.to_f32();
+                        let offset_x = angle.cos() * distance;
+                        let offset_y = angle.sin() * distance;
                         shown.fx.shadow = Some(DropShadowFx {
                             color: rgba(&shadow.color),
-                            blur_radius: (shadow.blur_x.to_f32() + shadow.blur_y.to_f32()) / 4.0,
-                            offset_x: angle.cos() * distance,
-                            offset_y: angle.sin() * distance,
-                            strength: shadow.strength.to_f32(),
+                            blur_radius: if blur.is_finite() {
+                                blur.clamp(0.0, 512.0)
+                            } else {
+                                0.0
+                            },
+                            offset_x: if offset_x.is_finite() { offset_x } else { 0.0 },
+                            offset_y: if offset_y.is_finite() { offset_y } else { 0.0 },
+                            strength: if strength.is_finite() {
+                                strength.clamp(0.0, 4.0)
+                            } else {
+                                0.0
+                            },
                             quality: shadow.num_passes().clamp(1, 3),
                         });
                     }
@@ -1429,6 +1871,7 @@ impl Converter {
 
     fn timeline(&mut self, q0rg_id: u16, name: &str, tags: &[Tag<'_>], num_frames: u16) -> Q0rg {
         let mut live: BTreeMap<u16, Shown> = BTreeMap::new();
+        let mut live_masks: BTreeMap<u16, u16> = BTreeMap::new();
         let mut changes: BTreeMap<u16, Vec<(u16, Option<Shown>)>> = BTreeMap::new();
         let mut dirty: BTreeSet<u16> = BTreeSet::new();
         let mut frame: u16 = 0;
@@ -1437,23 +1880,123 @@ impl Converter {
         let mut starts: Vec<(u16, swf::StartSound)> = Vec::new();
         let mut stream: Option<swf::SoundStreamHead> = None;
         let mut blocks: Vec<(u16, Vec<u8>)> = Vec::new();
+        let mut vcam_keys: Vec<CameraKey> = Vec::new();
+        let mut saw_vcam = false;
+        let default_cam = CameraState::identity_for_stage(
+            self.project.meta.stage_width,
+            self.project.meta.stage_height,
+        );
+        let mut last_cam: Option<CameraState> = None;
+        let mark_range_dirty =
+            |live: &BTreeMap<u16, Shown>, dirty: &mut BTreeSet<u16>, mask_depth: u16, clip: u16| {
+                let start = mask_depth.saturating_add(1);
+                if start <= clip {
+                    for (&depth, _) in live.range(start..=clip) {
+                        dirty.insert(depth);
+                    }
+                }
+            };
+        let flush_dirty =
+            |frame: u16,
+             dirty: &mut BTreeSet<u16>,
+             live: &BTreeMap<u16, Shown>,
+             live_masks: &BTreeMap<u16, u16>,
+             changes: &mut BTreeMap<u16, Vec<(u16, Option<Shown>)>>,
+             vcams: &HashMap<CharacterId, (f32, f32, f32, f32)>,
+             characters: &HashMap<CharacterId, Target>| {
+                for depth in std::mem::take(dirty) {
+                    let mut snapshot = live.get(&depth).cloned();
+                    if let Some(ref mut shown) = snapshot {
+                        shown.masked_by = live_masks.range(..depth).rev().find_map(
+                            |(&mask_depth, &clip_depth)| {
+                                if clip_depth < depth {
+                                    return None;
+                                }
+                                let mask_shown = live.get(&mask_depth)?;
+                                if (q0rg_id == MAIN && vcams.contains_key(&mask_shown.character))
+                                    || !characters.contains_key(&mask_shown.character)
+                                {
+                                    return None;
+                                }
+                                Some((mask_depth, clip_depth))
+                            },
+                        );
+                    }
+                    changes.entry(depth).or_default().push((frame, snapshot));
+                }
+            };
         for tag in tags {
             match tag {
                 Tag::PlaceObject(place) => {
+                    let old_clip = live.get(&place.depth).and_then(|shown| shown.clip_depth);
                     self.place(&mut live, place);
+                    let new_clip = live.get(&place.depth).and_then(|shown| shown.clip_depth);
                     dirty.insert(place.depth);
+                    if old_clip != new_clip {
+                        match new_clip {
+                            Some(clip) => {
+                                live_masks.insert(place.depth, clip);
+                            }
+                            None => {
+                                live_masks.remove(&place.depth);
+                            }
+                        }
+                        if let Some(old_c) = old_clip {
+                            mark_range_dirty(&live, &mut dirty, place.depth, old_c);
+                        }
+                        if let Some(new_c) = new_clip {
+                            mark_range_dirty(&live, &mut dirty, place.depth, new_c);
+                        }
+                    }
                 }
                 Tag::RemoveObject(remove) => {
-                    live.remove(&remove.depth);
+                    let old_clip = live
+                        .remove(&remove.depth)
+                        .and_then(|shown| shown.clip_depth);
                     dirty.insert(remove.depth);
+                    if let Some(old_c) = old_clip {
+                        live_masks.remove(&remove.depth);
+                        mark_range_dirty(&live, &mut dirty, remove.depth, old_c);
+                    }
                 }
                 Tag::ShowFrame => {
-                    for depth in std::mem::take(&mut dirty) {
-                        changes
-                            .entry(depth)
-                            .or_default()
-                            .push((frame, live.get(&depth).cloned()));
+                    if q0rg_id == MAIN && !self.vcams.is_empty() {
+                        let active_vcam = live.values().rev().find_map(|shown| {
+                            self.vcams
+                                .get(&shown.character)
+                                .map(|&bounds| self.vcam_camera_state(bounds, shown.matrix))
+                        });
+                        let cam_state = match active_vcam {
+                            Some(state) => {
+                                saw_vcam = true;
+                                state
+                            }
+                            None => default_cam,
+                        };
+                        let changed = last_cam.is_none_or(|prev| {
+                            (prev.center_x - cam_state.center_x).abs() > 0.01
+                                || (prev.center_y - cam_state.center_y).abs() > 0.01
+                                || (prev.zoom - cam_state.zoom).abs() > 1.0e-4
+                                || (prev.rotation - cam_state.rotation).abs() > 1.0e-4
+                        });
+                        if changed {
+                            vcam_keys.push(CameraKey {
+                                frame,
+                                state: cam_state,
+                                tween: Tween::None,
+                            });
+                            last_cam = Some(cam_state);
+                        }
                     }
+                    flush_dirty(
+                        frame,
+                        &mut dirty,
+                        &live,
+                        &live_masks,
+                        &mut changes,
+                        &self.vcams,
+                        &self.characters,
+                    );
                     frame = frame.saturating_add(1);
                 }
                 Tag::FrameLabel(label) => labels.push((frame, self.text(label.label))),
@@ -1470,123 +2013,182 @@ impl Converter {
             }
         }
         if !dirty.is_empty() {
-            for depth in std::mem::take(&mut dirty) {
-                changes
-                    .entry(depth)
-                    .or_default()
-                    .push((frame, live.get(&depth).cloned()));
-            }
+            flush_dirty(
+                frame,
+                &mut dirty,
+                &live,
+                &live_masks,
+                &mut changes,
+                &self.vcams,
+                &self.characters,
+            );
             frame = frame.saturating_add(1);
         }
         let frame_count = num_frames.max(frame).max(1);
+        if q0rg_id == MAIN && saw_vcam {
+            vcam_keys.retain(|key| key.frame < frame_count);
+            if !vcam_keys.is_empty() {
+                self.project.runtime.camera.enabled = true;
+                self.project.runtime.camera.keys = vcam_keys;
+            }
+        }
 
         let mut layers = Vec::new();
-        let mut depth_layers: Vec<(u16, u16)> = Vec::new();
-        let mut masks: Vec<(u16, u16, u16)> = Vec::new();
+        let mut mask_layer_ids: HashMap<(u16, u16), u16> = HashMap::new();
+        let mut mask_outer_refs: Vec<(u16, (u16, u16))> = Vec::new();
+        let mut masked_layers: Vec<(u16, (u16, u16))> = Vec::new();
         let mut names: HashMap<String, u32> = HashMap::new();
+        let mut used_instances: HashSet<u32> = HashSet::new();
         for (depth, entries) in &changes {
-            let layer_id = layers.len() as u16 + 1;
-            let mut placements = Vec::new();
-            let mut keys = BTreeSet::new();
-            let mut previous: Option<&Option<Shown>> = None;
-            let mut layer_name = None;
-            let mut clip = None;
-            for (at, shown) in entries {
-                if previous == Some(shown) {
-                    continue;
+            // Flash reuses display-list depth slots across a long movie: a
+            // depth that holds normal artwork on frame 0 may hold a clipping
+            // mask on frame 5000, or be clipped by different masks in different
+            // scenes. Split each depth by its exact `(role, active_mask)` stream
+            // so every mask clips only the frames it is live on, and later masks
+            // never steal targets from earlier scenes' masks.
+            let mut streams: BTreeSet<DepthStream> = BTreeSet::new();
+            for (_, shown) in entries {
+                if let Some(shown) = shown {
+                    streams.insert(shown.stream());
                 }
-                previous = Some(shown);
-                keys.insert(*at);
-                let Some(shown) = shown else {
-                    continue;
-                };
-                let Some(target) = self.characters.get(&shown.character).copied() else {
-                    continue;
-                };
-                if let Some(depth) = shown.clip_depth {
-                    clip = Some(depth);
-                }
-                if layer_name.is_none() {
-                    layer_name = shown.name.clone();
-                }
-                let (transform, hidden) = match affine_to_transform(shown.matrix) {
-                    Some(transform) => (transform, false),
-                    // Flash hides things by scaling them to nothing.
-                    None => (
-                        Transform2D {
-                            tx: shown.matrix.tx,
-                            ty: shown.matrix.ty,
-                            sx: 0.001,
-                            sy: 0.001,
-                            ..Transform2D::IDENTITY
-                        },
-                        true,
-                    ),
-                };
-                let mut fx = shown.fx;
-                if hidden {
-                    fx.opacity = 0.0;
-                }
-                if let Target::Q0rg(id) = target {
-                    if self.movie_clips.contains(&id) {
-                        // A movie clip runs its own timeline from when it appears.
-                        fx.q0rg_playback = Q0rgPlayback {
-                            placement_relative: true,
-                            ..Q0rgPlayback::default()
-                        };
+            }
+            for stream in streams {
+                let layer_id = layers.len() as u16 + 1;
+                let mut placements = Vec::new();
+                let mut keys = BTreeSet::new();
+                let mut previous: Option<&Shown> = None;
+                let mut layer_name = None;
+                let mut outer_mask: Option<(u16, u16)> = None;
+                let mut stream_instance_map: HashMap<u32, u32> = HashMap::new();
+                for (at, shown) in entries {
+                    if *at >= frame_count {
+                        continue;
+                    }
+                    let filtered = shown
+                        .as_ref()
+                        .filter(|candidate| candidate.stream() == stream);
+                    if previous == filtered {
+                        continue;
+                    }
+                    previous = filtered;
+                    keys.insert(*at);
+                    let Some(shown) = filtered else {
+                        continue;
+                    };
+                    // Flash V-Cam placements drive the native CameraTrack and stay invisible.
+                    if q0rg_id == MAIN && self.vcams.contains_key(&shown.character) {
+                        continue;
+                    }
+                    let Some(target) = self.characters.get(&shown.character).copied() else {
+                        continue;
+                    };
+                    if layer_name.is_none() {
+                        layer_name = shown.name.clone();
+                    }
+                    if outer_mask.is_none() {
+                        outer_mask = shown.masked_by;
+                    }
+                    let (transform, hidden) = match affine_to_transform(shown.matrix) {
+                        Some(transform) => (transform, false),
+                        // Flash hides things by scaling them to nothing.
+                        None => (
+                            Transform2D {
+                                tx: shown.matrix.tx,
+                                ty: shown.matrix.ty,
+                                sx: 0.001,
+                                sy: 0.001,
+                                ..Transform2D::IDENTITY
+                            },
+                            true,
+                        ),
+                    };
+                    let mut fx = shown.fx;
+                    if hidden {
+                        fx.opacity = 0.0;
+                    }
+                    if let Target::Q0rg(id) = target {
+                        if self.movie_clips.contains(&id) {
+                            // A movie clip runs its own timeline from when it appears.
+                            fx.q0rg_playback = Q0rgPlayback {
+                                placement_relative: true,
+                                ..Q0rgPlayback::default()
+                            };
+                        }
+                    }
+                    let instance_id =
+                        *stream_instance_map
+                            .entry(shown.instance)
+                            .or_insert_with(|| {
+                                if used_instances.insert(shown.instance) {
+                                    shown.instance
+                                } else {
+                                    let fresh_id = self.alloc_instance();
+                                    used_instances.insert(fresh_id);
+                                    fresh_id
+                                }
+                            });
+                    placements.push(Placement {
+                        pivot: None,
+                        instance_id,
+                        frame: *at,
+                        target,
+                        transform,
+                        tween: Tween::None,
+                        fx,
+                    });
+                    if let Some(name) = &shown.name {
+                        // q0s keeps names unique per timeline; Flash reuses them
+                        // for different objects on different frames.
+                        match names.get(name) {
+                            Some(owner) if *owner != instance_id => {
+                                self.note(
+                                    "an instance name used by several objects names only the first",
+                                );
+                            }
+                            _ => {
+                                names.insert(name.clone(), instance_id);
+                                self.project.runtime.instance_names.insert(
+                                    InstanceKey {
+                                        q0rg_id,
+                                        instance_id,
+                                    },
+                                    name.clone(),
+                                );
+                            }
+                        }
                     }
                 }
-                placements.push(Placement {
-                    pivot: None,
-                    instance_id: shown.instance,
-                    frame: *at,
-                    target,
-                    transform,
-                    tween: Tween::None,
-                    fx,
+                if placements.is_empty() {
+                    continue;
+                }
+                self.keyframes += keys.len();
+                let default_name = match stream {
+                    DepthStream::Mask { clip_depth } => {
+                        mask_layer_ids.insert((*depth, clip_depth), layer_id);
+                        if let Some(outer) = outer_mask {
+                            mask_outer_refs.push((layer_id, outer));
+                        }
+                        format!("depth {depth} mask..={clip_depth}")
+                    }
+                    DepthStream::Normal { masked_by } => {
+                        if let Some(mask_key) = masked_by {
+                            masked_layers.push((layer_id, mask_key));
+                            format!("depth {depth} (mask {}..={})", mask_key.0, mask_key.1)
+                        } else {
+                            format!("depth {depth}")
+                        }
+                    }
+                };
+                layers.push(Layer {
+                    layer_id,
+                    timeline_frame_count: None,
+                    name: layer_name.unwrap_or(default_name),
+                    explicit_keyframes: keys.into_iter().collect(),
+                    placements,
                 });
-                if let Some(name) = &shown.name {
-                    // q0s keeps names unique per timeline; Flash reuses them
-                    // for different objects on different frames.
-                    match names.get(name) {
-                        Some(owner) if *owner != shown.instance => {
-                            self.note(
-                                "an instance name used by several objects names only the first",
-                            );
-                        }
-                        _ => {
-                            names.insert(name.clone(), shown.instance);
-                            self.project.runtime.instance_names.insert(
-                                InstanceKey {
-                                    q0rg_id,
-                                    instance_id: shown.instance,
-                                },
-                                name.clone(),
-                            );
-                        }
-                    }
-                }
             }
-            if placements.is_empty() {
-                continue;
-            }
-            self.keyframes += keys.len();
-            if let Some(clip) = clip {
-                masks.push((layer_id, *depth, clip));
-            }
-            depth_layers.push((*depth, layer_id));
-            layers.push(Layer {
-                layer_id,
-                timeline_frame_count: None,
-                name: layer_name.unwrap_or_else(|| format!("depth {depth}")),
-                explicit_keyframes: keys.into_iter().filter(|key| *key < frame_count).collect(),
-                placements: placements
-                    .into_iter()
-                    .filter(|placement| placement.frame < frame_count)
-                    .collect(),
-            });
         }
-        for (mask_layer, depth, clip) in masks {
+        for (&(_, _), &mask_layer) in &mask_layer_ids {
             self.project.layer_metadata.insert(
                 LayerKey {
                     q0rg_id,
@@ -1594,19 +2196,33 @@ impl Converter {
                 },
                 LayerMetadata {
                     kind: LayerKind::Mask,
+                    locked: true,
+                    mask_preview: true,
                     ..LayerMetadata::default()
                 },
             );
-            for (masked_depth, layer_id) in &depth_layers {
-                if *masked_depth > depth && *masked_depth <= clip {
-                    let key = LayerKey {
+        }
+        for (mask_layer, outer_key) in mask_outer_refs {
+            if let Some(&outer_layer_id) = mask_layer_ids.get(&outer_key) {
+                if outer_layer_id != mask_layer {
+                    if let Some(meta) = self.project.layer_metadata.get_mut(&LayerKey {
                         q0rg_id,
-                        layer_id: *layer_id,
-                    };
-                    let entry = self.project.layer_metadata.entry(key).or_default();
-                    if entry.kind == LayerKind::Normal && entry.mask_layer_id.is_none() {
-                        entry.mask_layer_id = Some(mask_layer);
+                        layer_id: mask_layer,
+                    }) {
+                        meta.mask_layer_id = Some(outer_layer_id);
                     }
+                }
+            }
+        }
+        for (layer_id, mask_key) in masked_layers {
+            if let Some(&mask_layer_id) = mask_layer_ids.get(&mask_key) {
+                let entry = self
+                    .project
+                    .layer_metadata
+                    .entry(LayerKey { q0rg_id, layer_id })
+                    .or_default();
+                if entry.kind == LayerKind::Normal {
+                    entry.mask_layer_id = Some(mask_layer_id);
                 }
             }
         }
@@ -1621,6 +2237,7 @@ impl Converter {
                     .or_default()
                     .push(translation);
             }
+            let mut scripted_frames = Vec::new();
             for (at, parts) in &by_frame {
                 let complete = parts.iter().all(|part| part.complete);
                 if complete {
@@ -1632,20 +2249,25 @@ impl Converter {
                 for part in parts {
                     source.push_str(&part.source);
                 }
-                self.project.runtime.frame_scripts.push(FrameScript {
-                    q0rg_id,
+                if !source.trim().is_empty() {
+                    scripted_frames.push(*at);
+                    self.project.runtime.frame_scripts.push(FrameScript {
+                        q0rg_id,
+                        layer_id,
+                        frame: *at,
+                        source,
+                    });
+                }
+            }
+            if !scripted_frames.is_empty() {
+                layers.push(Layer {
                     layer_id,
-                    frame: *at,
-                    source,
+                    timeline_frame_count: None,
+                    name: "actions".into(),
+                    explicit_keyframes: scripted_frames,
+                    placements: Vec::new(),
                 });
             }
-            layers.push(Layer {
-                layer_id,
-                timeline_frame_count: None,
-                name: "actions".into(),
-                explicit_keyframes: by_frame.keys().copied().collect(),
-                placements: Vec::new(),
-            });
         }
         // Flash resolves a label to its first frame; q0s keeps names unique.
         let mut seen = HashSet::new();
@@ -1732,13 +2354,15 @@ impl Converter {
             });
         }
         self.layers += layers.len();
-        Q0rg {
+        let mut q0rg = Q0rg {
             q0rg_id,
             name: name.to_string(),
             frame_count,
             script: String::new(),
             layers,
-        }
+        };
+        crate::normalize_folder_layer_order(&mut q0rg, &self.project.layer_metadata);
+        q0rg
     }
 
     /// Stream sound: one clip per unbroken run of blocks, synced to frames.
@@ -1886,10 +2510,7 @@ impl Converter {
         true
     }
 
-    /// AVM1 frame code to q0lang: expressions, variables, clip properties,
-    /// `if`/`else` and timeline control. Code beyond that (calls, objects,
-    /// loops, `&&` chains) keeps the whole script as `# AS:` lines.
-    fn translate(&mut self, data: &[u8]) -> Translation {
+    fn translate_body(&self, data: &[u8], target_root: bool) -> Result<TranslatedBody, ()> {
         let mut reader = swf::avm1::read::Reader::new(data, self.version);
         let mut actions = Vec::new();
         loop {
@@ -1907,20 +2528,31 @@ impl Converter {
             pool: Vec::new(),
             timeline: false,
             app: false,
+            target_root,
         };
         let mut lines = Vec::new();
         let mut stack = Vec::new();
-        let result = decompiler.block(0, actions.len(), &mut stack, &mut lines, 0);
-        let (timeline, app) = (decompiler.timeline, decompiler.app);
-        let mut source = String::new();
-        if result.is_ok() {
-            if timeline {
+        decompiler.block(0, actions.len(), &mut stack, &mut lines, 0)?;
+        Ok(TranslatedBody {
+            lines,
+            timeline: decompiler.timeline,
+            app: decompiler.app,
+        })
+    }
+
+    /// AVM1 frame code to q0lang: expressions, variables, clip properties,
+    /// `if`/`else` and timeline control. Code beyond that (calls, objects,
+    /// loops, `&&` chains) keeps the whole script as `# AS:` lines.
+    fn translate(&mut self, data: &[u8]) -> Translation {
+        if let Ok(body) = self.translate_body(data, false) {
+            let mut source = String::new();
+            if body.timeline {
                 source.push_str("import q0.timeline\n");
             }
-            if app {
+            if body.app {
                 source.push_str("import q0.app\n");
             }
-            for line in lines {
+            for line in body.lines {
                 source.push_str(&line);
                 source.push('\n');
             }
@@ -1929,8 +2561,14 @@ impl Converter {
                 complete: true,
             };
         }
+        let mut reader = swf::avm1::read::Reader::new(data, self.version);
+        let mut actions = Vec::new();
+        while let Ok(action) = reader.read_action() {
+            actions.push(action);
+        }
+        let mut source = String::new();
         source.push_str("# Flash2Q0: this frame's ActionScript is not translated yet.\n");
-        for (_, action) in actions.iter().take(400) {
+        for action in actions.iter().take(400) {
             source.push_str("# AS: ");
             source.push_str(&describe(action));
             source.push('\n');
@@ -2078,6 +2716,12 @@ impl Expr {
     }
 }
 
+struct TranslatedBody {
+    lines: Vec<String>,
+    timeline: bool,
+    app: bool,
+}
+
 type Untranslatable = ();
 
 struct Decompiler<'a, 'b> {
@@ -2088,6 +2732,8 @@ struct Decompiler<'a, 'b> {
     pool: Vec<String>,
     timeline: bool,
     app: bool,
+    /// Button actions target the main timeline rather than the button's own UP/OVER/DOWN frames.
+    target_root: bool,
 }
 
 fn q0lang_name(segment: &str) -> bool {
@@ -2201,8 +2847,105 @@ impl Decompiler<'_, '_> {
     }
 
     fn goto_line(&mut self, play: bool, target: String) -> String {
-        self.timeline = true;
-        format!("{} {target}", if play { "gorun!" } else { "gostop!" })
+        if self.target_root {
+            format!("{} {target}", if play { "rootrun!" } else { "rootstop!" })
+        } else {
+            self.timeline = true;
+            format!("{} {target}", if play { "gorun!" } else { "gostop!" })
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn call_timeline_method(
+        &mut self,
+        is_root: bool,
+        is_self: bool,
+        method: &str,
+        args: &[Expr],
+        indent: &str,
+        stack: &mut Vec<Expr>,
+        out: &mut Vec<String>,
+    ) -> Result<(), Untranslatable> {
+        let on_root = is_root || (is_self && self.target_root);
+        let target_arg = |expr: &Expr| -> String {
+            match expr.number {
+                Some(number) => (number as i64 - 1).max(0).to_string(),
+                None if expr.text.is_some() => expr.code.clone(),
+                None => format!("({} - 1)", expr.code),
+            }
+        };
+        if method.eq_ignore_ascii_case("stop") && args.is_empty() && (on_root || is_self) {
+            if on_root {
+                out.push(format!("{indent}rootstop!"));
+            } else {
+                self.timeline = true;
+                out.push(format!("{indent}stop!"));
+            }
+            stack.push(Expr::code("null".to_string()));
+            return Ok(());
+        }
+        if method.eq_ignore_ascii_case("play") && args.is_empty() && (on_root || is_self) {
+            if on_root {
+                out.push(format!("{indent}rootrun!"));
+            } else {
+                self.timeline = true;
+                out.push(format!("{indent}play!"));
+            }
+            stack.push(Expr::code("null".to_string()));
+            return Ok(());
+        }
+        if (method.eq_ignore_ascii_case("gotoandplay")
+            || method.eq_ignore_ascii_case("gotoandstop"))
+            && args.len() == 1
+            && (on_root || is_self)
+        {
+            let play = method.eq_ignore_ascii_case("gotoandplay");
+            let target = target_arg(&args[0]);
+            if on_root {
+                out.push(format!(
+                    "{indent}{} {target}",
+                    if play { "rootrun!" } else { "rootstop!" }
+                ));
+            } else {
+                self.timeline = true;
+                out.push(format!(
+                    "{indent}{} {target}",
+                    if play { "gorun!" } else { "gostop!" }
+                ));
+            }
+            stack.push(Expr::code("null".to_string()));
+            return Ok(());
+        }
+        if method.eq_ignore_ascii_case("nextframe") && args.is_empty() && is_self && !on_root {
+            self.timeline = true;
+            out.push(format!("{indent}gonext!"));
+            stack.push(Expr::code("null".to_string()));
+            return Ok(());
+        }
+        if method.eq_ignore_ascii_case("prevframe") && args.is_empty() && is_self && !on_root {
+            self.timeline = true;
+            out.push(format!("{indent}goprev!"));
+            stack.push(Expr::code("null".to_string()));
+            return Ok(());
+        }
+        if (method.eq_ignore_ascii_case("getbytesloaded")
+            || method.eq_ignore_ascii_case("getbytestotal"))
+            && args.is_empty()
+            && (is_root || is_self)
+        {
+            stack.push(Expr {
+                code: "100".to_string(),
+                text: None,
+                number: Some(100.0),
+            });
+            return Ok(());
+        }
+        if method.eq_ignore_ascii_case("getframesloaded") && args.is_empty() && (is_root || is_self)
+        {
+            stack.push(Expr::code("_totalframes".to_string()));
+            return Ok(());
+        }
+        Err(())
     }
 
     /// Translates actions `start..end` into `out`, indented by `depth`.
@@ -2302,17 +3045,58 @@ impl Decompiler<'_, '_> {
                     let property = Self::pop(stack)?.number.ok_or(())? as usize;
                     let target = Self::pop(stack)?;
                     let property = *CLIP_PROPERTIES.get(property).ok_or(())?;
-                    let target = target.text.ok_or(())?;
-                    let name = if target.is_empty() || target == "this" {
+                    let target_name = target.text.as_deref().unwrap_or(target.code.as_str());
+                    let name = if target_name.is_empty() || target_name == "this" {
                         property.to_string()
                     } else {
-                        format!("{}.{property}", variable_path(&target).ok_or(())?)
+                        format!("{}.{property}", variable_path(target_name).ok_or(())?)
                     };
                     match value {
                         Some(value) => out.push(format!("{indent}{name} = {}", value.code)),
                         None => stack.push(Expr::code(name)),
                     }
                 }
+                Action::CallMethod => {
+                    let method = Self::pop(stack)?.text.ok_or(())?;
+                    let object = Self::pop(stack)?;
+                    let argc = Self::pop(stack)?.number.ok_or(())?;
+                    if !argc.is_finite() || argc < 0.0 || argc > 16.0 || argc.fract() != 0.0 {
+                        return Err(());
+                    }
+                    let mut args = Vec::with_capacity(argc as usize);
+                    for _ in 0..(argc as usize) {
+                        args.push(Self::pop(stack)?);
+                    }
+                    let is_root = matches!(object.code.as_str(), "_root" | "_level0");
+                    let is_self = object.code.is_empty() || object.code == "this";
+                    self.call_timeline_method(
+                        is_root, is_self, &method, &args, &indent, stack, out,
+                    )?;
+                }
+                Action::CallFunction => {
+                    let func = Self::pop(stack)?.text.ok_or(())?;
+                    let argc = Self::pop(stack)?.number.ok_or(())?;
+                    if !argc.is_finite() || argc < 0.0 || argc > 16.0 || argc.fract() != 0.0 {
+                        return Err(());
+                    }
+                    let mut args = Vec::with_capacity(argc as usize);
+                    for _ in 0..(argc as usize) {
+                        args.push(Self::pop(stack)?);
+                    }
+                    if func.eq_ignore_ascii_case("stopallsounds") && args.is_empty() {
+                        stack.push(Expr::code("null".to_string()));
+                    } else {
+                        self.call_timeline_method(false, true, &func, &args, &indent, stack, out)?;
+                    }
+                }
+                Action::WaitForFrame(_) => {
+                    // A local q0s file is always completely loaded, so the
+                    // guarded actions always run without skipping.
+                }
+                Action::WaitForFrame2(_) => {
+                    Self::pop(stack)?;
+                }
+                Action::StopSounds | Action::ToggleQuality => {}
                 Action::Equals | Action::Equals2 | Action::StrictEquals | Action::StringEquals => {
                     Self::binary(stack, "==")?;
                 }
@@ -2338,12 +3122,20 @@ impl Decompiler<'_, '_> {
                     stack.push(Expr::code(format!("({} - 1)", value.code)));
                 }
                 Action::Stop => {
-                    self.timeline = true;
-                    out.push(format!("{indent}stop!"));
+                    if self.target_root {
+                        out.push(format!("{indent}rootstop!"));
+                    } else {
+                        self.timeline = true;
+                        out.push(format!("{indent}stop!"));
+                    }
                 }
                 Action::Play => {
-                    self.timeline = true;
-                    out.push(format!("{indent}play!"));
+                    if self.target_root {
+                        out.push(format!("{indent}rootrun!"));
+                    } else {
+                        self.timeline = true;
+                        out.push(format!("{indent}play!"));
+                    }
                 }
                 Action::NextFrame => {
                     self.timeline = true;
@@ -2750,6 +3542,8 @@ mod tests {
             fonts: HashMap::new(),
             sounds: HashMap::new(),
             exports: HashMap::new(),
+            shape_bounds: HashMap::new(),
+            vcams: HashMap::new(),
             jpeg_tables: None,
             folders: Vec::new(),
             notes: BTreeMap::new(),
@@ -2818,5 +3612,226 @@ mod tests {
             a_add: 0,
         });
         assert!(plain.tint.is_none() && (plain.opacity - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn preloader_wait_for_frame_and_root_calls_translate_to_q0lang() {
+        let mut convert = Converter {
+            version: 6,
+            project: ProjectV2 {
+                meta: ProjectMeta {
+                    name: "test".into(),
+                    fps: 24,
+                    stage_width: 550,
+                    stage_height: 400,
+                    background_color: Rgba {
+                        r: 255,
+                        g: 255,
+                        b: 255,
+                        a: 255,
+                    },
+                    entry_q0rg_id: MAIN,
+                },
+                assets: Vec::new(),
+                asset_names: HashMap::new(),
+                asset_appearances: Default::default(),
+                layer_metadata: HashMap::new(),
+                audio_clips: Vec::new(),
+                runtime: Default::default(),
+                q0rgs: Vec::new(),
+            },
+            next_asset: 1,
+            next_q0rg: MAIN + 1,
+            next_instance: 1,
+            characters: HashMap::new(),
+            movie_clips: HashSet::new(),
+            bitmaps: HashMap::new(),
+            fonts: HashMap::new(),
+            sounds: HashMap::new(),
+            exports: HashMap::new(),
+            shape_bounds: HashMap::new(),
+            vcams: HashMap::new(),
+            jpeg_tables: None,
+            folders: Vec::new(),
+            notes: BTreeMap::new(),
+            layers: 0,
+            keyframes: 0,
+            scripts: ScriptCounts::default(),
+        };
+        // WaitForFrame(5761, skip 2); GotoFrame(65); Play; End
+        let wait_bytes: &[u8] = &[
+            0x8a, 0x03, 0x00, 0x81, 0x16, 0x02, 0x81, 0x02, 0x00, 0x41, 0x00, 0x06, 0x00,
+        ];
+        let t = convert.translate(wait_bytes);
+        assert!(t.complete, "WaitForFrame should translate cleanly");
+        assert!(t.source.contains("gorun! 65"), "got: {}", t.source);
+
+        // Button on(release) { _root.play(); }
+        let btn_play: &[u8] = &[
+            0x96, 0x10, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, b'_',
+            b'r', b'o', b'o', b't', 0x00, 0x1c, 0x96, 0x06, 0x00, 0x00, b'p', b'l', b'a', b'y',
+            0x00, 0x52, 0x17, 0x00,
+        ];
+        let body = convert
+            .translate_body(btn_play, true)
+            .expect("_root.play() should translate");
+        assert_eq!(body.lines, vec!["rootrun!".to_string()]);
+    }
+
+    #[test]
+    fn swf_overlapping_scene_masks_split_target_depths_and_enable_preview() {
+        use q0s_format::v2::{validate, Anchor, Path as VectorPath, VectorAsset};
+
+        let mut convert = Converter {
+            version: 10,
+            project: ProjectV2 {
+                meta: ProjectMeta {
+                    name: "mask-test".into(),
+                    fps: 24,
+                    stage_width: 550,
+                    stage_height: 400,
+                    background_color: Rgba {
+                        r: 255,
+                        g: 255,
+                        b: 255,
+                        a: 255,
+                    },
+                    entry_q0rg_id: MAIN,
+                },
+                assets: vec![Asset::Vector(VectorAsset {
+                    asset_id: 1,
+                    paths: vec![VectorPath {
+                        anchors: vec![
+                            Anchor {
+                                point: Vec2::new(0.0, 0.0),
+                                in_handle: None,
+                                out_handle: None,
+                            },
+                            Anchor {
+                                point: Vec2::new(50.0, 0.0),
+                                in_handle: None,
+                                out_handle: None,
+                            },
+                            Anchor {
+                                point: Vec2::new(50.0, 50.0),
+                                in_handle: None,
+                                out_handle: None,
+                            },
+                        ],
+                        closed: true,
+                    }],
+                    fill: Some(Rgba {
+                        r: 255,
+                        g: 0,
+                        b: 0,
+                        a: 255,
+                    }),
+                    stroke: None,
+                })],
+                asset_names: HashMap::new(),
+                asset_appearances: Default::default(),
+                layer_metadata: HashMap::new(),
+                audio_clips: Vec::new(),
+                runtime: Default::default(),
+                q0rgs: Vec::new(),
+            },
+            next_asset: 2,
+            next_q0rg: MAIN + 1,
+            next_instance: 1,
+            characters: HashMap::from([(1, Target::Asset(1))]),
+            movie_clips: HashSet::new(),
+            bitmaps: HashMap::new(),
+            fonts: HashMap::new(),
+            sounds: HashMap::new(),
+            exports: HashMap::new(),
+            shape_bounds: HashMap::new(),
+            vcams: HashMap::new(),
+            jpeg_tables: None,
+            folders: Vec::new(),
+            notes: BTreeMap::new(),
+            layers: 0,
+            keyframes: 0,
+            scripts: ScriptCounts::default(),
+        };
+        let place = |depth: u16, clip_depth: Option<u16>| {
+            Tag::PlaceObject(Box::new(PlaceObject {
+                version: 2,
+                action: PlaceObjectAction::Place(1),
+                depth,
+                matrix: Some(Matrix::IDENTITY),
+                color_transform: None,
+                ratio: None,
+                name: None,
+                clip_depth,
+                class_name: None,
+                filters: None,
+                background_color: None,
+                blend_mode: None,
+                clip_actions: None,
+                has_image: false,
+                is_bitmap_cached: None,
+                is_visible: None,
+                amf_data: None,
+            }))
+        };
+        let remove = |depth: u16| {
+            Tag::RemoveObject(swf::RemoveObject {
+                depth,
+                character_id: None,
+            })
+        };
+        // Frame 0: mask A at depth 1..=5 clips target at depth 3.
+        // Frame 1: mask A removed, mask B at depth 2..=5 clips same depth 3 (kept alive across frames!).
+        // Frame 2: mask B removed, depth 3 becomes unmasked.
+        let tags = vec![
+            place(1, Some(5)),
+            place(3, None),
+            Tag::ShowFrame,
+            remove(1),
+            place(2, Some(5)),
+            Tag::ShowFrame,
+            remove(2),
+            Tag::ShowFrame,
+        ];
+        let main = convert.timeline(MAIN, "Main timeline", &tags, 3);
+        convert.project.q0rgs.push(main);
+        validate(&convert.project).expect("split masked streams must pass full project validation");
+
+        let main = &convert.project.q0rgs[0];
+        let mask_ids: Vec<u16> = main
+            .layers
+            .iter()
+            .filter(|layer| {
+                convert.project.layer_metadata(MAIN, layer.layer_id).kind == LayerKind::Mask
+            })
+            .map(|layer| layer.layer_id)
+            .collect();
+        assert_eq!(mask_ids.len(), 2, "both scene masks must exist");
+        for &mask_id in &mask_ids {
+            let meta = convert.project.layer_metadata(MAIN, mask_id);
+            assert!(meta.mask_preview, "SWF mask must enable mask_preview");
+            assert!(meta.locked, "SWF mask must be locked for preview");
+            let has_target = main.layers.iter().any(|layer| {
+                convert
+                    .project
+                    .layer_metadata(MAIN, layer.layer_id)
+                    .mask_layer_id
+                    == Some(mask_id)
+            });
+            assert!(
+                has_target,
+                "each scene mask must clip its own target stream"
+            );
+        }
+        let has_unmasked_frame2 = main.layers.iter().any(|layer| {
+            let meta = convert.project.layer_metadata(MAIN, layer.layer_id);
+            meta.kind == LayerKind::Normal
+                && meta.mask_layer_id.is_none()
+                && layer.placements.iter().any(|p| p.frame == 2)
+        });
+        assert!(
+            has_unmasked_frame2,
+            "depth 3 must become an unmasked layer once mask B is removed on frame 2"
+        );
     }
 }

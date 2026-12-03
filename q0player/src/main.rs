@@ -32,9 +32,11 @@ fn print_help() {
     );
 }
 
-/// The app this program carries, when Q0Build made it a QIR app; or the
-/// bundle `--qir file` names, for Q0Build's test runs.
-fn qir_bundle(arguments: &[OsString]) -> Option<Result<q0qir::Bundle, String>> {
+/// The app this program carries, when a QIR bundle is attached, or the
+/// bundle `--qir file` names.
+fn qir_bundle(
+    arguments: &[OsString],
+) -> Option<Result<q0qir::Bundle, q0player::ui::qir_app::QirErrorInfo>> {
     let path = match arguments {
         [flag, path, ..] if flag == "--qir" => PathBuf::from(path),
         _ => {
@@ -56,25 +58,12 @@ fn qir_bundle(arguments: &[OsString]) -> Option<Result<q0qir::Bundle, String>> {
         }
         other => other,
     };
-    Some(bundle.map_err(|error| error.to_string()))
+    Some(bundle.map_err(|error| q0player::ui::qir_app::QirErrorInfo::from_bundle_error(&error)))
 }
 
 fn main() -> Result<(), eframe::Error> {
     let arguments: Vec<OsString> = std::env::args_os().skip(1).collect();
     if let Some(bundle) = qir_bundle(&arguments) {
-        let bundle = match bundle {
-            Ok(bundle) => bundle,
-            Err(error) => {
-                rfd::MessageDialog::new()
-                    .set_level(rfd::MessageLevel::Error)
-                    .set_title("This app cannot start")
-                    .set_description(format!(
-                        "{error}\n\nDownload it again or ask its author for a new copy."
-                    ))
-                    .show();
-                return Ok(());
-            }
-        };
         let skip = usize::from(arguments.first().is_some_and(|flag| flag == "--qir")) * 2;
         let args = arguments
             .iter()

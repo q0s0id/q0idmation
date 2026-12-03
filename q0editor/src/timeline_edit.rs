@@ -1397,7 +1397,11 @@ pub fn insert_hold_frame_before(
     }
 
     for clip in &mut project.audio_clips {
-        if clip.q0rg_id == q0rg_id && clip.layer_id == layer_id && clip.start_frame >= frame {
+        if clip.q0rg_id == q0rg_id
+            && clip.layer_id == layer_id
+            && clip.start_frame >= frame
+            && !(frame == 0 && clip.start_frame == 0)
+        {
             clip.start_frame = clip.start_frame.checked_add(1)?;
         }
     }
@@ -1945,18 +1949,22 @@ pub fn remove_selected_frame_cells(
             shifted_audio.push(clip);
             continue;
         };
-        let end_frame = q0s_format::v2::audio_clip_end_frame(project, clip)
-            .unwrap_or_else(|| clip.start_frame.saturating_add(1));
-        if removed_frames
-            .iter()
-            .any(|frame| *frame >= clip.start_frame && *frame < end_frame)
-        {
-            continue;
-        }
         let Some(start_frame) = compact_frame_after_removal(clip.start_frame, removed_frames)
         else {
             continue;
         };
+        if let Some(duration) = clip.duration_frames {
+            let old_end = clip.start_frame.saturating_add(duration);
+            let removed_inside = removed_frames
+                .iter()
+                .filter(|&&f| f > clip.start_frame && f < old_end)
+                .count() as u16;
+            let remaining = duration.saturating_sub(removed_inside);
+            if remaining == 0 {
+                continue;
+            }
+            clip.duration_frames = Some(remaining);
+        }
         clip.start_frame = start_frame;
         shifted_audio.push(clip);
     }
@@ -3417,6 +3425,8 @@ mod tests {
                 hidden: false,
                 locked: false,
                 mask_preview: false,
+                raster: false,
+                fx: Default::default(),
             },
         );
         project.layer_metadata.insert(
@@ -3429,6 +3439,8 @@ mod tests {
                 hidden: false,
                 locked: false,
                 mask_preview: false,
+                raster: false,
+                fx: Default::default(),
             },
         );
 

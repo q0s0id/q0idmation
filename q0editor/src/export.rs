@@ -206,6 +206,30 @@ pub fn export_with_embedded_dependencies(
     })
 }
 
+/// Fast disposable `.q0s` serialization for Fast Preview: embeds external
+/// dependencies in place (without cloning the whole project twice), writes
+/// stored deflate (`level = 0`) so both export and `q0player` load run at
+/// memory-copy speed, and skips the permanent-file parse-back roundtrip.
+pub fn export_fast_preview_bytes(
+    project: ProjectV2,
+    source_project_path: Option<&Path>,
+) -> Result<Vec<u8>, String> {
+    let mut project = if project.runtime.physics.bodies.is_empty()
+        && project.runtime.physics.scenes.is_empty()
+        && project.runtime.particles.emitters.is_empty()
+    {
+        project
+    } else {
+        crate::physics::for_player(&project)
+    };
+    if !project.runtime.project_graph.nodes.is_empty() {
+        let mut active_movies = std::collections::HashSet::new();
+        project = bundle_project_recursive(&project, source_project_path, 0, &mut active_movies)?;
+    }
+    q0s_format::write_q0s_v2_with_level(&project, 0)
+        .map_err(|error| format!("serialize fast preview q0s: {error}"))
+}
+
 /// Atomically publish a self-contained runtime q0s and verify the bytes after
 /// they reach disk. This is the non-UI equivalent of q0enc's q0s export path.
 pub fn export_bundled_q0s_to_path(

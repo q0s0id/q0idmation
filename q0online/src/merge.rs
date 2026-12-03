@@ -22,7 +22,7 @@ pub fn merge_projects(
     theirs: &ProjectV2,
     renumber: bool,
 ) -> Result<ProjectV2> {
-    merge(base, ours, theirs, renumber, true)
+    merge(base, ours, theirs, renumber, true).map(|(project, _)| project)
 }
 
 /// `merge_projects` for clients carrying their own work across server events.
@@ -35,7 +35,106 @@ pub fn merge_projects_trusted(
     theirs: &ProjectV2,
     renumber: bool,
 ) -> Result<ProjectV2> {
-    merge(base, ours, theirs, renumber, false)
+    merge(base, ours, theirs, renumber, false).map(|(project, _)| project)
+}
+
+/// Merge a local document and report the identity changes made to its new
+/// resources. The editor needs them to keep earlier gesture boundaries valid.
+pub fn merge_projects_with_remaps(
+    base: &ProjectV2,
+    ours: &ProjectV2,
+    theirs: &ProjectV2,
+) -> Result<(ProjectV2, Vec<IdRemap>)> {
+    merge(base, ours, theirs, true, false)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum IdRemap {
+    Asset { old: u16, new: u16 },
+    Layer { q0rg_id: u16, old: u16, new: u16 },
+}
+impl IdRemap {
+    pub fn old_key(self) -> ResourceKey {
+        match self {
+            Self::Asset { old, .. } => ResourceKey::Asset { asset_id: old },
+            Self::Layer { q0rg_id, old, .. } => ResourceKey::Layer {
+                q0rg_id,
+                layer_id: old,
+            },
+        }
+    }
+
+    pub fn apply_to_patch(self, patch: &mut ProjectPatch) {
+        let old_key = self.old_key();
+        for change in &mut patch.changes {
+            let resource = change.key == old_key;
+            match self {
+                Self::Asset { old, new } => {
+                    if resource {
+                        change.key = ResourceKey::Asset { asset_id: new };
+                    }
+                    for value in change.before.iter_mut().chain(&mut change.after) {
+                        match value {
+                            ResourceValue::Asset(record) if resource => {
+                                set_asset_id(&mut record.asset, new)
+                            }
+                            ResourceValue::Layer(record) => {
+                                for placement in &mut record.layer.placements {
+                                    if placement.target == v2::Target::Asset(old) {
+                                        placement.target = v2::Target::Asset(new);
+                                    }
+                                }
+                            }
+                            ResourceValue::AudioClips(clips) => {
+                                for clip in clips {
+                                    if clip.asset_id == old {
+                                        clip.asset_id = new;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Self::Layer { q0rg_id, old, new } => {
+                    if resource {
+                        change.key = ResourceKey::Layer {
+                            q0rg_id,
+                            layer_id: new,
+                        };
+                    }
+                    let same_timeline = matches!(change.key, ResourceKey::Layer { q0rg_id: id, .. } if id == q0rg_id);
+                    for value in change.before.iter_mut().chain(&mut change.after) {
+                        match value {
+                            ResourceValue::Layer(record) if same_timeline => {
+                                if resource {
+                                    record.layer.layer_id = new;
+                                }
+                                if let Some(meta) = &mut record.metadata {
+                                    remap_layer_metadata(meta, old, new);
+                                }
+                            }
+                            ResourceValue::AudioClips(clips) => {
+                                for clip in clips {
+                                    if clip.q0rg_id == q0rg_id && clip.layer_id == old {
+                                        clip.layer_id = new;
+                                    }
+                                }
+                            }
+                            ResourceValue::Runtime(runtime) => {
+                                for script in &mut runtime.frame_scripts {
+                                    if script.q0rg_id == q0rg_id && script.layer_id == old {
+                                        script.layer_id = new;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn merge(
@@ -44,13 +143,13 @@ fn merge(
     theirs: &ProjectV2,
     renumber: bool,
     full: bool,
-) -> Result<ProjectV2> {
+) -> Result<(ProjectV2, Vec<IdRemap>)> {
     let renumbered = if renumber {
         renumber_created(base, ours, theirs)
     } else {
         None
     };
-    let ours = renumbered.as_ref().unwrap_or(ours);
+    let ours = renumbered.as_ref().map_or(ours, |(project, _)| project);
     let b = entities(base);
     let o = entities(ours);
     let t = entities(theirs);
@@ -72,7 +171,68 @@ fn merge(
         ErrorCode::TooLarge => e,
         _ => unmergeable(e.message),
     })?;
-    Ok(project)
+    Ok((
+        project,
+        renumbered.map_or_else(Vec::new, |(_, remaps)| remaps),
+    ))
+}
+
+/// Apply a local history step against the current room without restoring a
+/// project snapshot. Concurrent edits to independent fields survive. A step
+/// whose target was replaced must be discarded by the caller before applying.
+pub fn apply_personal_history(project: &ProjectV2, patch: &ProjectPatch) -> Result<ProjectV2> {
+    let mut records = entities(project);
+    let mut structural = false;
+    for change in &patch.changes {
+        let before = change.before.as_ref();
+        let after = change.after.as_ref();
+        let current = records.get(&change.key);
+        let next = match (before, after, current) {
+            (Some(before), Some(after), Some(current)) if position(before) == position(after) => {
+                let mut merged = merge_resource(
+                    project,
+                    &change.key,
+                    Some(before),
+                    Some(after),
+                    Some(current),
+                )?;
+                if let Some(position_out) = merged.as_mut().and_then(position_mut) {
+                    *position_out = position(current);
+                }
+                merged
+            }
+            (Some(before), Some(after), Some(current))
+                if same_content(Some(before), Some(after))
+                    && position(before) == position(current) =>
+            {
+                let mut reordered = current.clone();
+                if let Some(index) = position_mut(&mut reordered) {
+                    *index = position(after);
+                }
+                structural = true;
+                Some(reordered)
+            }
+            (Some(before), None, Some(current)) if same_content(Some(before), Some(current)) => {
+                None
+            }
+            _ if before == current => {
+                structural = true;
+                after.cloned()
+            }
+            _ => return Err(conflict(project, &change.key)),
+        };
+        if let Some(next) = next {
+            records.insert(change.key.clone(), next);
+        } else {
+            records.remove(&change.key);
+        }
+    }
+    let next = project_from_entities(&records)?;
+    if structural && entities(&next) != records {
+        return Err(unmergeable("the room's resource order changed".into()));
+    }
+    v2::validate(&next).map_err(|error| unmergeable(error.to_string()))?;
+    Ok(next)
 }
 
 fn unmergeable(detail: String) -> OnlineError {
@@ -400,6 +560,7 @@ fn set_asset_id(asset: &mut Asset, id: u16) {
         Asset::Q0v(a) => a.asset_id = id,
         Asset::Rig(a) => a.asset_id = id,
         Asset::Model(a) => a.asset_id = id,
+        Asset::Raster(a) => a.asset_id = id,
     }
 }
 fn fresh(used: &mut HashSet<u16>) -> Option<u16> {
@@ -446,6 +607,15 @@ fn remap_asset(project: &mut ProjectV2, old: u16, new: u16) {
         }
     }
 }
+fn remap_layer_metadata(meta: &mut LayerMetadata, old: u16, new: u16) {
+    if meta.parent_folder_id == Some(old) {
+        meta.parent_folder_id = Some(new);
+    }
+    if meta.mask_layer_id == Some(old) {
+        meta.mask_layer_id = Some(new);
+    }
+}
+
 fn remap_layer(project: &mut ProjectV2, q0rg_id: u16, old: u16, new: u16) {
     if let Some(q0rg) = project.q0rgs.iter_mut().find(|q| q.q0rg_id == q0rg_id) {
         for layer in &mut q0rg.layers {
@@ -461,12 +631,7 @@ fn remap_layer(project: &mut ProjectV2, q0rg_id: u16, old: u16, new: u16) {
             if key.q0rg_id != q0rg_id {
                 return (key, meta);
             }
-            if meta.parent_folder_id == Some(old) {
-                meta.parent_folder_id = Some(new);
-            }
-            if meta.mask_layer_id == Some(old) {
-                meta.mask_layer_id = Some(new);
-            }
+            remap_layer_metadata(&mut meta, old, new);
             let key = if key.layer_id == old {
                 LayerKey::new(q0rg_id, new)
             } else {
@@ -488,7 +653,11 @@ fn remap_layer(project: &mut ProjectV2, q0rg_id: u16, old: u16, new: u16) {
 }
 /// A copy of `ours` whose newly created assets and layers no longer collide
 /// with different resources `theirs` created under the same ids.
-fn renumber_created(base: &ProjectV2, ours: &ProjectV2, theirs: &ProjectV2) -> Option<ProjectV2> {
+fn renumber_created(
+    base: &ProjectV2,
+    ours: &ProjectV2,
+    theirs: &ProjectV2,
+) -> Option<(ProjectV2, Vec<IdRemap>)> {
     let ids = |p: &ProjectV2| p.assets.iter().map(Asset::id).collect::<HashSet<_>>();
     let base_assets = ids(base);
     let asset = |p: &ProjectV2, id: u16| p.assets.iter().find(|a| a.id() == id).cloned();
@@ -529,10 +698,12 @@ fn renumber_created(base: &ProjectV2, ours: &ProjectV2, theirs: &ProjectV2) -> O
         return None;
     }
     let mut project = ours.clone();
+    let mut remaps = Vec::new();
     let mut used: HashSet<u16> = ids(ours).union(&ids(theirs)).copied().collect();
     for old in asset_clashes {
         let new = fresh(&mut used)?;
         remap_asset(&mut project, old, new);
+        remaps.push(IdRemap::Asset { old, new });
     }
     for (q0rg_id, old) in layer_clashes {
         let mut used: HashSet<u16> = layer_ids(&project, q0rg_id)
@@ -541,6 +712,7 @@ fn renumber_created(base: &ProjectV2, ours: &ProjectV2, theirs: &ProjectV2) -> O
             .collect();
         let new = fresh(&mut used)?;
         remap_layer(&mut project, q0rg_id, old, new);
+        remaps.push(IdRemap::Layer { q0rg_id, old, new });
     }
-    Some(project)
+    Some((project, remaps))
 }

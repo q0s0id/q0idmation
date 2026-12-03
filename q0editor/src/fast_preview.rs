@@ -11,20 +11,73 @@ pub(crate) struct FastPreview {
 }
 
 #[cfg(not(target_os = "android"))]
-fn player_path() -> Option<PathBuf> {
-    let sibling = std::env::current_exe().ok()?.with_file_name("q0player.exe");
+const PLAYER_EXE_NAME: &str = if cfg!(windows) {
+    "q0player.exe"
+} else {
+    "q0player"
+};
+
+#[cfg(not(target_os = "android"))]
+pub(crate) fn player_path() -> Option<PathBuf> {
+    let sibling = std::env::current_exe()
+        .ok()?
+        .with_file_name(PLAYER_EXE_NAME);
     if sibling.is_file() {
         return Some(sibling);
     }
+    #[cfg(windows)]
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
         let installed = PathBuf::from(local).join("Programs/q0idmation/q0player/q0player.exe");
         if installed.is_file() {
             return Some(installed);
         }
     }
+    #[cfg(all(unix, not(target_os = "android")))]
+    {
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            for candidate in [
+                home.join(".local/bin/q0player"),
+                home.join(".local/share/q0idmation/q0player"),
+            ] {
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        for candidate in ["/usr/local/bin/q0player", "/usr/bin/q0player"] {
+            let path = PathBuf::from(candidate);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
     std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .map(|directory| directory.join("q0player.exe"))
+        .map(|directory| directory.join(PLAYER_EXE_NAME))
         .find(|candidate| candidate.is_file())
+}
+
+#[cfg(not(target_os = "android"))]
+fn player_supports_preview(player: &std::path::Path) -> Result<bool, String> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, bool>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(&supported) = guard.get(player) {
+            return Ok(supported);
+        }
+    }
+    let capabilities = std::process::Command::new(player)
+        .arg("--help")
+        .output()
+        .map_err(|error| format!("check q0player: {error}"))?;
+    let supported = capabilities.status.success()
+        && String::from_utf8_lossy(&capabilities.stdout).contains("--preview");
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(player.to_path_buf(), supported);
+    }
+    Ok(supported)
 }
 
 pub(crate) fn start(app: &mut EditorApp, ctx: &egui::Context, current_only: bool) {
@@ -37,9 +90,13 @@ pub(crate) fn start(app: &mut EditorApp, ctx: &egui::Context, current_only: bool
     }
     #[cfg(not(target_os = "android"))]
     let Some(player) = player_path() else {
-        app.session.status =
+        app.session.status = if cfg!(windows) {
             "fast preview needs q0player: install it or place q0player.exe beside q0editor.exe"
-                .into();
+                .into()
+        } else {
+            "fast preview needs q0player: install it in PATH or place q0player beside q0editor"
+                .into()
+        };
         return;
     };
     let scenes = app.state.project.scenes();
@@ -88,23 +145,15 @@ pub(crate) fn start(app: &mut EditorApp, ctx: &egui::Context, current_only: bool
             std::env::temp_dir().join(format!("q0e-preview-{}-{stamp}", std::process::id()));
         let path = directory.join("preview.q0s");
         let result = (|| -> Result<std::process::Child, String> {
-            let capabilities = std::process::Command::new(&player)
-                .arg("--help")
-                .output()
-                .map_err(|error| format!("check q0player: {error}"))?;
-            if !capabilities.status.success()
-                || !String::from_utf8_lossy(&capabilities.stdout).contains("--preview")
-            {
+            if !player_supports_preview(&player)? {
                 return Err(
                     "update q0player: this installed version does not support fast preview".into(),
                 );
             }
             std::fs::create_dir(&directory)
                 .map_err(|error| format!("create preview directory: {error}"))?;
-            let export =
-                crate::export::export_with_embedded_dependencies(&project, source_path.as_deref())?;
-            crate::file_io::write_bytes_atomic(&path, &export.bytes)
-                .map_err(|error| format!("write preview: {error}"))?;
+            let bytes = crate::export::export_fast_preview_bytes(project, source_path.as_deref())?;
+            std::fs::write(&path, &bytes).map_err(|error| format!("write preview: {error}"))?;
             let mut command = std::process::Command::new(player);
             command.arg("--preview").arg("--delete-after-load");
             if !current_only {

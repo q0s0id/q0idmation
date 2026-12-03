@@ -57,6 +57,9 @@ pub struct BrushSettings {
     pub pressure_size: bool,
     /// Use pointer velocity to make fast motion thinner.
     pub velocity_size: bool,
+    /// With `velocity_size`: fast motion makes the line thicker instead,
+    /// from the minimum size at rest up to the full size.
+    pub velocity_grows: bool,
     /// Shared response strength for pressure and velocity, 0..=100.
     pub dynamics_sensitivity: u8,
     /// Smallest dynamic diameter as a fraction of the nominal size, 0.01..=1.
@@ -79,6 +82,7 @@ impl Default for BrushSettings {
             nib: BrushNib::Circle,
             pressure_size: false,
             velocity_size: false,
+            velocity_grows: false,
             dynamics_sensitivity: 50,
             dynamics_min_size: 0.2,
             scale_with_stage: true,
@@ -139,6 +143,7 @@ pub struct BrushStroke {
     smoothing: u8,
     pressure_size: bool,
     velocity_size: bool,
+    velocity_grows: bool,
     dynamics_sensitivity: u8,
     dynamics_min_size: f32,
     last_pressure: Option<f32>,
@@ -163,6 +168,7 @@ pub fn brush_begin(settings: BrushSettings, sample: BrushSample) -> BrushStroke 
         smoothing: settings.smoothing,
         pressure_size: settings.pressure_size,
         velocity_size: settings.velocity_size,
+        velocity_grows: settings.velocity_grows,
         dynamics_sensitivity: settings.dynamics_sensitivity.min(100),
         dynamics_min_size: sanitized_dynamic_min_size(settings.dynamics_min_size),
         last_pressure: sample.pressure,
@@ -178,6 +184,7 @@ pub fn brush_add_sample(
     let mut changed_from = (stroke.nib != settings.nib
         || stroke.pressure_size != settings.pressure_size
         || stroke.velocity_size != settings.velocity_size
+        || stroke.velocity_grows != settings.velocity_grows
         || stroke.dynamics_sensitivity != settings.dynamics_sensitivity.min(100)
         || stroke.dynamics_min_size != sanitized_dynamic_min_size(settings.dynamics_min_size))
     .then_some(0);
@@ -206,14 +213,22 @@ pub fn brush_add_sample(
         .last()
         .is_some_and(|last| vec2_distance(last.position, sample.position) <= 1.0e-5)
     {
+        let stationary_tap = stroke.samples.len() == 1;
+        let last_index = stroke.samples.len().saturating_sub(2);
         if let Some(last) = stroke.samples.last_mut() {
-            if sample.pressure.is_some() && sample.pressure != last.pressure {
-                last.pressure = sample.pressure;
-                changed_from = Some(
-                    changed_from
-                        .unwrap_or(usize::MAX)
-                        .min(stroke.samples.len().saturating_sub(2)),
-                );
+            // For a stationary tap (1-sample dot), preserve the peak pressure
+            // reached during the tap so lift-off decay doesn't collapse it.
+            let next_pressure = if stationary_tap {
+                match (last.pressure, sample.pressure) {
+                    (Some(prev), Some(curr)) => Some(prev.max(curr)),
+                    (prev, curr) => curr.or(prev),
+                }
+            } else {
+                sample.pressure
+            };
+            if next_pressure.is_some() && next_pressure != last.pressure {
+                last.pressure = next_pressure;
+                changed_from = Some(changed_from.unwrap_or(usize::MAX).min(last_index));
             }
         }
     } else {
@@ -230,6 +245,7 @@ pub fn brush_add_sample(
     stroke.smoothing = settings.smoothing;
     stroke.pressure_size = settings.pressure_size;
     stroke.velocity_size = settings.velocity_size;
+    stroke.velocity_grows = settings.velocity_grows;
     stroke.dynamics_sensitivity = settings.dynamics_sensitivity.min(100);
     stroke.dynamics_min_size = sanitized_dynamic_min_size(settings.dynamics_min_size);
     if let Some(first) = changed_from {
@@ -246,9 +262,9 @@ fn prerender_nib(nib: BrushNib, center: Vec2, size: f32) -> Vec<Vec2> {
     if nib != BrushNib::Circle {
         return nib_outline(nib, size.max(0.1), center);
     }
-    (0..24)
+    (0..ROUND_NIB_SEGMENTS)
         .map(|index| {
-            let angle = std::f32::consts::TAU * index as f32 / 24.0;
+            let angle = std::f32::consts::TAU * index as f32 / ROUND_NIB_SEGMENTS as f32;
             Vec2::new(
                 center.x + angle.cos() * size.max(0.1) * 0.5,
                 center.y + angle.sin() * size.max(0.1) * 0.5,
@@ -373,6 +389,7 @@ pub fn brush_prerender_dab_at(stroke: &BrushStroke, index: usize) -> Option<(Vec
         size: *stroke.nominal_sizes.get(index)?,
         pressure_size: stroke.pressure_size,
         velocity_size: stroke.velocity_size,
+        velocity_grows: stroke.velocity_grows,
         dynamics_sensitivity: stroke.dynamics_sensitivity,
         dynamics_min_size: stroke.dynamics_min_size,
         ..BrushSettings::default()
@@ -421,6 +438,89 @@ pub fn brush_preview_trajectory(stroke: &BrushStroke) -> Vec<Vec2> {
     build_sweep_trajectory(&stroke.samples, stroke.smoothing, stroke.size)
 }
 
+/// Trim abrupt pen lift-off pressure cliffs at the very end of a stylus stroke.
+/// As a stylus nib leaves a Windows tablet surface over ~15-45 ms, pressure
+/// crashes precipitously while the hand is still moving, leaving a pinched
+/// bottleneck dent or a thin needle sticking out of the thick stroke end.
+fn trim_stylus_liftoff_tail(stroke: &mut BrushStroke) {
+    if !stroke.pressure_size || stroke.samples.len() < 3 {
+        return;
+    }
+    let Some(last_sample) = stroke.samples.last() else {
+        return;
+    };
+    let Some(last_pressure) = last_sample.pressure else {
+        return;
+    };
+    let first_time = stroke.samples[0].time_seconds;
+    let last_time = last_sample.time_seconds;
+    if (last_time - first_time) <= 1.0e-4 || !(last_time - first_time).is_finite() {
+        return;
+    }
+    const LIFTOFF_WINDOW_SECS: f64 = 0.045;
+    let max_trim = (stroke.samples.len() - 2).min(8);
+    let min_keep_idx = stroke.samples.len() - 1 - max_trim;
+
+    // Walk backward through a monotonically falling pressure ramp inside the
+    // final 45 ms lift-off window.
+    let mut ramp_start = stroke.samples.len() - 1;
+    let mut prev_p = last_pressure;
+    for idx in (min_keep_idx..stroke.samples.len() - 1).rev() {
+        let sample = stroke.samples[idx];
+        if last_time - sample.time_seconds > LIFTOFF_WINDOW_SECS {
+            break;
+        }
+        let Some(p) = sample.pressure else {
+            break;
+        };
+        if p + 0.01 >= prev_p {
+            prev_p = p;
+            ramp_start = idx;
+        } else {
+            break;
+        }
+    }
+
+    if ramp_start < stroke.samples.len() - 1 {
+        let peak_before_drop = prev_p;
+        let drop = peak_before_drop - last_pressure;
+        let is_cliff = drop >= 0.25 && peak_before_drop >= (last_pressure * 1.6).max(0.25);
+        if is_cliff {
+            stroke.samples.truncate(ramp_start + 1);
+            stroke.nominal_sizes.truncate(ramp_start + 1);
+            stroke.prerender_geometry.truncate(ramp_start);
+            stroke.dirty_preview = true;
+        }
+    }
+}
+
+/// Prevent any circle along a variable-width stroke from shrinking faster than
+/// the geometric tangent envelope of its neighbor (`|dR| <= 0.65 * dist`).
+/// When `|dR| >= dist`, the smaller circle falls inside the larger one and the
+/// following segment bursts out of the blunt cap as a sharp dent or needle.
+fn enforce_smooth_radius_envelope(trajectory: &[Vec2], sizes: &mut [f32]) {
+    let n = trajectory.len().min(sizes.len());
+    if n < 2 {
+        return;
+    }
+    // `sizes` are diameters, so `max_delta_diameter = 2 * 0.65 * dist = 1.30 * dist`.
+    const MAX_DIAMETER_SLOPE: f32 = 1.30;
+    for i in 1..n {
+        let dist = vec2_distance(trajectory[i - 1], trajectory[i]);
+        let floor = sizes[i - 1] - MAX_DIAMETER_SLOPE * dist;
+        if sizes[i] < floor {
+            sizes[i] = floor;
+        }
+    }
+    for i in (1..n).rev() {
+        let dist = vec2_distance(trajectory[i - 1], trajectory[i]);
+        let floor = sizes[i] - MAX_DIAMETER_SLOPE * dist;
+        if sizes[i - 1] < floor {
+            sizes[i - 1] = floor;
+        }
+    }
+}
+
 pub fn brush_finish(mut stroke: BrushStroke, settings: BrushSettings) -> MultiPolygon<f64> {
     let is_single_dab = stroke.samples.len() == 1;
     stroke.nib = settings.nib;
@@ -430,8 +530,10 @@ pub fn brush_finish(mut stroke: BrushStroke, settings: BrushSettings) -> MultiPo
     stroke.smoothing = settings.smoothing;
     stroke.pressure_size = settings.pressure_size;
     stroke.velocity_size = settings.velocity_size;
+    stroke.velocity_grows = settings.velocity_grows;
     stroke.dynamics_sensitivity = settings.dynamics_sensitivity.min(100);
     stroke.dynamics_min_size = sanitized_dynamic_min_size(settings.dynamics_min_size);
+    trim_stylus_liftoff_tail(&mut stroke);
     stroke.dirty_preview = true;
     brush_flush_pending(&mut stroke);
     if is_single_dab {
@@ -439,7 +541,30 @@ pub fn brush_finish(mut stroke: BrushStroke, settings: BrushSettings) -> MultiPo
         // is already the exact static nib and must keep its literal footprint.
         stroke.coverage
     } else {
-        let mut finished = smooth_contours(&stroke.coverage, settings.smoothing, stroke.size);
+        let stroke_travel: f32 = stroke
+            .samples
+            .windows(2)
+            .map(|pair| vec2_distance(pair[0].position, pair[1].position))
+            .sum();
+        // Very short circular strokes (sub-radius flicks / taps with slight
+        // pen drift) are dominated by the circular cap; running full contour
+        // smoothing on them simplifies away circle vertices and turns them
+        // into lumpy polygons. Preserve their exact 64-segment capsule and
+        // ramp smoothing in smoothly over 0.5..2.5 brush diameters.
+        let effective_smoothing = if settings.nib == BrushNib::Circle {
+            let size = stroke.size.max(0.1);
+            if stroke_travel <= size * 0.5 {
+                0
+            } else if stroke_travel < size * 2.5 {
+                let ramp = ((stroke_travel - size * 0.5) / (size * 2.0)).clamp(0.0, 1.0);
+                (f32::from(settings.smoothing) * ramp).round() as u8
+            } else {
+                settings.smoothing
+            }
+        } else {
+            settings.smoothing
+        };
+        let mut finished = smooth_contours(&stroke.coverage, effective_smoothing, stroke.size);
         // A circular nib has no semantic corners, so restoring its two exact
         // endpoint discs protects the classic round cap from simplification.
         // Polygon nibs are different: unioning their literal endpoint imprint
@@ -568,7 +693,14 @@ fn dynamic_sample_size(samples: &[BrushSample], index: usize, settings: BrushSet
     if settings.velocity_size && sample.is_some() {
         let speed = brush_sample_speed(samples, index);
         let normalized = (speed / velocity_reference.max(1.0)).max(0.0);
-        let speed_factor = min_ratio + (1.0 - min_ratio) / (1.0 + normalized);
+        // Thinner the faster, or thicker: from the minimum at rest towards
+        // the full size, the same curve the other way round.
+        let quick = normalized / (1.0 + normalized);
+        let speed_factor = if settings.velocity_grows {
+            min_ratio + (1.0 - min_ratio) * quick
+        } else {
+            min_ratio + (1.0 - min_ratio) * (1.0 - quick)
+        };
         factor *= speed_factor;
     }
     settings.size.max(0.1) * factor.clamp(min_ratio, 1.0)
@@ -611,6 +743,40 @@ fn stroke_sample_sizes(stroke: &BrushStroke) -> Vec<f32> {
         .collect()
 }
 
+fn balanced_multi_union(mut parts: Vec<MultiPolygon<f64>>) -> MultiPolygon<f64> {
+    if parts.is_empty() {
+        return MultiPolygon(Vec::new());
+    }
+    while parts.len() > 1 {
+        let mut next = Vec::with_capacity(parts.len().div_ceil(2));
+        let mut iter = parts.into_iter();
+        while let Some(a) = iter.next() {
+            if let Some(b) = iter.next() {
+                next.push(a.union(&b));
+            } else {
+                next.push(a);
+            }
+        }
+        parts = next;
+    }
+    parts.pop().unwrap_or_else(|| MultiPolygon(Vec::new()))
+}
+
+fn chunked_polygon_union(surfaces: &[Polygon<f64>]) -> MultiPolygon<f64> {
+    const CHUNK_SIZE: usize = 48;
+    if surfaces.is_empty() {
+        return MultiPolygon(Vec::new());
+    }
+    if surfaces.len() <= CHUNK_SIZE {
+        return geo::unary_union(surfaces.iter());
+    }
+    let chunks: Vec<MultiPolygon<f64>> = surfaces
+        .chunks(CHUNK_SIZE)
+        .map(|chunk| geo::unary_union(chunk.iter()))
+        .collect();
+    balanced_multi_union(chunks)
+}
+
 fn sweep_variable_trajectory_nib(
     nib: BrushNib,
     trajectory: &[Vec2],
@@ -623,24 +789,24 @@ fn sweep_variable_trajectory_nib(
     if trajectory.len() == 1 {
         return sweep_nib(nib, first_size, first, first);
     }
+    let mut smoothed_sizes: Vec<f32> = (0..trajectory.len())
+        .map(|i| sizes.get(i).copied().unwrap_or(first_size).max(0.1))
+        .collect();
+    enforce_smooth_radius_envelope(trajectory, &mut smoothed_sizes);
 
-    // A left-fold union repeatedly booleaned a growing contour against every
-    // new segment, so long pressure/velocity strokes became progressively more
-    // expensive at pointer-up. Build independent bridge surfaces first and let
-    // geo merge the whole set with its balanced unary-union path instead.
     let mut surfaces: Vec<Polygon<f64>> = Vec::with_capacity(trajectory.len() - 1);
     for index in 1..trajectory.len() {
         let start = trajectory[index - 1];
         let end = trajectory[index];
-        let start_size = sizes.get(index - 1).copied().unwrap_or(first_size).max(0.1);
-        let end_size = sizes.get(index).copied().unwrap_or(start_size).max(0.1);
+        let start_size = smoothed_sizes[index - 1];
+        let end_size = smoothed_sizes[index];
         if (start_size - end_size).abs() <= 1.0e-4 {
             surfaces.extend(sweep_nib(nib, start_size, start, end).0);
         } else {
             surfaces.push(variable_nib_segment(nib, start, start_size, end, end_size));
         }
     }
-    geo::unary_union(surfaces.iter())
+    chunked_polygon_union(&surfaces)
 }
 
 fn variable_nib_segment(
@@ -666,21 +832,20 @@ fn circular_sweep_buffer(
     path_length: f32,
     size: f32,
 ) -> MultiPolygon<f64> {
-    // geo's default round buffer is intentionally fairly coarse. That is fine
-    // for long strokes, where the cap occupies a tiny part of the silhouette,
-    // but a dot-like gesture is almost entirely cap and visibly turns polygonal.
-    // Match the 64-segment static circular nib only for strokes shorter than one
-    // brush diameter, keeping the long-stroke fast path unchanged.
-    if path_length <= size.max(0.1) {
-        let max_angle = std::f64::consts::TAU / ROUND_NIB_SEGMENTS as f64;
-        line.buffer_with_style(
-            BufferStyle::new(radius)
-                .line_cap(LineCap::Round(max_angle))
-                .line_join(LineJoin::Round(max_angle)),
-        )
+    // Use full 64-segment round caps/joins on short strokes so small dabs and
+    // flicks never turn visibly faceted, and 32-segment round caps/joins on
+    // longer strokes (still much smoother than geo's coarse default).
+    let segments = if path_length <= size.max(0.1) * 3.0 {
+        ROUND_NIB_SEGMENTS
     } else {
-        line.buffer(radius)
-    }
+        32
+    };
+    let max_angle = std::f64::consts::TAU / segments as f64;
+    line.buffer_with_style(
+        BufferStyle::new(radius)
+            .line_cap(LineCap::Round(max_angle))
+            .line_join(LineJoin::Round(max_angle)),
+    )
 }
 
 fn sweep_trajectory_nib(nib: BrushNib, size: f32, trajectory: &[Vec2]) -> MultiPolygon<f64> {
@@ -714,15 +879,35 @@ fn sweep_trajectory_nib(nib: BrushNib, size: f32, trajectory: &[Vec2]) -> MultiP
         if (coords[0].x, coords[0].y) > (coords[coords.len() - 1].x, coords[coords.len() - 1].y) {
             coords.reverse();
         }
-        let line = LineString::new(coords);
-        return circular_sweep_buffer(&line, radius, path_length, size);
+        // Long self-intersecting strokes (e.g. scribbling in place for seconds)
+        // hit O(N^2) offset self-intersection blowup if buffered as one huge
+        // LineString. Chunk into overlapping 48-point spans so each chunk
+        // collapses to a simple polygon first, then merge via a balanced tree.
+        const CHUNK_POINTS: usize = 48;
+        if coords.len() <= CHUNK_POINTS {
+            let line = LineString::new(coords);
+            return circular_sweep_buffer(&line, radius, path_length, size);
+        }
+        let mut chunks = Vec::new();
+        let mut start_idx = 0;
+        while start_idx + 1 < coords.len() {
+            let end_idx = (start_idx + CHUNK_POINTS).min(coords.len());
+            let slice = coords[start_idx..end_idx].to_vec();
+            let line = LineString::new(slice);
+            chunks.push(circular_sweep_buffer(&line, radius, path_length, size));
+            if end_idx >= coords.len() {
+                break;
+            }
+            start_idx = end_idx - 1;
+        }
+        return balanced_multi_union(chunks);
     }
 
-    let mut coverage = sweep_nib(nib, size, first, first);
+    let mut surfaces: Vec<Polygon<f64>> = Vec::with_capacity(trajectory.len().saturating_sub(1));
     for segment in trajectory.windows(2) {
-        coverage = coverage.union(&sweep_nib(nib, size, segment[0], segment[1]));
+        surfaces.extend(sweep_nib(nib, size, segment[0], segment[1]).0);
     }
-    coverage
+    chunked_polygon_union(&surfaces)
 }
 
 pub fn sweep_nib(nib: BrushNib, size: f32, start: Vec2, end: Vec2) -> MultiPolygon<f64> {
@@ -1791,6 +1976,158 @@ fn fitted_segments_to_closed_path(segments: &[FittedCubic]) -> Option<VPath> {
     })
 }
 
+/// A freehand line through `points` as a few smooth curves, for the
+/// pencil. Turns sharper than `corner` (radians, measured across `reach`
+/// along the line on each side) stay corners; the stretches between are
+/// fitted with cubics that stray at most `tolerance` from the samples. With
+/// `straighten`, a stretch that runs nearly straight becomes a straight
+/// line, its anchors without handles.
+pub(crate) fn fit_freehand(
+    points: &[Vec2],
+    tolerance: f32,
+    corner: f32,
+    reach: f32,
+    straighten: bool,
+) -> Vec<Anchor> {
+    let count = points.len();
+    if count < 2 {
+        return points
+            .iter()
+            .map(|point| Anchor {
+                point: *point,
+                in_handle: None,
+                out_handle: None,
+            })
+            .collect();
+    }
+    // Distance along the line to every sample.
+    let mut along = Vec::with_capacity(count);
+    let mut total = 0.0;
+    along.push(0.0);
+    for pair in points.windows(2) {
+        total += vec2_length(vec2_sub(pair[1], pair[0]));
+        along.push(total);
+    }
+    // How sharply the line turns at each sample, seen from `reach` away on
+    // both sides, and the corners: the sharpest turn of each bend.
+    let turn = |index: usize| -> f32 {
+        let back = (0..index)
+            .rev()
+            .find(|&k| along[index] - along[k] >= reach)
+            .unwrap_or(0);
+        let ahead = (index + 1..count)
+            .find(|&k| along[k] - along[index] >= reach)
+            .unwrap_or(count - 1);
+        let incoming = vec2_sub(points[index], points[back]);
+        let outgoing = vec2_sub(points[ahead], points[index]);
+        let (a, b) = (vec2_length(incoming), vec2_length(outgoing));
+        if a <= 1.0e-6 || b <= 1.0e-6 {
+            return 0.0;
+        }
+        (vec2_dot(incoming, outgoing) / (a * b))
+            .clamp(-1.0, 1.0)
+            .acos()
+    };
+    let turns: Vec<f32> = (0..count).map(turn).collect();
+    let mut breaks = vec![0_usize];
+    for index in 1..count - 1 {
+        if turns[index] < corner || along[index] < reach * 0.5 || total - along[index] < reach * 0.5
+        {
+            continue;
+        }
+        // The sharpest point of this bend only.
+        let sharpest = (0..count)
+            .filter(|&k| (along[k] - along[index]).abs() <= reach)
+            .all(|k| turns[k] < turns[index] || (turns[k] == turns[index] && k >= index));
+        if sharpest && along[index] - along[*breaks.last().unwrap_or(&0)] >= reach * 0.5 {
+            breaks.push(index);
+        }
+    }
+    breaks.push(count - 1);
+
+    let mut segments: Vec<(FittedCubic, bool)> = Vec::new();
+    for pair in breaks.windows(2) {
+        let run = &points[pair[0]..=pair[1]];
+        if run.len() < 2 {
+            continue;
+        }
+        let (start, end) = (run[0], run[run.len() - 1]);
+        if straighten && run_is_straight(run, tolerance * 3.0) {
+            let chord = vec2_sub(end, start);
+            segments.push((
+                FittedCubic {
+                    p0: start,
+                    p1: vec2_add(start, vec2_scale(chord, 1.0 / 3.0)),
+                    p2: vec2_add(start, vec2_scale(chord, 2.0 / 3.0)),
+                    p3: end,
+                },
+                true,
+            ));
+            continue;
+        }
+        // Tangents from a little way in, so a hook at either end does not
+        // set the curve's direction.
+        let lead = run
+            .iter()
+            .position(|point| vec2_length(vec2_sub(*point, start)) >= reach * 0.6)
+            .unwrap_or(run.len() - 1)
+            .max(1);
+        let tail = run
+            .iter()
+            .rposition(|point| vec2_length(vec2_sub(*point, end)) >= reach * 0.6)
+            .unwrap_or(0)
+            .min(run.len() - 2);
+        let start_tangent = normalized_or(vec2_sub(run[lead], start), Vec2::new(1.0, 0.0));
+        let end_tangent = normalized_or(vec2_sub(run[tail], end), vec2_scale(start_tangent, -1.0));
+        let mut fitted = Vec::new();
+        fit_cubic_run(run, start_tangent, end_tangent, tolerance, 0, &mut fitted);
+        segments.extend(fitted.into_iter().map(|segment| (segment, false)));
+    }
+    let Some((first, first_straight)) = segments.first().copied() else {
+        return vec![
+            Anchor {
+                point: points[0],
+                in_handle: None,
+                out_handle: None,
+            },
+            Anchor {
+                point: points[count - 1],
+                in_handle: None,
+                out_handle: None,
+            },
+        ];
+    };
+    let mut anchors = vec![Anchor {
+        point: first.p0,
+        in_handle: None,
+        out_handle: (!first_straight).then_some(first.p1),
+    }];
+    for (index, (segment, straight)) in segments.iter().enumerate() {
+        let next = segments.get(index + 1);
+        anchors.push(Anchor {
+            point: segment.p3,
+            in_handle: (!straight).then_some(segment.p2),
+            out_handle: next.and_then(|(next, straight)| (!straight).then_some(next.p1)),
+        });
+    }
+    anchors
+}
+
+/// Whether every sample of `run` lies within `tolerance` of the straight
+/// line between its ends.
+fn run_is_straight(run: &[Vec2], tolerance: f32) -> bool {
+    let (start, end) = (run[0], run[run.len() - 1]);
+    let chord = vec2_sub(end, start);
+    let length = vec2_length(chord);
+    if length <= 1.0e-6 {
+        return false;
+    }
+    run.iter().all(|point| {
+        let offset = vec2_sub(*point, start);
+        (offset.x * chord.y - offset.y * chord.x).abs() / length <= tolerance
+    })
+}
+
 pub(crate) fn fit_closed_ring_path(points: &[Vec2], tolerance: f32) -> Option<VPath> {
     if points.len() < 4 {
         return None;
@@ -2221,11 +2558,9 @@ fn vec2_distance(a: Vec2, b: Vec2) -> f32 {
     vec2_length(vec2_sub(a, b))
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone)]
 struct RawFillCandidate {
-    asset_id: u16,
-    color: Rgba,
-    stroke: Option<q0s_format::v2::Stroke>,
     geometry: MultiPolygon<f64>,
 }
 
@@ -2241,12 +2576,17 @@ struct RawFillStyle {
     fragmented: bool,
 }
 
-fn raw_fill_style(project: &ProjectV2, candidate: &RawFillCandidate) -> RawFillStyle {
-    let appearance = project.asset_appearances.get(&candidate.asset_id);
+fn raw_fill_style_for_parts(
+    project: &ProjectV2,
+    asset_id: u16,
+    color: Rgba,
+    stroke: Option<q0s_format::v2::Stroke>,
+) -> RawFillStyle {
+    let appearance = project.asset_appearances.get(&asset_id);
     RawFillStyle {
-        color: candidate.color,
+        color,
         gradient: appearance.is_some_and(|appearance| appearance.fill_gradient.is_some()),
-        stroke: candidate.stroke,
+        stroke,
         material: appearance
             .map(|appearance| appearance.material)
             .filter(|m| *m != VectorMaterial::Solid),
@@ -2256,15 +2596,60 @@ fn raw_fill_style(project: &ProjectV2, candidate: &RawFillCandidate) -> RawFillS
     }
 }
 
-fn raw_regions_intersect(left: &MultiPolygon<f64>, right: &MultiPolygon<f64>) -> bool {
-    let (Some(left_bounds), Some(right_bounds)) = (left.bounding_rect(), right.bounding_rect())
-    else {
-        return false;
-    };
-    if left_bounds.max().x < right_bounds.min().x
-        || right_bounds.max().x < left_bounds.min().x
-        || left_bounds.max().y < right_bounds.min().y
-        || right_bounds.max().y < left_bounds.min().y
+type FillControlBounds = (f64, f64, f64, f64);
+
+#[derive(Debug, Clone, Copy)]
+struct RawFillMeta {
+    asset_id: u16,
+    style: RawFillStyle,
+    control_bounds: FillControlBounds,
+    path_count: usize,
+}
+
+fn vector_control_bounds(vector: &VectorAsset) -> Option<FillControlBounds> {
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for path in &vector.paths {
+        for anchor in &path.anchors {
+            for point in [Some(anchor.point), anchor.in_handle, anchor.out_handle]
+                .into_iter()
+                .flatten()
+            {
+                let x = f64::from(point.x);
+                let y = f64::from(point.y);
+                if x.is_finite() && y.is_finite() {
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+    }
+    (min_x <= max_x && min_y <= max_y).then_some((min_x, min_y, max_x, max_y))
+}
+
+fn fill_bounds_overlap(a: FillControlBounds, b: FillControlBounds) -> bool {
+    const EPS: f64 = 1.0e-3;
+    a.2 + EPS >= b.0 && b.2 + EPS >= a.0 && a.3 + EPS >= b.1 && b.3 + EPS >= a.1
+}
+
+fn rect_to_fill_bounds(rect: geo::Rect<f64>) -> FillControlBounds {
+    (rect.min().x, rect.min().y, rect.max().x, rect.max().y)
+}
+
+fn raw_regions_intersect_with_bounds(
+    left: &MultiPolygon<f64>,
+    left_bounds: FillControlBounds,
+    right: &MultiPolygon<f64>,
+    right_bounds: FillControlBounds,
+) -> bool {
+    if left_bounds.2 < right_bounds.0
+        || right_bounds.2 < left_bounds.0
+        || left_bounds.3 < right_bounds.1
+        || right_bounds.3 < left_bounds.1
     {
         return false;
     }
@@ -2303,11 +2688,23 @@ pub fn commit_brush_region_with_material(
     );
     // Shapes drawn before fills and outlines were kept apart are split
     // first, so the new paint can join and cover their fills too.
-    let snapshot = if mixed_raw_drawings(&app.state.project, q0rg_id, layer_id, frame).is_empty() {
-        true
-    } else {
-        app.history
-            .snapshot_with_session(&app.state.project, &app.session);
+    let mixed = mixed_raw_drawings(&app.state.project, q0rg_id, layer_id, frame);
+    let mut pre_patch = None;
+    let mut pre_changed: std::collections::HashSet<u16> = std::collections::HashSet::new();
+    let mut pre_added_plain: isize = 0;
+    let mut pre_touches_named_or_filed = false;
+    let pivot_before = app.session.history_pivot_state();
+    if !mixed.is_empty() {
+        let mut patch =
+            crate::state::LayerPatch::capture_layers(&app.state.project, &[(q0rg_id, layer_id)]);
+        if let Some(patch) = patch.as_mut() {
+            patch.record_assets_before(&app.state.project, mixed.iter().copied());
+        }
+        for &asset_id in &mixed {
+            if asset_is_named_or_filed(&app.state.project, asset_id) {
+                pre_touches_named_or_filed = true;
+            }
+        }
         if crate::tools::materialize_layer_keyframe_for_edit(
             &mut app.state.project,
             q0rg_id,
@@ -2318,19 +2715,39 @@ pub fn commit_brush_region_with_material(
         {
             return;
         }
-        split_mixed_raw_drawings(&mut app.state.project, q0rg_id, layer_id, frame);
-        app.textures.invalidate();
-        false
-    };
-    if paint_raw_fill(
+        let (split_changed, split_new) = split_mixed_raw_drawings_with_patch(
+            &mut app.state.project,
+            q0rg_id,
+            layer_id,
+            frame,
+            &mixed,
+            patch.as_mut(),
+        );
+        pre_changed.extend(split_changed);
+        pre_added_plain += split_new as isize;
+        pre_patch = patch;
+    }
+    if paint_raw_fill_with_patch(
         app,
         fresh_paths,
         settings.color,
         requested_material,
-        snapshot,
+        pre_patch,
+        pivot_before,
+        pre_changed,
+        pre_added_plain,
+        pre_touches_named_or_filed,
     ) {
         app.session.selection = crate::state::Selection::None;
     }
+}
+
+fn asset_is_named_or_filed(project: &ProjectV2, asset_id: u16) -> bool {
+    project
+        .runtime
+        .library_item_folders
+        .contains_key(&q0s_format::v2::LibraryItemReference::Asset(asset_id))
+        || !crate::graphics::plain_name(project.asset_names.get(&asset_id).map(String::as_str))
 }
 
 /// Lay new fill paint, outlined by `fresh_paths`, onto the current layer's
@@ -2344,6 +2761,76 @@ pub(crate) fn paint_raw_fill(
     color: Rgba,
     requested_material: Option<VectorMaterial>,
     snapshot: bool,
+) -> bool {
+    let pivot_before = app.session.history_pivot_state();
+    let pre_patch = if snapshot {
+        None
+    } else {
+        // Caller already took its own undo snapshot; suppress a second undo entry.
+        return paint_raw_fill_inner(
+            app,
+            fresh_paths,
+            color,
+            requested_material,
+            None,
+            None,
+            std::collections::HashSet::new(),
+            0,
+            false,
+            false,
+        );
+    };
+    paint_raw_fill_with_patch(
+        app,
+        fresh_paths,
+        color,
+        requested_material,
+        pre_patch,
+        pivot_before,
+        std::collections::HashSet::new(),
+        0,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_raw_fill_with_patch(
+    app: &mut EditorApp,
+    fresh_paths: Vec<VPath>,
+    color: Rgba,
+    requested_material: Option<VectorMaterial>,
+    pre_patch: Option<crate::state::LayerPatch>,
+    pivot_before: crate::state::HistoryPivotState,
+    pre_changed: std::collections::HashSet<u16>,
+    pre_added_plain: isize,
+    pre_touches_named_or_filed: bool,
+) -> bool {
+    paint_raw_fill_inner(
+        app,
+        fresh_paths,
+        color,
+        requested_material,
+        pre_patch,
+        Some(pivot_before),
+        pre_changed,
+        pre_added_plain,
+        pre_touches_named_or_filed,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_raw_fill_inner(
+    app: &mut EditorApp,
+    fresh_paths: Vec<VPath>,
+    color: Rgba,
+    requested_material: Option<VectorMaterial>,
+    pre_patch: Option<crate::state::LayerPatch>,
+    pivot_before: Option<crate::state::HistoryPivotState>,
+    mut changed_asset_ids: std::collections::HashSet<u16>,
+    mut net_plain_delta: isize,
+    mut touches_named_or_filed: bool,
+    record_history: bool,
 ) -> bool {
     #[cfg(not(feature = "appearance-mask-eraser"))]
     let requested_material = {
@@ -2360,8 +2847,6 @@ pub(crate) fn paint_raw_fill(
     let q0rg_id = app.session.current_q0rg_id;
     let layer_id = app.session.current_layer_id;
     let frame = app.session.current_frame;
-    let candidates =
-        collect_raw_fill_candidates(&app.state.project, q0rg_id, layer_id, frame, false);
     let requested_style = RawFillStyle {
         color: settings.color,
         gradient: false,
@@ -2379,50 +2864,131 @@ pub(crate) fn paint_raw_fill(
         fill: Some(settings.color),
         stroke: None,
     });
+    let fresh_bounds = fresh_geometry.bounding_rect().map(rect_to_fill_bounds);
     let mut painted = fresh_geometry.clone();
     let mut same_style_assets = BTreeSet::new();
-    // Merge drawing is local topology, not a reason to rewrite every same-colour
-    // fill in the frame. Keep disconnected raw components as independent assets;
-    // only the connected component reached by this fresh stroke is absorbed.
-    //
-    // Do not progressively union a growing Advanced Brush contour while looking
-    // for that component. A dense contour makes each subsequent boolean pass more
-    // expensive than the previous one and was the source of pointer-up freezes.
-    // Connectivity does not require a union: every point in A union B belongs to
-    // A or B. Walk touching source surfaces first, then run one balanced union.
-    let mut connected_indices = Vec::new();
-    let mut frontier = Vec::new();
-    for (index, candidate) in candidates.iter().enumerate() {
-        if raw_fill_style(&app.state.project, candidate) == requested_style
-            && !same_style_assets.contains(&candidate.asset_id)
-            && raw_regions_intersect(&candidate.geometry, &painted)
-        {
-            same_style_assets.insert(candidate.asset_id);
-            connected_indices.push(index);
-            frontier.push(index);
+    let mut different_updates = Vec::new();
+    let mut seen_different = BTreeSet::new();
+
+    if let Some(fresh_bounds) = fresh_bounds {
+        let (metas, vectors_by_id) = collect_raw_fill_metas_and_vectors(
+            &app.state.project,
+            q0rg_id,
+            layer_id,
+            frame,
+            false,
+            None,
+        );
+        // Merge drawing is local topology, not a reason to rewrite every same-colour
+        // fill in the frame. Filter by cheap control-box reachability before
+        // building exact MultiPolygon geometry so dense layers stay responsive.
+        let mut same_metas = Vec::new();
+        let mut same_seen = std::collections::HashSet::new();
+        for meta in &metas {
+            if meta.style == requested_style && same_seen.insert(meta.asset_id) {
+                same_metas.push(*meta);
+            }
         }
-    }
-    let mut frontier_cursor = 0;
-    while frontier_cursor < frontier.len() {
-        let source_index = frontier[frontier_cursor];
-        frontier_cursor += 1;
-        for (index, candidate) in candidates.iter().enumerate() {
-            if raw_fill_style(&app.state.project, candidate) == requested_style
-                && !same_style_assets.contains(&candidate.asset_id)
-                && raw_regions_intersect(&candidate.geometry, &candidates[source_index].geometry)
+        let mut bbox_visited = vec![false; same_metas.len()];
+        let mut bbox_queue = Vec::new();
+        for (index, meta) in same_metas.iter().enumerate() {
+            if fill_bounds_overlap(meta.control_bounds, fresh_bounds) {
+                bbox_visited[index] = true;
+                bbox_queue.push(index);
+            }
+        }
+        let mut bbox_cursor = 0;
+        while bbox_cursor < bbox_queue.len() {
+            let current = bbox_queue[bbox_cursor];
+            bbox_cursor += 1;
+            let current_bounds = same_metas[current].control_bounds;
+            for (other, meta) in same_metas.iter().enumerate() {
+                if !bbox_visited[other] && fill_bounds_overlap(current_bounds, meta.control_bounds)
+                {
+                    bbox_visited[other] = true;
+                    bbox_queue.push(other);
+                }
+            }
+        }
+
+        let mut same_candidates: Vec<(u16, MultiPolygon<f64>, FillControlBounds)> =
+            Vec::with_capacity(bbox_queue.len());
+        for index in bbox_queue {
+            let meta = same_metas[index];
+            let Some(vector) = vectors_by_id.get(&meta.asset_id).copied() else {
+                continue;
+            };
+            let geometry = build_raw_fill_geometry(&app.state.project, meta.asset_id, vector);
+            if let Some(rect) = geometry.bounding_rect() {
+                same_candidates.push((meta.asset_id, geometry, rect_to_fill_bounds(rect)));
+            }
+        }
+
+        let mut connected_indices = Vec::new();
+        let mut frontier = Vec::new();
+        for (index, (asset_id, geometry, bounds)) in same_candidates.iter().enumerate() {
+            if !same_style_assets.contains(asset_id)
+                && raw_regions_intersect_with_bounds(geometry, *bounds, &painted, fresh_bounds)
             {
-                same_style_assets.insert(candidate.asset_id);
+                same_style_assets.insert(*asset_id);
                 connected_indices.push(index);
                 frontier.push(index);
             }
         }
-    }
-    if !connected_indices.is_empty() {
-        let mut surfaces = painted.0;
-        for index in connected_indices {
-            surfaces.extend(candidates[index].geometry.0.iter().cloned());
+        let mut frontier_cursor = 0;
+        while frontier_cursor < frontier.len() {
+            let source_index = frontier[frontier_cursor];
+            frontier_cursor += 1;
+            let (_, ref source_geometry, source_bounds) = same_candidates[source_index];
+            for (index, (asset_id, geometry, bounds)) in same_candidates.iter().enumerate() {
+                if !same_style_assets.contains(asset_id)
+                    && raw_regions_intersect_with_bounds(
+                        geometry,
+                        *bounds,
+                        source_geometry,
+                        source_bounds,
+                    )
+                {
+                    same_style_assets.insert(*asset_id);
+                    connected_indices.push(index);
+                    frontier.push(index);
+                }
+            }
         }
-        painted = geo::unary_union(surfaces.iter());
+        if !connected_indices.is_empty() {
+            let mut surfaces = painted.0;
+            for index in connected_indices {
+                surfaces.extend(same_candidates[index].1 .0.iter().cloned());
+            }
+            painted = geo::unary_union(surfaces.iter());
+        }
+
+        for meta in &metas {
+            if meta.style == requested_style
+                || !fill_bounds_overlap(meta.control_bounds, fresh_bounds)
+                || seen_different.contains(&meta.asset_id)
+            {
+                continue;
+            }
+            let Some(vector) = vectors_by_id.get(&meta.asset_id).copied() else {
+                continue;
+            };
+            let geometry = build_raw_fill_geometry(&app.state.project, meta.asset_id, vector);
+            let Some(rect) = geometry.bounding_rect() else {
+                continue;
+            };
+            if raw_regions_intersect_with_bounds(
+                &geometry,
+                rect_to_fill_bounds(rect),
+                &fresh_geometry,
+                fresh_bounds,
+            ) && seen_different.insert(meta.asset_id)
+            {
+                // Only the new stroke overwrites other colours. Re-cutting them
+                // against the complete same-colour union perturbs distant seams.
+                different_updates.push((meta.asset_id, geometry.difference(&fresh_geometry)));
+            }
+        }
     }
     let sources = crate::brush_geometry::BoundarySources::new(
         app.state
@@ -2452,25 +3018,30 @@ pub(crate) fn paint_raw_fill(
         )
     });
 
-    let mut different_updates = Vec::new();
-    let mut seen_different = BTreeSet::new();
-    for candidate in &candidates {
-        if raw_fill_style(&app.state.project, candidate) != requested_style
-            && raw_regions_intersect(&candidate.geometry, &fresh_geometry)
-            && seen_different.insert(candidate.asset_id)
-        {
-            // Only the new stroke overwrites other colours. Re-cutting them
-            // against the complete same-colour union perturbs distant seams.
-            different_updates.push((
-                candidate.asset_id,
-                candidate.geometry.difference(&fresh_geometry),
-            ));
+    let mut patch = if record_history {
+        match pre_patch {
+            Some(existing) => Some(existing),
+            None => {
+                crate::state::LayerPatch::capture_layers(&app.state.project, &[(q0rg_id, layer_id)])
+            }
         }
-    }
-
-    if snapshot {
+    } else {
+        None
+    };
+    if record_history && patch.is_none() {
         app.history
             .snapshot_with_session(&app.state.project, &app.session);
+    }
+    if let Some(patch) = patch.as_mut() {
+        patch.record_assets_before(
+            &app.state.project,
+            same_style_assets.iter().chain(&seen_different).copied(),
+        );
+    }
+    for &asset_id in same_style_assets.iter().chain(&seen_different) {
+        if asset_is_named_or_filed(&app.state.project, asset_id) {
+            touches_named_or_filed = true;
+        }
     }
     if crate::tools::materialize_layer_keyframe_for_edit(
         &mut app.state.project,
@@ -2490,6 +3061,15 @@ pub(crate) fn paint_raw_fill(
         frame,
         &seen_different,
     );
+    let mut cloned_different_count: isize = 0;
+    for (&original_id, &new_id) in &writable_different {
+        if new_id != original_id {
+            cloned_different_count += 1;
+            if let Some(patch) = patch.as_mut() {
+                patch.record_new_asset(new_id);
+            }
+        }
+    }
     let mut remove_asset_ids = same_style_assets.clone();
     for (original_asset_id, geometry) in &different_updates {
         let asset_id = *writable_different
@@ -2500,6 +3080,7 @@ pub(crate) fn paint_raw_fill(
             .project
             .assets
             .iter()
+            .rev()
             .find(|asset| asset.id() == asset_id)
         else {
             continue;
@@ -2517,10 +3098,28 @@ pub(crate) fn paint_raw_fill(
             .project
             .assets
             .iter_mut()
+            .rev()
             .find(|asset| asset.id() == asset_id)
         {
             vector.paths = paths;
             vector.stroke = None;
+            #[cfg(feature = "appearance-mask-eraser")]
+            if app
+                .state
+                .project
+                .asset_appearances
+                .get(&asset_id)
+                .is_some_and(|appearance| {
+                    appearance.material == VectorMaterial::Solid
+                        && appearance.fill_gradient.is_none()
+                })
+            {
+                // `geometry` already baked clip_mask and erase_mask into
+                // `vector.paths`. Keeping the stale Solid appearance would
+                // force redundant full boolean re-evaluation on every future
+                // brush stroke and render pass.
+                app.state.project.asset_appearances.remove(&asset_id);
+            }
         }
     }
 
@@ -2546,7 +3145,7 @@ pub(crate) fn paint_raw_fill(
         frame,
         &remove_asset_ids,
     );
-    remove_unreferenced_assets(&mut app.state.project, &remove_asset_ids);
+    let removed_ids = remove_unreferenced_assets(&mut app.state.project, &remove_asset_ids);
 
     let painted_asset_id = append_raw_fill(
         &mut app.state.project,
@@ -2556,6 +3155,9 @@ pub(crate) fn paint_raw_fill(
         settings.color,
         painted_paths,
     );
+    if let Some(patch) = patch.as_mut() {
+        patch.record_new_asset(painted_asset_id);
+    }
     if untouched_tail > 0 {
         if let Some(layer) = app
             .state
@@ -2575,30 +3177,36 @@ pub(crate) fn paint_raw_fill(
             }
         }
     }
-    #[cfg(not(feature = "appearance-mask-eraser"))]
-    let _ = painted_asset_id;
     #[cfg(feature = "appearance-mask-eraser")]
-    {
-        if let Some(appearance) = merged_appearance {
-            app.state
-                .project
-                .asset_appearances
-                .insert(painted_asset_id, appearance);
-        }
-        let mut changed_asset_ids = remove_asset_ids;
-        for (original_asset_id, _) in &different_updates {
-            changed_asset_ids.insert(
-                *writable_different
-                    .get(original_asset_id)
-                    .unwrap_or(original_asset_id),
-            );
-        }
-        changed_asset_ids.insert(painted_asset_id);
-        app.textures.invalidate_assets(changed_asset_ids);
+    if let Some(appearance) = merged_appearance {
+        app.state
+            .project
+            .asset_appearances
+            .insert(painted_asset_id, appearance);
+    }
+    changed_asset_ids.extend(remove_asset_ids.iter().copied());
+    for (original_asset_id, _) in &different_updates {
+        changed_asset_ids.insert(
+            *writable_different
+                .get(original_asset_id)
+                .unwrap_or(original_asset_id),
+        );
+    }
+    changed_asset_ids.insert(painted_asset_id);
+    net_plain_delta += 1 + cloned_different_count - removed_ids.len() as isize;
+    if let Some(patch) = patch {
+        app.history.push_layer_patch_with_pivot(patch, pivot_before);
     }
 
     app.session.status = format!("Brush merge drawing updated ({} regions)", painted.0.len());
-    app.state.mark_dirty();
+    app.mark_raw_drawing_changed(
+        q0rg_id,
+        layer_id,
+        &changed_asset_ids,
+        !removed_ids.is_empty(),
+        net_plain_delta,
+        touches_named_or_filed,
+    );
     true
 }
 
@@ -2669,33 +3277,119 @@ fn merge_touching_raw_fills_after_edit_impl(
     frame: u16,
     edited_asset_ids: Option<&BTreeSet<u16>>,
 ) -> Vec<RawFillMerge> {
-    let candidates = collect_raw_fill_candidates(project, q0rg_id, layer_id, frame, true);
-    let mut groups: Vec<(RawFillStyle, Vec<RawFillCandidate>)> = Vec::new();
-    for candidate in candidates {
-        let style = raw_fill_style(project, &candidate);
+    let (metas, vectors_by_id) = collect_raw_fill_metas_and_vectors(
+        project,
+        q0rg_id,
+        layer_id,
+        frame,
+        true,
+        edited_asset_ids,
+    );
+    if metas.is_empty() {
+        return Vec::new();
+    }
+    let mut groups: Vec<(RawFillStyle, Vec<RawFillMeta>)> = Vec::new();
+    for meta in metas {
+        // Clipped halo fragments retain their resolved material field. Solid
+        // fragments are ordinary visible paint and can participate in a union.
+        // Gradients keep their own paint fields until there is a gradient union.
+        if meta.style.fragmented || meta.style.gradient {
+            continue;
+        }
         if let Some((_, items)) = groups
             .iter_mut()
-            .find(|(candidate_style, _)| *candidate_style == style)
+            .find(|(candidate_style, _)| *candidate_style == meta.style)
         {
-            if !items.iter().any(|item| item.asset_id == candidate.asset_id) {
-                items.push(candidate);
+            if !items.iter().any(|item| item.asset_id == meta.asset_id) {
+                items.push(meta);
             }
         } else {
-            groups.push((style, vec![candidate]));
+            groups.push((meta.style, vec![meta]));
         }
     }
 
     let mut updates = Vec::new();
-    for (style, items) in groups {
-        // Clipped halo fragments retain their resolved material field. Solid
-        // fragments are ordinary visible paint and can participate in a union.
-        if style.fragmented {
+    for (style, group_metas) in groups {
+        // Determine which items in this style group actually need full
+        // MultiPolygon geometry. On dense layers, deselecting one moved shape
+        // skips every distant or different-colour fill before flattening Beziers.
+        let reachable_indices: Vec<usize> = if let Some(edited) = edited_asset_ids {
+            let mut visited = vec![false; group_metas.len()];
+            let mut queue = Vec::new();
+            for (index, meta) in group_metas.iter().enumerate() {
+                if edited.contains(&meta.asset_id) {
+                    visited[index] = true;
+                    queue.push(index);
+                }
+            }
+            if queue.is_empty() {
+                continue;
+            }
+            let mut cursor = 0;
+            while cursor < queue.len() {
+                let current = queue[cursor];
+                cursor += 1;
+                let current_bounds = group_metas[current].control_bounds;
+                for (other, meta) in group_metas.iter().enumerate() {
+                    if !visited[other] && fill_bounds_overlap(current_bounds, meta.control_bounds) {
+                        visited[other] = true;
+                        queue.push(other);
+                    }
+                }
+            }
+            // One isolated single-path fill cannot merge with anything or have
+            // legacy overlapping contours; avoid constructing any MultiPolygon.
+            if queue.len() == 1 && group_metas[queue[0]].path_count <= 1 {
+                continue;
+            }
+            queue
+        } else {
+            (0..group_metas.len())
+                .filter(|&i| {
+                    if group_metas[i].path_count > 1 {
+                        return true;
+                    }
+                    let bounds = group_metas[i].control_bounds;
+                    group_metas.iter().enumerate().any(|(j, other)| {
+                        j != i && fill_bounds_overlap(bounds, other.control_bounds)
+                    })
+                })
+                .collect()
+        };
+        if reachable_indices.is_empty() {
             continue;
         }
+
+        let mut items: Vec<(u16, usize, MultiPolygon<f64>, FillControlBounds)> =
+            Vec::with_capacity(reachable_indices.len());
+        for index in reachable_indices {
+            let meta = group_metas[index];
+            let Some(vector) = vectors_by_id.get(&meta.asset_id).copied() else {
+                continue;
+            };
+            let geometry = build_raw_fill_geometry(project, meta.asset_id, vector);
+            if let Some(rect) = geometry.bounding_rect() {
+                items.push((
+                    meta.asset_id,
+                    meta.path_count,
+                    geometry,
+                    rect_to_fill_bounds(rect),
+                ));
+            }
+        }
+        if items.is_empty() {
+            continue;
+        }
+
         let mut visited = vec![false; items.len()];
         for seed in 0..items.len() {
             if visited[seed] {
                 continue;
+            }
+            if let Some(edited) = edited_asset_ids {
+                if !edited.contains(&items[seed].0) {
+                    continue;
+                }
             }
             let mut connected = vec![seed];
             visited[seed] = true;
@@ -2704,7 +3398,12 @@ fn merge_touching_raw_fills_after_edit_impl(
                 let current = connected[cursor];
                 for other in 0..items.len() {
                     if !visited[other]
-                        && raw_regions_intersect(&items[current].geometry, &items[other].geometry)
+                        && raw_regions_intersect_with_bounds(
+                            &items[current].2,
+                            items[current].3,
+                            &items[other].2,
+                            items[other].3,
+                        )
                     {
                         visited[other] = true;
                         connected.push(other);
@@ -2715,40 +3414,31 @@ fn merge_touching_raw_fills_after_edit_impl(
             // Older projects may contain a "merged" asset that merely stores
             // overlapping source contours. Canonicalize it on its next edit too.
             let legacy_overlap = connected.len() == 1
-                && project
-                    .assets
-                    .iter()
-                    .find_map(|asset| match asset {
-                        Asset::Vector(vector) if vector.asset_id == items[seed].asset_id => Some(
-                            vector.paths.len()
-                                > items[seed]
-                                    .geometry
-                                    .0
-                                    .iter()
-                                    .map(|p| 1 + p.interiors().len())
-                                    .sum::<usize>(),
-                        ),
-                        _ => None,
-                    })
-                    .unwrap_or(false);
-            if (connected.len() < 2 && !legacy_overlap)
-                || edited_asset_ids.is_some_and(|edited| {
-                    !connected
+                && items[seed].1
+                    > items[seed]
+                        .2
+                         .0
                         .iter()
-                        .any(|i| edited.contains(&items[*i].asset_id))
-                })
-            {
+                        .map(|p| 1 + p.interiors().len())
+                        .sum::<usize>();
+            if connected.len() < 2 && !legacy_overlap {
                 continue;
             }
             let mut merged = MultiPolygon(Vec::new());
             let mut asset_ids = BTreeSet::new();
             for index in connected {
-                asset_ids.insert(items[index].asset_id);
-                merged = merged.union(&items[index].geometry);
+                asset_ids.insert(items[index].0);
+                merged = merged.union(&items[index].2);
             }
             // Persist only the union boundary. Concatenating source paths left
             // interior edges selectable/stroked and could cancel opposite windings.
-            let paths = coverage_to_separate_paths(&merged);
+            let paths = crate::brush_geometry::BoundarySources::new(
+                asset_ids
+                    .iter()
+                    .filter_map(|id| vectors_by_id.get(id).copied())
+                    .flat_map(|vector| &vector.paths),
+            )
+            .paths(&merged);
             if !paths.is_empty() {
                 updates.push((style, asset_ids, paths));
             }
@@ -2828,60 +3518,121 @@ fn merge_touching_raw_fills_after_edit_impl(
 /// Subtract one already-unioned eraser gesture from every raw fill on the
 /// current layer/frame. Returns whether any geometry actually changed.
 pub fn erase_brush_region(app: &mut EditorApp, region: MultiPolygon<f64>) -> bool {
-    erase_brush_region_impl(app, region, true)
+    let mut changed = std::collections::HashSet::new();
+    let mut removed = Vec::new();
+    let mut touches_named_or_filed = false;
+    erase_brush_region_impl(
+        app,
+        region,
+        true,
+        None,
+        &mut changed,
+        &mut removed,
+        &mut touches_named_or_filed,
+    )
 }
 
-pub(crate) fn erase_brush_region_without_snapshot(
+pub(crate) fn erase_brush_region_with_patch(
     app: &mut EditorApp,
     region: MultiPolygon<f64>,
+    patch: Option<&mut crate::state::LayerPatch>,
+    changed_out: &mut std::collections::HashSet<u16>,
+    removed_out: &mut Vec<u16>,
+    touches_named_or_filed_out: &mut bool,
 ) -> bool {
-    erase_brush_region_impl(app, region, false)
+    erase_brush_region_impl(
+        app,
+        region,
+        false,
+        patch,
+        changed_out,
+        removed_out,
+        touches_named_or_filed_out,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn erase_brush_region_impl(
     app: &mut EditorApp,
     region: MultiPolygon<f64>,
     snapshot_history: bool,
+    mut external_patch: Option<&mut crate::state::LayerPatch>,
+    changed_out: &mut std::collections::HashSet<u16>,
+    removed_out: &mut Vec<u16>,
+    touches_named_or_filed_out: &mut bool,
 ) -> bool {
     if region.0.is_empty() {
         return false;
     }
 
+    let Some(region_bounds) = region.bounding_rect().map(rect_to_fill_bounds) else {
+        return false;
+    };
     let q0rg_id = app.session.current_q0rg_id;
     let layer_id = app.session.current_layer_id;
     let frame = app.session.current_frame;
-    let candidates =
-        collect_raw_fill_candidates(&app.state.project, q0rg_id, layer_id, frame, false);
+    let (metas, vectors_by_id) = collect_raw_fill_metas_and_vectors(
+        &app.state.project,
+        q0rg_id,
+        layer_id,
+        frame,
+        false,
+        None,
+    );
 
     let mut updates = Vec::new();
     let mut seen_assets = BTreeSet::new();
-    for candidate in &candidates {
+    for meta in &metas {
         #[cfg(feature = "appearance-mask-eraser")]
         if app
             .state
             .project
             .asset_appearances
-            .contains_key(&candidate.asset_id)
+            .contains_key(&meta.asset_id)
         {
             // Appearance-enabled fills are erased only by the post-material
             // mask. The classic geometry eraser must never cut their source.
             continue;
         }
-        if !seen_assets.insert(candidate.asset_id) {
+        if !fill_bounds_overlap(meta.control_bounds, region_bounds)
+            || !seen_assets.insert(meta.asset_id)
+        {
             continue;
         }
-        let overlap = candidate.geometry.intersection(&region);
+        let Some(vector) = vectors_by_id.get(&meta.asset_id).copied() else {
+            continue;
+        };
+        let geometry = build_raw_fill_geometry(&app.state.project, meta.asset_id, vector);
+        if geometry.0.is_empty() {
+            continue;
+        }
+        let overlap = geometry.intersection(&region);
         if overlap.unsigned_area() > 1.0e-8 {
-            updates.push((candidate.asset_id, candidate.geometry.difference(&region)));
+            updates.push((meta.asset_id, geometry.difference(&region)));
         }
     }
     if updates.is_empty() {
         return false;
     }
 
-    if snapshot_history {
+    let touched_ids: BTreeSet<u16> = updates.iter().map(|(id, _)| *id).collect();
+    let pivot_before = app.session.history_pivot_state();
+    let mut own_patch = if snapshot_history {
+        crate::state::LayerPatch::capture_layers(&app.state.project, &[(q0rg_id, layer_id)])
+    } else {
+        None
+    };
+    if snapshot_history && own_patch.is_none() {
         app.history
             .snapshot_with_session(&app.state.project, &app.session);
+    }
+    if let Some(patch) = own_patch.as_mut().or(external_patch.as_deref_mut()) {
+        patch.record_assets_before(&app.state.project, touched_ids.iter().copied());
+    }
+    for &asset_id in &touched_ids {
+        if asset_is_named_or_filed(&app.state.project, asset_id) {
+            *touches_named_or_filed_out = true;
+        }
     }
     if crate::tools::materialize_layer_keyframe_for_edit(
         &mut app.state.project,
@@ -2898,8 +3649,17 @@ fn erase_brush_region_impl(
         q0rg_id,
         layer_id,
         frame,
-        &seen_assets,
+        &touched_ids,
     );
+    let mut cloned_count: isize = 0;
+    for (&original_id, &new_id) in &writable_assets {
+        if new_id != original_id {
+            cloned_count += 1;
+            if let Some(patch) = own_patch.as_mut().or(external_patch.as_deref_mut()) {
+                patch.record_new_asset(new_id);
+            }
+        }
+    }
     let changed_asset_ids: BTreeSet<u16> = updates
         .iter()
         .map(|(original_asset_id, _)| {
@@ -2913,7 +3673,17 @@ fn erase_brush_region_impl(
         let asset_id = *writable_assets
             .get(original_asset_id)
             .unwrap_or(original_asset_id);
-        let paths = coverage_to_separate_paths(geometry);
+        let Some(Asset::Vector(source)) = app
+            .state
+            .project
+            .assets
+            .iter()
+            .rev()
+            .find(|asset| asset.id() == asset_id)
+        else {
+            continue;
+        };
+        let paths = crate::brush_geometry::BoundarySources::new(&source.paths).paths(geometry);
         if paths.is_empty() {
             remove_asset_ids.insert(asset_id);
         } else if let Some(Asset::Vector(vector)) = app
@@ -2921,10 +3691,28 @@ fn erase_brush_region_impl(
             .project
             .assets
             .iter_mut()
+            .rev()
             .find(|asset| asset.id() == asset_id)
         {
             vector.paths = paths;
             vector.stroke = None;
+            #[cfg(feature = "appearance-mask-eraser")]
+            if app
+                .state
+                .project
+                .asset_appearances
+                .get(&asset_id)
+                .is_some_and(|appearance| {
+                    appearance.material == VectorMaterial::Solid
+                        && appearance.fill_gradient.is_none()
+                })
+            {
+                // `geometry` already baked clip_mask and erase_mask into
+                // `vector.paths`. Keeping the stale Solid appearance would
+                // force redundant full boolean re-evaluation on every future
+                // brush stroke and render pass.
+                app.state.project.asset_appearances.remove(&asset_id);
+            }
         }
     }
 
@@ -2935,19 +3723,37 @@ fn erase_brush_region_impl(
         frame,
         &remove_asset_ids,
     );
-    remove_unreferenced_assets(&mut app.state.project, &remove_asset_ids);
-    app.textures.invalidate_assets(changed_asset_ids);
+    let removed_ids = remove_unreferenced_assets(&mut app.state.project, &remove_asset_ids);
+    changed_out.extend(changed_asset_ids.iter().copied());
+    changed_out.extend(removed_ids.iter().copied());
+    removed_out.extend(removed_ids.iter().copied());
 
     app.session.selection = crate::state::Selection::None;
     app.session.status = "Raw fill erased".to_string();
-    app.state.mark_dirty();
+    if snapshot_history {
+        if let Some(patch) = own_patch {
+            app.history
+                .push_layer_patch_with_pivot(patch, Some(pivot_before));
+        }
+        let net_delta = cloned_count - removed_ids.len() as isize;
+        app.mark_raw_drawing_changed(
+            q0rg_id,
+            layer_id,
+            changed_out,
+            !removed_ids.is_empty(),
+            net_delta,
+            *touches_named_or_filed_out,
+        );
+    }
     true
 }
 
-/// Half the width of the hairline a line takes out of the fill it parts:
-/// thin enough to stay hidden under the line, wide enough that the pieces
-/// on either side stay apart.
-const PARTING_HALF: f64 = 0.05;
+/// Half the width of the seam a line leaves in the fill it parts. The
+/// pieces live in one drawing, and pieces that touched would read as one
+/// fill again, so a seam stays between them: four thousandths of a stage
+/// pixel, so moving the line away shows no stripe even zoomed far in. It
+/// used to be a tenth of a pixel, which showed once the line was moved.
+const PARTING_HALF: f64 = 0.002;
 
 /// Whether a piece left after parting a fill is a real region rather than
 /// a sliver shaved off along the line: big enough, and not a thin strip.
@@ -2975,18 +3781,58 @@ pub(crate) fn part_raw_fills_along_lines(
     if zone.0.is_empty() {
         return BTreeSet::new();
     }
+    // What the lines cover. A piece the cut leaves wholly under a line is a
+    // sliver between the line and the fill's own edge (an outline drawn
+    // round its fill traces that edge in slightly different steps), not a
+    // part of the fill: counting those shattered big shapes into shards.
+    let covered = lines
+        .iter()
+        .filter(|(points, _)| points.len() >= 2)
+        .map(|(points, width)| {
+            LineString(
+                points
+                    .iter()
+                    .map(|p| Coord {
+                        x: f64::from(p.x),
+                        y: f64::from(p.y),
+                    })
+                    .collect(),
+            )
+            .buffer(f64::from(*width) * 0.5 + 0.5)
+        })
+        .fold(MultiPolygon::<f64>(Vec::new()), |all, band| {
+            all.union(&band)
+        });
+    let beyond_line = |piece: &Polygon<f64>| {
+        MultiPolygon(vec![piece.clone()])
+            .difference(&covered)
+            .unsigned_area()
+            >= 2.0
+    };
+    let Some(zone_bounds) = zone.bounding_rect().map(rect_to_fill_bounds) else {
+        return BTreeSet::new();
+    };
+    let (metas, vectors_by_id) =
+        collect_raw_fill_metas_and_vectors(project, q0rg_id, layer_id, frame, false, None);
     let mut updates = Vec::new();
-    for candidate in collect_raw_fill_candidates(project, q0rg_id, layer_id, frame, false) {
+    for meta in metas {
         #[cfg(feature = "appearance-mask-eraser")]
-        if project.asset_appearances.contains_key(&candidate.asset_id) {
+        if project.asset_appearances.contains_key(&meta.asset_id) {
             continue;
         }
-        if !candidate.geometry.intersects(&zone) {
+        if !fill_bounds_overlap(meta.control_bounds, zone_bounds) {
+            continue;
+        }
+        let Some(vector) = vectors_by_id.get(&meta.asset_id).copied() else {
+            continue;
+        };
+        let geometry = build_raw_fill_geometry(project, meta.asset_id, vector);
+        if geometry.0.is_empty() || !geometry.intersects(&zone) {
             continue;
         }
         let mut parted = false;
         let mut kept = Vec::new();
-        for polygon in &candidate.geometry.0 {
+        for polygon in &geometry.0 {
             if !polygon.intersects(&zone) {
                 kept.push(polygon.clone());
                 continue;
@@ -2995,7 +3841,7 @@ pub(crate) fn part_raw_fills_along_lines(
                 .difference(&zone)
                 .0
                 .into_iter()
-                .filter(real_piece)
+                .filter(|piece| real_piece(piece) && beyond_line(piece))
                 .collect();
             if pieces.len() >= 2 {
                 parted = true;
@@ -3005,7 +3851,7 @@ pub(crate) fn part_raw_fills_along_lines(
             }
         }
         if parted {
-            updates.push((candidate.asset_id, MultiPolygon(kept)));
+            updates.push((meta.asset_id, MultiPolygon(kept)));
         }
     }
     write_raw_fill_updates(project, q0rg_id, layer_id, frame, updates)
@@ -3035,15 +3881,29 @@ pub(crate) fn heal_raw_fills_along_lines(
     if !kept_cuts.0.is_empty() {
         zone = zone.difference(&kept_cuts);
     }
+    let Some(zone_bounds) = zone.bounding_rect().map(rect_to_fill_bounds) else {
+        return BTreeSet::new();
+    };
+    let (metas, vectors_by_id) =
+        collect_raw_fill_metas_and_vectors(project, q0rg_id, layer_id, frame, false, None);
     let reach = PARTING_HALF * 2.0;
     let mut updates = Vec::new();
-    for candidate in collect_raw_fill_candidates(project, q0rg_id, layer_id, frame, false) {
+    for meta in metas {
         #[cfg(feature = "appearance-mask-eraser")]
-        if project.asset_appearances.contains_key(&candidate.asset_id) {
+        if project.asset_appearances.contains_key(&meta.asset_id) {
             continue;
         }
-        let (near, far): (Vec<Polygon<f64>>, Vec<Polygon<f64>>) = candidate
-            .geometry
+        if !fill_bounds_overlap(meta.control_bounds, zone_bounds) {
+            continue;
+        }
+        let Some(vector) = vectors_by_id.get(&meta.asset_id).copied() else {
+            continue;
+        };
+        let geometry = build_raw_fill_geometry(project, meta.asset_id, vector);
+        if geometry.0.is_empty() {
+            continue;
+        }
+        let (near, far): (Vec<Polygon<f64>>, Vec<Polygon<f64>>) = geometry
             .0
             .iter()
             .cloned()
@@ -3061,7 +3921,7 @@ pub(crate) fn heal_raw_fills_along_lines(
         }
         let mut kept = far;
         kept.extend(healed.0);
-        updates.push((candidate.asset_id, MultiPolygon(kept)));
+        updates.push((meta.asset_id, MultiPolygon(kept)));
     }
     write_raw_fill_updates(project, q0rg_id, layer_id, frame, updates)
 }
@@ -3145,6 +4005,120 @@ fn write_raw_fill_updates(
     changed
 }
 
+fn build_raw_fill_geometry(
+    project: &ProjectV2,
+    asset_id: u16,
+    vector: &VectorAsset,
+) -> MultiPolygon<f64> {
+    #[cfg(feature = "appearance-mask-eraser")]
+    if project
+        .asset_appearances
+        .get(&asset_id)
+        .is_some_and(|a| a.material == VectorMaterial::Solid)
+    {
+        return crate::appearance::visible_source_surface_for_vector(
+            vector,
+            project.asset_appearances.get(&asset_id),
+        );
+    }
+    vector_fill_geometry(vector)
+}
+
+/// Lightweight metadata pass over active raw fills on a layer/frame. Avoids
+/// building an all-project asset map or tessellating/flattening `MultiPolygon`
+/// geometry for distant or wrong-style fills.
+fn collect_raw_fill_metas_and_vectors<'a>(
+    project: &'a ProjectV2,
+    q0rg_id: u16,
+    layer_id: u16,
+    frame: u16,
+    include_stroked_fills: bool,
+    required_any_of: Option<&BTreeSet<u16>>,
+) -> (Vec<RawFillMeta>, HashMap<u16, &'a VectorAsset>) {
+    if !project.layer_is_visible(q0rg_id, layer_id) || project.layer_is_locked(q0rg_id, layer_id) {
+        return (Vec::new(), HashMap::new());
+    }
+    let Some(layer) = project
+        .q0rgs
+        .iter()
+        .find(|q0rg| q0rg.q0rg_id == q0rg_id)
+        .and_then(|q0rg| q0rg.layers.iter().find(|layer| layer.layer_id == layer_id))
+    else {
+        return (Vec::new(), HashMap::new());
+    };
+
+    let mut active_asset_ids = Vec::new();
+    let mut needed_ids = std::collections::HashSet::new();
+    let mut matched_required = required_any_of.is_none();
+    for (placement_idx, _) in crate::render::active_placements_at(layer, frame) {
+        let Some(placement) = layer.placements.get(placement_idx) else {
+            continue;
+        };
+        if placement.transform != Transform2D::IDENTITY
+            || placement.tween.is_motion()
+            || !placement.fx.is_identity()
+        {
+            continue;
+        }
+        let Target::Asset(asset_id) = placement.target else {
+            continue;
+        };
+        if let Some(required) = required_any_of {
+            if required.contains(&asset_id) {
+                matched_required = true;
+            }
+        }
+        active_asset_ids.push(asset_id);
+        needed_ids.insert(asset_id);
+    }
+    if active_asset_ids.is_empty() || !matched_required {
+        return (Vec::new(), HashMap::new());
+    }
+
+    let mut vectors_by_id: HashMap<u16, &'a VectorAsset> = HashMap::with_capacity(needed_ids.len());
+    for asset in &project.assets {
+        if let Asset::Vector(vector) = asset {
+            if needed_ids.contains(&vector.asset_id) {
+                vectors_by_id.insert(vector.asset_id, vector);
+            }
+        }
+    }
+
+    let mut metas = Vec::with_capacity(active_asset_ids.len());
+    for asset_id in active_asset_ids {
+        let Some(vector) = vectors_by_id.get(&asset_id).copied() else {
+            continue;
+        };
+        if project
+            .asset_names
+            .get(&asset_id)
+            .is_some_and(|name| crate::text_tool::decode_source(name).is_some())
+        {
+            continue;
+        }
+        let Some(color) = vector.fill else {
+            continue;
+        };
+        if (!include_stroked_fills && vector.stroke.is_some())
+            || vector.paths.iter().any(|p| !p.closed)
+        {
+            continue;
+        }
+        let Some(control_bounds) = vector_control_bounds(vector) else {
+            continue;
+        };
+        let style = raw_fill_style_for_parts(project, asset_id, color, vector.stroke);
+        metas.push(RawFillMeta {
+            asset_id,
+            style,
+            control_bounds,
+            path_count: vector.paths.len(),
+        });
+    }
+    (metas, vectors_by_id)
+}
+
+#[cfg(test)]
 fn collect_raw_fill_candidates(
     project: &ProjectV2,
     q0rg_id: u16,
@@ -3152,70 +4126,20 @@ fn collect_raw_fill_candidates(
     frame: u16,
     include_stroked_fills: bool,
 ) -> Vec<RawFillCandidate> {
-    let Some(layer) = project
-        .q0rgs
-        .iter()
-        .find(|q0rg| q0rg.q0rg_id == q0rg_id)
-        .and_then(|q0rg| q0rg.layers.iter().find(|layer| layer.layer_id == layer_id))
-    else {
-        return Vec::new();
-    };
-
-    let assets_by_id: HashMap<u16, &Asset> = project
-        .assets
-        .iter()
-        .map(|asset| (asset.id(), asset))
-        .collect();
-    crate::render::active_placements_at(layer, frame)
+    let (metas, vectors_by_id) = collect_raw_fill_metas_and_vectors(
+        project,
+        q0rg_id,
+        layer_id,
+        frame,
+        include_stroked_fills,
+        None,
+    );
+    metas
         .into_iter()
-        .filter_map(|(placement_idx, _)| {
-            let placement = layer.placements.get(placement_idx)?;
-            if placement.transform != Transform2D::IDENTITY
-                || placement.tween.is_motion()
-                || !placement.fx.is_identity()
-            {
-                return None;
-            }
-            let Target::Asset(asset_id) = placement.target else {
-                return None;
-            };
-            let Some(Asset::Vector(vector)) = assets_by_id.get(&asset_id).copied() else {
-                return None;
-            };
-            if project
-                .asset_names
-                .get(&asset_id)
-                .is_some_and(|name| crate::text_tool::decode_source(name).is_some())
-            {
-                return None;
-            }
-            let color = vector.fill?;
-            if (!include_stroked_fills && vector.stroke.is_some())
-                || vector.paths.iter().any(|p| !p.closed)
-            {
-                return None;
-            }
-            #[cfg(feature = "appearance-mask-eraser")]
-            let geometry = if project
-                .asset_appearances
-                .get(&asset_id)
-                .is_some_and(|a| a.material == VectorMaterial::Solid)
-            {
-                crate::appearance::visible_source_surface_for_vector(
-                    vector,
-                    project.asset_appearances.get(&asset_id),
-                )
-            } else {
-                vector_fill_geometry(vector)
-            };
-            #[cfg(not(feature = "appearance-mask-eraser"))]
-            let geometry = vector_fill_geometry(vector);
-            (!geometry.0.is_empty()).then_some(RawFillCandidate {
-                asset_id,
-                color,
-                stroke: vector.stroke,
-                geometry,
-            })
+        .filter_map(|meta| {
+            let vector = vectors_by_id.get(&meta.asset_id).copied()?;
+            let geometry = build_raw_fill_geometry(project, meta.asset_id, vector);
+            (!geometry.0.is_empty()).then_some(RawFillCandidate { geometry })
         })
         .collect()
 }
@@ -3244,23 +4168,33 @@ pub(crate) fn mixed_raw_drawings(
     {
         return BTreeSet::new();
     }
-    crate::render::active_placements_at(layer, frame)
-        .into_iter()
-        .filter_map(|(index, _)| {
-            let placement = layer.placements.get(index)?;
-            if placement.transform != Transform2D::IDENTITY
-                || placement.tween.is_motion()
-                || !placement.fx.is_identity()
-            {
-                return None;
-            }
-            let Target::Asset(asset_id) = placement.target else {
-                return None;
-            };
-            let Some(Asset::Vector(vector)) = project.assets.iter().find(|a| a.id() == asset_id)
-            else {
-                return None;
-            };
+    let mut candidate_ids = std::collections::HashSet::new();
+    for (index, _) in crate::render::active_placements_at(layer, frame) {
+        let Some(placement) = layer.placements.get(index) else {
+            continue;
+        };
+        if placement.transform != Transform2D::IDENTITY
+            || placement.tween.is_motion()
+            || !placement.fx.is_identity()
+        {
+            continue;
+        }
+        if let Target::Asset(asset_id) = placement.target {
+            candidate_ids.insert(asset_id);
+        }
+    }
+    if candidate_ids.is_empty() {
+        return BTreeSet::new();
+    }
+    let mut mixed = BTreeSet::new();
+    let mut seen = 0_usize;
+    for asset in &project.assets {
+        let asset_id = asset.id();
+        if !candidate_ids.contains(&asset_id) {
+            continue;
+        }
+        seen += 1;
+        if let Asset::Vector(vector) = asset {
             let plain = project.asset_appearances.get(&asset_id).is_none_or(|look| {
                 look.material == VectorMaterial::Solid
                     && look.erase_mask.is_empty()
@@ -3270,15 +4204,21 @@ pub(crate) fn mixed_raw_drawings(
                 .asset_names
                 .get(&asset_id)
                 .is_some_and(|name| crate::text_tool::decode_source(name).is_some());
-            (vector.fill.is_some()
+            if vector.fill.is_some()
                 && vector.stroke.is_some()
                 && !vector.paths.is_empty()
                 && vector.paths.iter().all(|path| path.closed)
                 && plain
-                && !text)
-                .then_some(asset_id)
-        })
-        .collect()
+                && !text
+            {
+                mixed.insert(asset_id);
+            }
+        }
+        if seen == candidate_ids.len() {
+            break;
+        }
+    }
+    mixed
 }
 
 /// Merge drawing keeps fills and lines apart: a fill joins and covers
@@ -3296,12 +4236,37 @@ pub(crate) fn split_mixed_raw_drawings(
     if mixed.is_empty() {
         return false;
     }
-    let writable = prepare_writable_raw_assets(project, q0rg_id, layer_id, frame, &mixed);
-    for original in mixed {
+    let (changed, _) =
+        split_mixed_raw_drawings_with_patch(project, q0rg_id, layer_id, frame, &mixed, None);
+    !changed.is_empty()
+}
+
+fn split_mixed_raw_drawings_with_patch(
+    project: &mut ProjectV2,
+    q0rg_id: u16,
+    layer_id: u16,
+    frame: u16,
+    mixed: &BTreeSet<u16>,
+    mut patch: Option<&mut crate::state::LayerPatch>,
+) -> (Vec<u16>, usize) {
+    if mixed.is_empty() {
+        return (Vec::new(), 0);
+    }
+    let writable = prepare_writable_raw_assets(project, q0rg_id, layer_id, frame, mixed);
+    let mut changed = Vec::new();
+    let mut created_count = 0_usize;
+    for &original in mixed {
         let asset_id = *writable.get(&original).unwrap_or(&original);
+        if asset_id != original {
+            created_count += 1;
+            if let Some(patch) = patch.as_deref_mut() {
+                patch.record_new_asset(asset_id);
+            }
+        }
         let Some(Asset::Vector(vector)) = project
             .assets
             .iter_mut()
+            .rev()
             .find(|asset| asset.id() == asset_id)
         else {
             continue;
@@ -3309,6 +4274,7 @@ pub(crate) fn split_mixed_raw_drawings(
         let Some(stroke) = vector.stroke.take() else {
             continue;
         };
+        changed.push(asset_id);
         let paths = vector.paths.clone();
         let outline_id = next_asset_id(project);
         project.assets.push(Asset::Vector(VectorAsset {
@@ -3317,6 +4283,11 @@ pub(crate) fn split_mixed_raw_drawings(
             fill: None,
             stroke: Some(stroke),
         }));
+        if let Some(patch) = patch.as_deref_mut() {
+            patch.record_new_asset(outline_id);
+        }
+        changed.push(outline_id);
+        created_count += 1;
         let Some(layer) = project
             .q0rgs
             .iter_mut()
@@ -3338,7 +4309,7 @@ pub(crate) fn split_mixed_raw_drawings(
         outline.target = Target::Asset(outline_id);
         layer.placements.insert(index + 1, outline);
     }
-    true
+    (changed, created_count)
 }
 
 pub(crate) fn prepare_writable_raw_assets(
@@ -3735,10 +4706,77 @@ fn vector_fill_geometry_boolean(vector: &VectorAsset) -> MultiPolygon<f64> {
         .collect();
     rings.sort_by(|left, right| right.1.abs().total_cmp(&left.1.abs()));
 
+    // Rings whose boxes never touch cannot change each other, so each
+    // touching group is unioned on its own. A drawing of many separate
+    // sprites used to grow one shape through every sprite, which took
+    // seconds; the parts are the same either way.
+    let mut parts = Vec::new();
+    for group in touching_ring_groups(&rings) {
+        let group: Vec<&(Polygon<f64>, f64)> =
+            group.into_iter().map(|index| &rings[index]).collect();
+        parts.extend(winding_surface(&group).0);
+    }
+    MultiPolygon(parts)
+}
+
+/// The rings' indices, in their order, split into groups whose boxes
+/// touch through each other.
+fn touching_ring_groups(rings: &[(Polygon<f64>, f64)]) -> Vec<Vec<usize>> {
+    let boxes: Vec<Option<geo::Rect<f64>>> = rings
+        .iter()
+        .map(|(polygon, _)| polygon.bounding_rect())
+        .collect();
+    let mut leader: Vec<usize> = (0..rings.len()).collect();
+    fn find(leader: &mut [usize], mut index: usize) -> usize {
+        while leader[index] != index {
+            leader[index] = leader[leader[index]];
+            index = leader[index];
+        }
+        index
+    }
+    // Rings that merely touch still join, so a shared edge unions.
+    let touch = |a: &geo::Rect<f64>, b: &geo::Rect<f64>| {
+        const SLACK: f64 = 1.0e-6;
+        a.min().x <= b.max().x + SLACK
+            && b.min().x <= a.max().x + SLACK
+            && a.min().y <= b.max().y + SLACK
+            && b.min().y <= a.max().y + SLACK
+    };
+    for a in 0..rings.len() {
+        for b in a + 1..rings.len() {
+            let joined = match (&boxes[a], &boxes[b]) {
+                (Some(box_a), Some(box_b)) => touch(box_a, box_b),
+                _ => true,
+            };
+            if joined {
+                let (lead_a, lead_b) = (find(&mut leader, a), find(&mut leader, b));
+                if lead_a != lead_b {
+                    leader[lead_b.max(lead_a)] = lead_a.min(lead_b);
+                }
+            }
+        }
+    }
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut group_of_leader = std::collections::HashMap::new();
+    for index in 0..rings.len() {
+        let lead = find(&mut leader, index);
+        let group = *group_of_leader.entry(lead).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[group].push(index);
+    }
+    groups
+}
+
+/// Rings sorted largest first, filled by their winding: a ring stepping
+/// from outside to inside adds to the surface, one stepping back cuts a
+/// hole.
+fn winding_surface(rings: &[&(Polygon<f64>, f64)]) -> MultiPolygon<f64> {
     let mut surface = MultiPolygon(Vec::new());
     let mut inside_windings: Vec<i32> = Vec::with_capacity(rings.len());
     for index in 0..rings.len() {
-        let (polygon, area) = &rings[index];
+        let (polygon, area) = rings[index];
         let sample = polygon
             .exterior()
             .0
@@ -3813,26 +4851,30 @@ fn next_asset_id(project: &ProjectV2) -> u16 {
         .saturating_add(1)
 }
 
-pub(crate) fn remove_unreferenced_assets(project: &mut ProjectV2, candidates: &BTreeSet<u16>) {
+pub(crate) fn remove_unreferenced_assets(
+    project: &mut ProjectV2,
+    candidates: &BTreeSet<u16>,
+) -> Vec<u16> {
     if candidates.is_empty() {
-        return;
+        return Vec::new();
     }
-    let referenced: BTreeSet<u16> = project
-        .q0rgs
-        .iter()
-        .flat_map(|q0rg| &q0rg.layers)
-        .flat_map(|layer| &layer.placements)
-        .filter_map(|placement| match placement.target {
-            Target::Asset(asset_id) => Some(asset_id),
-            Target::Q0rg(_) => None,
-        })
-        .collect();
-    let removed: Vec<u16> = candidates
-        .iter()
-        .copied()
-        .filter(|asset_id| !referenced.contains(asset_id))
-        .collect();
-    crate::tools::remove_assets_and_metadata(project, removed);
+    let mut unreferenced = candidates.clone();
+    'scan: for q0rg in &project.q0rgs {
+        for layer in &q0rg.layers {
+            for placement in &layer.placements {
+                if let Target::Asset(asset_id) = placement.target {
+                    if unreferenced.remove(&asset_id) && unreferenced.is_empty() {
+                        break 'scan;
+                    }
+                }
+            }
+        }
+    }
+    let removed: Vec<u16> = unreferenced.into_iter().collect();
+    if !removed.is_empty() {
+        crate::tools::remove_assets_and_metadata(project, removed.clone());
+    }
+    removed
 }
 
 #[cfg(test)]
@@ -4234,6 +5276,32 @@ mod tests {
             max < dynamic.size * 0.6,
             "pressure gap became a full nib: {max}"
         );
+    }
+
+    #[test]
+    fn speed_size_can_grow_with_speed() {
+        let sizes = |grows: bool| {
+            let mut dynamic = settings(40.0, 0);
+            dynamic.velocity_size = true;
+            dynamic.velocity_grows = grows;
+            dynamic.dynamics_min_size = 0.1;
+            let samples = [
+                BrushSample::pointer(Vec2::new(0.0, 0.0), None, 0.0),
+                BrushSample::pointer(Vec2::new(2.0, 0.0), None, 0.1),
+                BrushSample::pointer(Vec2::new(4.0, 0.0), None, 0.2),
+                BrushSample::pointer(Vec2::new(300.0, 0.0), None, 0.25),
+                BrushSample::pointer(Vec2::new(600.0, 0.0), None, 0.3),
+            ];
+            (
+                dynamic_sample_size(&samples, 2, dynamic),
+                dynamic_sample_size(&samples, 4, dynamic),
+            )
+        };
+        let (slow, fast) = sizes(false);
+        assert!(fast < slow, "thinner the faster: {slow} then {fast}");
+        let (slow, fast) = sizes(true);
+        assert!(fast > slow, "thicker the faster: {slow} then {fast}");
+        assert!(fast <= 40.0, "never past the brush's size: {fast}");
     }
 
     #[test]
@@ -7035,6 +8103,341 @@ mod tests {
         assert_eq!(
             crate::tools::geo_multi_polygon_to_linear_paths(&holed).len(),
             2
+        );
+    }
+
+    #[test]
+    fn a_freehand_line_becomes_a_few_curves_and_keeps_its_corners() {
+        let wobbly: Vec<Vec2> = (0..=100)
+            .map(|i| Vec2::new(i as f32, 0.02 * ((i * 7) % 3) as f32))
+            .collect();
+        let anchors = fit_freehand(&wobbly, 0.5, 70_f32.to_radians(), 7.0, false);
+        assert_eq!(anchors.len(), 2, "{anchors:?}");
+
+        let mut bent: Vec<Vec2> = (0..=50).map(|i| Vec2::new(i as f32, 0.0)).collect();
+        bent.extend((1..=50).map(|i| Vec2::new(50.0, i as f32)));
+        let anchors = fit_freehand(&bent, 0.5, 70_f32.to_radians(), 7.0, false);
+        assert!(
+            anchors
+                .iter()
+                .any(|a| (a.point.x - 50.0).abs() < 0.01 && a.point.y.abs() < 0.01),
+            "the corner stays: {anchors:?}"
+        );
+        let straight = fit_freehand(&bent, 0.5, 40_f32.to_radians(), 7.0, true);
+        assert_eq!(straight.len(), 3, "{straight:?}");
+        assert!(straight
+            .iter()
+            .all(|a| a.in_handle.is_none() && a.out_handle.is_none()));
+    }
+}
+
+#[cfg(test)]
+mod grouped_union_tests {
+    use super::*;
+    use q0s_format::v2::Anchor;
+
+    fn ring(points: &[(f32, f32)]) -> VPath {
+        VPath {
+            anchors: points
+                .iter()
+                .map(|&(x, y)| Anchor {
+                    point: Vec2::new(x, y),
+                    in_handle: None,
+                    out_handle: None,
+                })
+                .collect(),
+            closed: true,
+        }
+    }
+
+    fn square(x: f32, y: f32, size: f32, clockwise: bool) -> VPath {
+        let mut points = vec![(x, y), (x + size, y), (x + size, y + size), (x, y + size)];
+        if !clockwise {
+            points.reverse();
+        }
+        ring(&points)
+    }
+
+    /// Unioning each touching group alone gives the shapes one union of
+    /// everything gives: crossing rings, a hole with an island in it, and
+    /// two squares sharing an edge.
+    #[test]
+    fn separate_groups_union_to_the_same_shapes() {
+        let vector = VectorAsset {
+            asset_id: 1,
+            paths: vec![
+                // Two crossing squares, the second starting outside the first.
+                square(0.0, 0.0, 10.0, true),
+                ring(&[(15.0, 15.0), (5.0, 15.0), (5.0, 5.0), (15.0, 5.0)]),
+                // A square with a hole and an island in the hole.
+                square(100.0, 0.0, 60.0, true),
+                square(110.0, 10.0, 40.0, false),
+                square(120.0, 20.0, 20.0, true),
+                // Two squares sharing an edge.
+                square(200.0, 0.0, 10.0, true),
+                square(210.0, 0.0, 10.0, true),
+            ],
+            fill: Some(q0s_format::v2::Rgba {
+                r: 1,
+                g: 2,
+                b: 3,
+                a: 255,
+            }),
+            stroke: None,
+        };
+        let mut rings: Vec<(Polygon<f64>, f64)> = vector
+            .paths
+            .iter()
+            .filter_map(|path| {
+                let polygon = path_to_polygon(path)?;
+                let area = signed_ring_area(polygon.exterior());
+                Some((polygon, area))
+            })
+            .collect();
+        rings.sort_by(|left, right| right.1.abs().total_cmp(&left.1.abs()));
+        let everything: Vec<&(Polygon<f64>, f64)> = rings.iter().collect();
+        let at_once = winding_surface(&everything);
+        let grouped = vector_fill_geometry_boolean(&vector);
+        assert_eq!(touching_ring_groups(&rings).len(), 3);
+        assert_eq!(grouped.0.len(), at_once.0.len());
+        assert!((grouped.unsigned_area() - at_once.unsigned_area()).abs() < 1.0e-6);
+        assert!(
+            (grouped.unsigned_area() - (175.0 + 3600.0 - 1600.0 + 400.0 + 200.0)).abs() < 1.0e-6
+        );
+    }
+
+    #[test]
+    fn brush_commit_and_undo_redo_stay_scoped_without_rebuilding_collapsed_library() {
+        let mut app = EditorApp::default();
+        let ctx = egui::Context::default();
+        let draw_library = |app: &mut EditorApp| {
+            let _ = ctx.run(Default::default(), |ctx| {
+                egui::SidePanel::right("lib_test").show(ctx, |ui| {
+                    crate::panels::library::render(app, ui);
+                });
+            });
+        };
+
+        // Seed one initial raw drawing so the collapsed Graphics folder exists.
+        let seed_settings = BrushSettings {
+            size: 8.0,
+            smoothing: 0,
+            ..BrushSettings::default()
+        };
+        let seed_region = MultiPolygon(vec![crate::tools::rect_polygon((10.0, 10.0, 30.0, 30.0))]);
+        commit_brush_region(&mut app, seed_region, seed_settings);
+        draw_library(&mut app);
+
+        let before_project = app.state.project.clone();
+        let lib_rev_before = app.state.library_revision();
+        let raw_rev_before = app.state.raw_graphics_revision();
+
+        // Commit a second stroke in empty space.
+        let second_region =
+            MultiPolygon(vec![crate::tools::rect_polygon((80.0, 80.0, 100.0, 100.0))]);
+        commit_brush_region(&mut app, second_region, seed_settings);
+
+        assert_eq!(
+            app.state.library_revision(),
+            lib_rev_before,
+            "raw brush stroke in empty space must not bump library_revision while Graphics is collapsed"
+        );
+        assert!(app.state.raw_graphics_revision() > raw_rev_before);
+        assert_eq!(
+            app.state.project.assets.len(),
+            before_project.assets.len() + 1
+        );
+        let after_project = app.state.project.clone();
+
+        // Undo via Action::Undo must restore the exact pre-stroke project without bumping library_revision.
+        app.queue(crate::app::Action::Undo);
+        app.update_headless(&ctx);
+        assert_eq!(app.state.project, before_project);
+        assert_eq!(app.state.library_revision(), lib_rev_before);
+
+        // Redo via Action::Redo must restore the stroke without bumping library_revision.
+        app.queue(crate::app::Action::Redo);
+        app.update_headless(&ctx);
+        assert_eq!(app.state.project, after_project);
+        assert_eq!(app.state.library_revision(), lib_rev_before);
+
+        // Expanding Graphics must immediately include the new stroke in the rebuilt rows.
+        let tab_id = app.active_project_tab_id().unwrap_or(0);
+        app.library_open_graphics.insert((tab_id, None));
+        draw_library(&mut app);
+        assert!(app.state.project.assets.len() >= 2);
+    }
+
+    #[test]
+    fn eraser_empty_tap_and_hit_use_scoped_patch_and_roundtrip_undo_redo() {
+        let mut app = EditorApp::default();
+        let ctx = egui::Context::default();
+        let seed_settings = BrushSettings {
+            size: 8.0,
+            smoothing: 0,
+            ..BrushSettings::default()
+        };
+        let fill = MultiPolygon(vec![crate::tools::rect_polygon((20.0, 20.0, 80.0, 80.0))]);
+        commit_brush_region(&mut app, fill, seed_settings);
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::SidePanel::right("lib_test_eraser").show(ctx, |ui| {
+                crate::panels::library::render(&mut app, ui);
+            });
+        });
+
+        let rev_before = app.state.revision();
+        let lib_rev_before = app.state.library_revision();
+        let empty_zone = MultiPolygon(vec![crate::tools::rect_polygon((
+            300.0, 300.0, 320.0, 320.0,
+        ))]);
+        assert!(
+            !crate::knife::erase_region(&mut app, empty_zone),
+            "erasing in empty space must report unchanged"
+        );
+        assert_eq!(app.state.revision(), rev_before);
+        assert_eq!(app.state.library_revision(), lib_rev_before);
+
+        let before_cut = app.state.project.clone();
+        let hit_zone = MultiPolygon(vec![crate::tools::rect_polygon((40.0, 40.0, 60.0, 60.0))]);
+        assert!(crate::knife::erase_region(&mut app, hit_zone));
+        assert_eq!(app.state.library_revision(), lib_rev_before);
+        let after_cut = app.state.project.clone();
+        assert_ne!(after_cut, before_cut);
+
+        app.queue(crate::app::Action::Undo);
+        app.update_headless(&ctx);
+        assert_eq!(app.state.project, before_cut);
+
+        app.queue(crate::app::Action::Redo);
+        app.update_headless(&ctx);
+        assert_eq!(app.state.project, after_cut);
+    }
+
+    #[test]
+    fn long_in_place_scribble_finishes_fast() {
+        let settings = BrushSettings {
+            size: 24.0,
+            smoothing: 35,
+            nib: BrushNib::Circle,
+            pressure_size: false,
+            velocity_size: false,
+            ..BrushSettings::default()
+        };
+        let mut stroke = brush_begin(settings, BrushSample::mouse(Vec2::new(100.0, 100.0)));
+        for i in 1..1200 {
+            let t = i as f32 * 0.23;
+            let pos = Vec2::new(100.0 + t.cos() * 14.0, 100.0 + (t * 1.37).sin() * 14.0);
+            brush_add_sample(&mut stroke, settings, BrushSample::mouse(pos));
+        }
+        let started = std::time::Instant::now();
+        let coverage = brush_finish(stroke, settings);
+        let elapsed = started.elapsed();
+        assert!(!coverage.0.is_empty());
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "1200-sample in-place scribble took {:?}",
+            elapsed
+        );
+    }
+
+    #[test]
+    fn short_circular_stroke_preserves_smooth_circle_and_64_segment_prerender() {
+        assert_eq!(
+            prerender_nib(BrushNib::Circle, Vec2::new(0.0, 0.0), 100.0).len(),
+            ROUND_NIB_SEGMENTS
+        );
+        let settings = BrushSettings {
+            size: 100.0,
+            smoothing: 65,
+            nib: BrushNib::Circle,
+            pressure_size: false,
+            velocity_size: false,
+            ..BrushSettings::default()
+        };
+        let mut stroke = brush_begin(settings, BrushSample::mouse(Vec2::new(100.0, 100.0)));
+        brush_add_sample(
+            &mut stroke,
+            settings,
+            BrushSample::mouse(Vec2::new(103.0, 101.0)),
+        );
+        brush_add_sample(
+            &mut stroke,
+            settings,
+            BrushSample::mouse(Vec2::new(105.0, 102.0)),
+        );
+        let coverage = brush_finish(stroke, settings);
+        assert_eq!(coverage.0.len(), 1);
+        let ring_len = coverage.0[0].exterior().0.len();
+        assert!(
+            ring_len >= 48,
+            "short circular stroke was over-simplified into a faceted {ring_len}-gon"
+        );
+    }
+
+    #[test]
+    fn stylus_liftoff_cliff_does_not_leave_needle_tail_or_stepped_dent() {
+        let settings = BrushSettings {
+            size: 50.0,
+            smoothing: 20,
+            nib: BrushNib::Circle,
+            pressure_size: true,
+            velocity_size: false,
+            dynamics_min_size: 0.02,
+            ..BrushSettings::default()
+        };
+        let mut stroke = brush_begin(
+            settings,
+            BrushSample::pointer(Vec2::new(0.0, 0.0), Some(0.9), 0.000),
+        );
+        brush_add_sample(
+            &mut stroke,
+            settings,
+            BrushSample::pointer(Vec2::new(30.0, 0.0), Some(0.9), 0.020),
+        );
+        brush_add_sample(
+            &mut stroke,
+            settings,
+            BrushSample::pointer(Vec2::new(60.0, 0.0), Some(0.9), 0.040),
+        );
+        brush_add_sample(
+            &mut stroke,
+            settings,
+            BrushSample::pointer(Vec2::new(90.0, 0.0), Some(0.9), 0.060),
+        );
+        // Simulate Windows stylus lift-off: pressure crashes 0.9 -> 0.35 -> 0.0 over 20ms
+        // while the pen slides another 30px forward.
+        brush_add_sample(
+            &mut stroke,
+            settings,
+            BrushSample::pointer(Vec2::new(105.0, 0.0), Some(0.35), 0.070),
+        );
+        brush_add_sample(
+            &mut stroke,
+            settings,
+            BrushSample::pointer(Vec2::new(125.0, 0.0), Some(0.0), 0.080),
+        );
+
+        let coverage = brush_finish(stroke, settings);
+        let bounds = coverage.bounding_rect().expect("coverage bounds");
+        // Stroke should end cleanly around x = 90 + radius (~112.5), NOT protrude
+        // a razor-thin needle tail out to x = 125!
+        assert!(
+            bounds.max().x < 118.0,
+            "lift-off needle tail protruded to x = {:.2}",
+            bounds.max().x
+        );
+
+        // Also verify smooth radius envelope never lets diameter drop faster than 1.30 * dist.
+        let traj = vec![
+            Vec2::new(0.0, 0.0),
+            Vec2::new(10.0, 0.0),
+            Vec2::new(35.0, 0.0),
+        ];
+        let mut sizes = vec![50.0_f32, 2.0, 2.0];
+        enforce_smooth_radius_envelope(&traj, &mut sizes);
+        assert!(
+            sizes[1] >= 50.0 - 1.30 * 10.0 - 1e-3,
+            "radius dropped inside neighbor circle: {sizes:?}"
         );
     }
 }

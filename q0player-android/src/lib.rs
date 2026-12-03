@@ -32,22 +32,28 @@ fn android_main(app: AndroidApp) {
     log::info!("framebuffer multisampling: {multisampling}x");
 
     // A QIR app carries its movie in its assets: Q0Build put it there.
-    let qir = app
-        .asset_manager()
-        .open(c"qir/app.qir")
-        .and_then(|mut asset| {
-            use std::io::Read;
-            let mut bytes = Vec::new();
-            asset.read_to_end(&mut bytes).ok()?;
-            match q0qir::Bundle::decode(&bytes, true) {
-                Ok(bundle) => Some(bundle),
-                Err(error) => {
-                    log::error!("the app's bundle cannot be read: {error}");
-                    None
-                }
+    // Once `qir/app.qir` is present, never fall back to q0player — show QIR's
+    // own error screen if reading or verifying the bundle fails.
+    let qir = app.asset_manager().open(c"qir/app.qir").map(|mut asset| {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        if let Err(error) = asset.read_to_end(&mut bytes) {
+            log::error!("the app's bundle could not be read: {error}");
+            return Err(q0player::ui::qir_app::QirErrorInfo::from_error_message(
+                error.to_string(),
+            ));
+        }
+        match q0qir::Bundle::decode(&bytes, true) {
+            Ok(bundle) => Ok(bundle),
+            Err(error) => {
+                log::error!("the app's bundle cannot be read: {error}");
+                Err(q0player::ui::qir_app::QirErrorInfo::from_bundle_error(
+                    &error,
+                ))
             }
-        });
-    if let Some(bundle) = &qir {
+        }
+    });
+    if let Some(Ok(bundle)) = &qir {
         log::info!(
             "QIR app: {} {}",
             bundle.manifest.app.name,

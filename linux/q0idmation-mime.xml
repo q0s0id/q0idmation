@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-q0s-project">
+    <comment>q0s Animation Project</comment>
+    <glob pattern="*.q1s"/>
+    <icon name="q0editor"/>
+  </mime-type>
+  <mime-type type="application/x-q0s-movie">
+    <comment>q0s Movie</comment>
+    <glob pattern="*.q0s"/>
+    <icon name="q0player"/>
+  </mime-type>
+  <mime-type type="application/x-q0v-video">
+    <comment>q0v Video</comment>
+    <glob pattern="*.q0v"/>
+    <icon name="q0player"/>
+  </mime-type>
+  <mime-type type="text/x-q0lang">
+    <comment>q0lang Script</comment>
+    <glob pattern="*.q0l"/>
+    <glob pattern="*.q0lang"/>
+    <sub-class-of type="text/plain"/>
+    <icon name="q0editor"/>
+  </mime-type>
+</mime-info>

@@ -73,6 +73,7 @@ impl Category {
             | C::PasteInPlace
             | C::Duplicate
             | C::Delete
+            | C::SelectAll
             | C::ConvertToSymbol
             | C::BreakApart
             | C::FlipHorizontal
@@ -411,20 +412,45 @@ pub(crate) fn capture_key(app: &mut EditorApp, ctx: &Context) -> bool {
         return false;
     };
     let pressed = ctx.input_mut(|input| {
-        let pressed = input.events.iter().find_map(|event| match event {
-            egui::Event::Key {
-                key,
-                pressed: true,
-                repeat: false,
-                modifiers,
-                ..
-            } => Some((*key, *modifiers)),
-            egui::Event::Cut => Some((Key::X, input.modifiers)),
-            egui::Event::Copy => Some((Key::C, input.modifiers)),
-            egui::Event::Paste(_) => Some((Key::V, input.modifiers)),
-            _ => None,
-        });
-        if pressed.is_some() {
+        enum Captured {
+            Chord(ShortcutChord),
+            Unsupported,
+        }
+        let captured = input
+            .events
+            .iter()
+            .find_map(|event| match event {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } => Some(
+                    ShortcutChord::from_modifiers(*key, *modifiers)
+                        .map(Captured::Chord)
+                        .unwrap_or(Captured::Unsupported),
+                ),
+                egui::Event::Cut => {
+                    ShortcutChord::from_modifiers(Key::X, input.modifiers).map(Captured::Chord)
+                }
+                egui::Event::Copy => {
+                    ShortcutChord::from_modifiers(Key::C, input.modifiers).map(Captured::Chord)
+                }
+                egui::Event::Paste(_) => {
+                    ShortcutChord::from_modifiers(Key::V, input.modifiers).map(Captured::Chord)
+                }
+                _ => None,
+            })
+            .or_else(|| {
+                input.events.iter().find_map(|event| match event {
+                    egui::Event::Text(text) => {
+                        ShortcutChord::from_text(text, input.modifiers).map(Captured::Chord)
+                    }
+                    _ => None,
+                })
+            });
+        if captured.is_some() {
             input.events.retain(|event| {
                 !matches!(
                     event,
@@ -436,12 +462,15 @@ pub(crate) fn capture_key(app: &mut EditorApp, ctx: &Context) -> bool {
                 )
             });
         }
-        pressed
+        captured.map(|c| match c {
+            Captured::Chord(chord) => Some(chord),
+            Captured::Unsupported => None,
+        })
     });
-    let Some((key, modifiers)) = pressed else {
+    let Some(captured) = pressed else {
         return false;
     };
-    let Some(chord) = ShortcutChord::from_modifiers(key, modifiers) else {
+    let Some(chord) = captured else {
         app.session.shortcut_feedback = Some("That key cannot be assigned".into());
         return false;
     };

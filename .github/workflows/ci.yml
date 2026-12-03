@@ -65,3 +65,96 @@ jobs:
       # The runner image ships an NDK and exports ANDROID_NDK_HOME.
       - name: Android check
         run: cargo ndk -t arm64-v8a --platform 26 check -p q0editor-android -p q0player-android --locked
+
+  linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev \
+            libgtk-3-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            pkg-config
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Workspace check
+        run: cargo check --workspace --locked
+
+      - name: Linux crate tests
+        run: cargo test --locked -p q0glblend -p q0video -p q0player -p q0editor -p q0build
+
+      - name: Release Linux binaries
+        run: |
+          cargo build --release --locked -p q0editor -p q0player -p q0build
+          cargo build --release --locked -p q0runtime
+
+      - name: Package Linux archives
+        run: |
+          set -euo pipefail
+          VERSION=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+          mkdir -p dist-linux/editor "dist-linux/editor/q0editor-${VERSION}-linux-x64"
+          mkdir -p dist-linux/player "dist-linux/player/q0player-${VERSION}-linux-x64"
+
+          cp target/release/q0editor "dist-linux/editor/q0editor-${VERSION}-linux-x64/"
+          cp linux/q0editor.desktop linux/q0idmation-mime.xml LICENSE "dist-linux/editor/q0editor-${VERSION}-linux-x64/"
+          cat > "dist-linux/editor/q0editor-${VERSION}-linux-x64/install.sh" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          DIR="$(cd "$(dirname "$0")" && pwd)"
+          BIN_DIR="${XDG_BIN_HOME:-$HOME/.local/bin}"
+          APP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+          MIME_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/mime/packages"
+          mkdir -p "$BIN_DIR" "$APP_DIR" "$MIME_DIR"
+          install -m 755 "$DIR/q0editor" "$BIN_DIR/q0editor"
+          install -m 644 "$DIR/q0editor.desktop" "$APP_DIR/q0editor.desktop"
+          install -m 644 "$DIR/q0idmation-mime.xml" "$MIME_DIR/q0idmation.xml"
+          command -v update-mime-database >/dev/null 2>&1 && update-mime-database "${XDG_DATA_HOME:-$HOME/.local/share}/mime" || true
+          command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$APP_DIR" || true
+          echo "Installed q0editor to $BIN_DIR/q0editor"
+          EOF
+          chmod +x "dist-linux/editor/q0editor-${VERSION}-linux-x64/install.sh"
+
+          cp target/release/q0player "dist-linux/player/q0player-${VERSION}-linux-x64/"
+          cp linux/q0player.desktop linux/q0idmation-mime.xml LICENSE "dist-linux/player/q0player-${VERSION}-linux-x64/"
+          cat > "dist-linux/player/q0player-${VERSION}-linux-x64/install.sh" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          DIR="$(cd "$(dirname "$0")" && pwd)"
+          BIN_DIR="${XDG_BIN_HOME:-$HOME/.local/bin}"
+          APP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+          MIME_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/mime/packages"
+          mkdir -p "$BIN_DIR" "$APP_DIR" "$MIME_DIR"
+          install -m 755 "$DIR/q0player" "$BIN_DIR/q0player"
+          install -m 644 "$DIR/q0player.desktop" "$APP_DIR/q0player.desktop"
+          install -m 644 "$DIR/q0idmation-mime.xml" "$MIME_DIR/q0idmation.xml"
+          command -v update-mime-database >/dev/null 2>&1 && update-mime-database "${XDG_DATA_HOME:-$HOME/.local/share}/mime" || true
+          command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$APP_DIR" || true
+          echo "Installed q0player to $BIN_DIR/q0player"
+          EOF
+          chmod +x "dist-linux/player/q0player-${VERSION}-linux-x64/install.sh"
+
+          mkdir -p dist-linux/out
+          tar -czf "dist-linux/out/q0editor-${VERSION}-linux-x64.tar.gz" -C dist-linux/editor "q0editor-${VERSION}-linux-x64"
+          tar -czf "dist-linux/out/q0player-${VERSION}-linux-x64.tar.gz" -C dist-linux/player "q0player-${VERSION}-linux-x64"
+          (cd dist-linux/out && sha256sum *.tar.gz > SHA256SUMS-linux-x64.txt)
+          ls -lh dist-linux/out
+
+      - name: Upload Linux release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-x64-release
+          path: dist-linux/out/*

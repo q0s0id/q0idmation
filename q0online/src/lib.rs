@@ -7,9 +7,13 @@ use q0s_format::v2::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub mod delta;
 mod merge;
 pub mod wire;
-pub use merge::{merge_projects, merge_projects_trusted};
+pub use merge::{
+    apply_personal_history, merge_projects, merge_projects_trusted, merge_projects_with_remaps,
+    IdRemap,
+};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const STATE_VERSION: u32 = 1;
@@ -303,10 +307,10 @@ pub struct ProjectPatch {
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct OperationRequest {
+pub struct OperationRequest<P = ProjectPatch> {
     pub operation_id: String,
     pub base_revision: Revision,
-    pub patch: ProjectPatch,
+    pub patch: P,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -316,16 +320,30 @@ pub enum EventKind {
     Redo,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RoomEvent {
+pub struct RoomEvent<P = ProjectPatch> {
     pub revision: Revision,
     pub actor: UserId,
     pub operation_id: String,
     pub kind: EventKind,
     pub target_operation_id: Option<String>,
-    pub patch: ProjectPatch,
+    pub patch: P,
     #[serde(default)]
     pub generations: Vec<ResourceGeneration>,
 }
+impl<P> RoomEvent<P> {
+    pub fn map_patch<Q>(self, map: impl FnOnce(P) -> Q) -> RoomEvent<Q> {
+        RoomEvent {
+            revision: self.revision,
+            actor: self.actor,
+            operation_id: self.operation_id,
+            kind: self.kind,
+            target_operation_id: self.target_operation_id,
+            patch: map(self.patch),
+            generations: self.generations,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceGeneration {
     pub key: ResourceKey,
@@ -465,38 +483,106 @@ pub fn validate_project(project: &ProjectV2) -> Result<()> {
 }
 
 type Entities = BTreeMap<ResourceKey, ResourceValue>;
-fn entities(project: &ProjectV2) -> Entities {
+#[derive(PartialEq)]
+#[allow(clippy::large_enum_variant)]
+enum ResourceRef<'a> {
+    Meta(&'a ProjectMeta),
+    Runtime(std::borrow::Cow<'a, ProjectRuntimeData>),
+    AudioClips(&'a [v2::AudioClip]),
+    Q0rg {
+        id: u16,
+        name: &'a str,
+        frame_count: u16,
+        script: &'a str,
+        position: usize,
+        folder: Option<&'a String>,
+    },
+    Layer(&'a Layer, Option<LayerMetadata>, usize),
+    Asset(
+        &'a Asset,
+        Option<&'a String>,
+        Option<&'a VectorAppearance>,
+        usize,
+        Option<&'a String>,
+    ),
+    LibraryFolder(usize),
+}
+impl ResourceRef<'_> {
+    fn to_value(&self) -> ResourceValue {
+        match self {
+            Self::Meta(meta) => ResourceValue::Meta((*meta).clone()),
+            Self::Runtime(runtime) => ResourceValue::Runtime(runtime.as_ref().clone()),
+            Self::AudioClips(clips) => ResourceValue::AudioClips(clips.to_vec()),
+            Self::Q0rg {
+                id,
+                name,
+                frame_count,
+                script,
+                position,
+                folder,
+            } => ResourceValue::Q0rg(Q0rgRecord {
+                q0rg_id: *id,
+                name: (*name).into(),
+                frame_count: *frame_count,
+                script: (*script).into(),
+                position: *position,
+                library_folder: folder.cloned(),
+            }),
+            Self::Layer(layer, metadata, position) => ResourceValue::Layer(LayerRecord {
+                layer: (*layer).clone(),
+                metadata: *metadata,
+                position: *position,
+            }),
+            Self::Asset(asset, name, appearance, position, folder) => {
+                ResourceValue::Asset(AssetRecord {
+                    asset: (*asset).clone(),
+                    name: name.cloned(),
+                    appearance: appearance.cloned(),
+                    position: *position,
+                    library_folder: folder.cloned(),
+                })
+            }
+            Self::LibraryFolder(position) => ResourceValue::LibraryFolder {
+                position: *position,
+            },
+        }
+    }
+}
+
+fn resource_refs(project: &ProjectV2) -> BTreeMap<ResourceKey, ResourceRef<'_>> {
+    use std::borrow::Cow;
+
     let mut result = BTreeMap::new();
-    result.insert(ResourceKey::Meta, ResourceValue::Meta(project.meta.clone()));
-    let mut runtime = project.runtime.clone();
-    runtime.library_folders.clear();
-    runtime.library_item_folders.clear();
-    result.insert(ResourceKey::Runtime, ResourceValue::Runtime(runtime));
+    result.insert(ResourceKey::Meta, ResourceRef::Meta(&project.meta));
+    let mut runtime = Cow::Borrowed(&project.runtime);
+    if !runtime.library_folders.is_empty() || !runtime.library_item_folders.is_empty() {
+        let runtime = runtime.to_mut();
+        runtime.library_folders.clear();
+        runtime.library_item_folders.clear();
+    }
+    result.insert(ResourceKey::Runtime, ResourceRef::Runtime(runtime));
     result.insert(
         ResourceKey::AudioClips,
-        ResourceValue::AudioClips(project.audio_clips.clone()),
+        ResourceRef::AudioClips(&project.audio_clips),
     );
     for (position, path) in project.runtime.library_folders.iter().enumerate() {
         result.insert(
             ResourceKey::LibraryFolder { path: path.clone() },
-            ResourceValue::LibraryFolder { position },
+            ResourceRef::LibraryFolder(position),
         );
     }
+    let folders = &project.runtime.library_item_folders;
     for (position, q) in project.q0rgs.iter().enumerate() {
         result.insert(
             ResourceKey::Q0rg { q0rg_id: q.q0rg_id },
-            ResourceValue::Q0rg(Q0rgRecord {
-                q0rg_id: q.q0rg_id,
-                name: q.name.clone(),
+            ResourceRef::Q0rg {
+                id: q.q0rg_id,
+                name: &q.name,
                 frame_count: q.frame_count,
-                script: q.script.clone(),
+                script: &q.script,
                 position,
-                library_folder: project
-                    .runtime
-                    .library_item_folders
-                    .get(&LibraryItemReference::Q0rg(q.q0rg_id))
-                    .cloned(),
-            }),
+                folder: folders.get(&LibraryItemReference::Q0rg(q.q0rg_id)),
+            },
         );
         for (position, layer) in q.layers.iter().enumerate() {
             result.insert(
@@ -504,14 +590,14 @@ fn entities(project: &ProjectV2) -> Entities {
                     q0rg_id: q.q0rg_id,
                     layer_id: layer.layer_id,
                 },
-                ResourceValue::Layer(LayerRecord {
-                    layer: layer.clone(),
-                    metadata: project
+                ResourceRef::Layer(
+                    layer,
+                    project
                         .layer_metadata
                         .get(&LayerKey::new(q.q0rg_id, layer.layer_id))
                         .copied(),
                     position,
-                }),
+                ),
             );
         }
     }
@@ -519,20 +605,23 @@ fn entities(project: &ProjectV2) -> Entities {
         let id = asset.id();
         result.insert(
             ResourceKey::Asset { asset_id: id },
-            ResourceValue::Asset(AssetRecord {
-                asset: asset.clone(),
-                name: project.asset_names.get(&id).cloned(),
-                appearance: project.asset_appearances.get(&id).cloned(),
+            ResourceRef::Asset(
+                asset,
+                project.asset_names.get(&id),
+                project.asset_appearances.get(&id),
                 position,
-                library_folder: project
-                    .runtime
-                    .library_item_folders
-                    .get(&LibraryItemReference::Asset(id))
-                    .cloned(),
-            }),
+                folders.get(&LibraryItemReference::Asset(id)),
+            ),
         );
     }
     result
+}
+
+fn entities(project: &ProjectV2) -> Entities {
+    resource_refs(project)
+        .into_iter()
+        .map(|(key, value)| (key, value.to_value()))
+        .collect()
 }
 
 fn project_from_entities(entities: &Entities) -> Result<ProjectV2> {
@@ -660,26 +749,15 @@ fn project_from_entities(entities: &Entities) -> Result<ProjectV2> {
 impl ProjectPatch {
     pub fn between(before: &ProjectV2, after: &ProjectV2) -> Result<Self> {
         validate_project(after)?;
-        let a = entities(before);
-        let b = entities(after);
-        let keys = a.keys().chain(b.keys()).cloned().collect::<BTreeSet<_>>();
-        let changes = keys
-            .into_iter()
-            .filter_map(|key| {
-                let before = a.get(&key).cloned();
-                let after = b.get(&key).cloned();
-                (before != after).then_some(Change { key, before, after })
-            })
-            .collect();
-        let patch = Self { changes };
+        let patch = Self::diff(before, after)?;
         patch.validate()?;
         Ok(patch)
     }
     /// `between` without validating the whole resulting document. Clients use
     /// it for every local edit; the server validates what it accepts.
     pub fn diff(before: &ProjectV2, after: &ProjectV2) -> Result<Self> {
-        let a = entities(before);
-        let b = entities(after);
+        let a = resource_refs(before);
+        let b = resource_refs(after);
         let keys = a.keys().chain(b.keys()).collect::<BTreeSet<_>>();
         let changes = keys
             .into_iter()
@@ -688,8 +766,8 @@ impl ProjectPatch {
                 let after = b.get(key);
                 (before != after).then(|| Change {
                     key: key.clone(),
-                    before: before.cloned(),
-                    after: after.cloned(),
+                    before: before.map(ResourceRef::to_value),
+                    after: after.map(ResourceRef::to_value),
                 })
             })
             .collect();
@@ -1446,7 +1524,7 @@ impl RoomState {
         request_fingerprint: String,
         generation_source: Option<&RoomEvent>,
     ) -> Result<RoomEvent> {
-        let records = entities(&self.project);
+        let records = resource_refs(&self.project);
         let current_epoch = |key: &ResourceKey| {
             records.contains_key(key).then(|| {
                 self.resource_epochs
@@ -1777,6 +1855,41 @@ impl RoomState {
         }
         Ok(event)
     }
+    /// Expand a compact request using the exact resource values at its base
+    /// revision. Rewind only those resources, without rebuilding the project.
+    pub fn expand_operation(
+        &self,
+        actor: UserId,
+        request: OperationRequest<delta::WirePatch>,
+    ) -> Result<OperationRequest> {
+        let patch = match request.patch {
+            delta::WirePatch::Full(patch) => patch,
+            delta::WirePatch::Compact { delta } => {
+                self.write_grants(actor)?;
+                let later = self.event_slice_since(request.base_revision)?;
+                let current = resource_refs(&self.project);
+                delta::expand(delta, |key| {
+                    later
+                        .iter()
+                        .find_map(|event| {
+                            event
+                                .patch
+                                .changes
+                                .iter()
+                                .find(|change| &change.key == key)
+                                .map(|change| change.before.clone())
+                        })
+                        .unwrap_or_else(|| current.get(key).map(ResourceRef::to_value))
+                })?
+            }
+        };
+        Ok(OperationRequest {
+            operation_id: request.operation_id,
+            base_revision: request.base_revision,
+            patch,
+        })
+    }
+
     /// The project as it was right after `revision`, rebuilt from retained events.
     fn project_at(&self, revision: Revision) -> Result<ProjectV2> {
         let later = self.events_since(revision)?;
@@ -1832,6 +1945,9 @@ impl RoomState {
         self.receipts.retain(|id, _| keep.contains(id));
     }
     pub fn events_since(&self, revision: Revision) -> Result<Vec<RoomEvent>> {
+        Ok(self.event_slice_since(revision)?.to_vec())
+    }
+    fn event_slice_since(&self, revision: Revision) -> Result<&[RoomEvent]> {
         if revision > self.revision {
             return Err(error(
                 ErrorCode::RevisionAhead,
@@ -1849,12 +1965,10 @@ impl RoomState {
                 "requested revision is outside retained history; reload the room snapshot",
             ));
         }
-        Ok(self
+        let first = self
             .events
-            .iter()
-            .filter(|event| event.revision > revision)
-            .cloned()
-            .collect())
+            .partition_point(|event| event.revision <= revision);
+        Ok(&self.events[first..])
     }
     pub fn validate_loaded(&self) -> Result<()> {
         if self.state_version != STATE_VERSION {

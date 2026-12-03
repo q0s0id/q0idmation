@@ -12,7 +12,8 @@ crate-type = ["rlib", "cdylib"]
 
 [features]
 default = ["native-ui"]
-native-ui = ["dep:q0credits", "dep:q0glblend", "dep:q0theme", "dep:eframe", "dep:egui", "dep:dirs", "dep:rodio", "dep:rfd"]
+qir-runtime = ["dep:q0glblend", "dep:eframe", "dep:egui", "dep:dirs", "dep:rodio", "dep:rfd"]
+native-ui = ["qir-runtime", "dep:q0credits", "dep:q0theme", "dep:winreg"]
 browser-gpu = ["dep:q0glblend", "dep:q0theme", "dep:egui", "dep:egui_glow", "dep:glow", "dep:web-sys", "dep:js-sys"]
 
 [[bin]]
@@ -52,7 +53,7 @@ q0android = { path = "../q0android" }
 log = "0.4"
 
 [target.'cfg(windows)'.dependencies]
-winreg = "0.52"
+winreg = { version = "0.52", optional = true }
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Console", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
 
 [dev-dependencies]

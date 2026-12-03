@@ -1,6 +1,7 @@
-//! The players an app is built from: one q0player per platform. Q0Build
-//! looks in `runtimes/` beside itself, then, when run from a q0idmation
-//! checkout, in that checkout's build outputs.
+//! The standalone QIR runtimes an app is built from: one `q0runtime` per
+//! platform, with no q0player UI or fallback. Q0Build looks in `runtimes/`
+//! beside itself, beside itself for the current host target, and then, when
+//! run from a q0idmation checkout, in that checkout's build outputs.
 
 use std::path::{Path, PathBuf};
 
@@ -47,13 +48,29 @@ impl Target {
         }
     }
 
-    /// The runtime's place under `runtimes/`.
-    fn runtime_file(self) -> &'static str {
+    /// Candidate paths under `runtimes/`.
+    fn runtime_files(self) -> &'static [&'static str] {
         match self {
-            Target::WindowsX64 => "windows-x64/q0player.exe",
-            Target::WindowsArm64 => "windows-arm64/q0player.exe",
-            Target::LinuxAppImage => "linux-x86_64/q0player",
-            Target::AndroidApk => "android-arm64/q0player.apk",
+            Target::WindowsX64 => &["windows-x64/q0runtime.exe"],
+            Target::WindowsArm64 => &["windows-arm64/q0runtime.exe"],
+            Target::LinuxAppImage => &["linux-x86_64/q0runtime"],
+            Target::AndroidApk => &["android-arm64/q0runtime.apk", "android-arm64/q0player.apk"],
+        }
+    }
+
+    /// Optional file name right beside `q0build` for the current host platform.
+    fn beside_host_file(self) -> Option<&'static str> {
+        match self {
+            Target::WindowsX64 if cfg!(all(windows, target_arch = "x86_64")) => {
+                Some("q0runtime.exe")
+            }
+            Target::WindowsArm64 if cfg!(all(windows, target_arch = "aarch64")) => {
+                Some("q0runtime.exe")
+            }
+            Target::LinuxAppImage if cfg!(all(target_os = "linux", target_arch = "x86_64")) => {
+                Some("q0runtime")
+            }
+            _ => None,
         }
     }
 
@@ -61,11 +78,14 @@ impl Target {
     fn checkout_files(self) -> &'static [&'static str] {
         match self {
             Target::WindowsX64 => &[
-                "target/x86_64-pc-windows-msvc/release/q0player.exe",
-                "target/release/q0player.exe",
+                "target/x86_64-pc-windows-msvc/release/q0runtime.exe",
+                "target/release/q0runtime.exe",
             ],
-            Target::WindowsArm64 => &["target/aarch64-pc-windows-msvc/release/q0player.exe"],
-            Target::LinuxAppImage => &["target/x86_64-unknown-linux-gnu/release/q0player"],
+            Target::WindowsArm64 => &["target/aarch64-pc-windows-msvc/release/q0runtime.exe"],
+            Target::LinuxAppImage => &[
+                "target/x86_64-unknown-linux-gnu/release/q0runtime",
+                "target/release/q0runtime",
+            ],
             Target::AndroidApk => &[
                 "android/player/build/outputs/apk/release/player-release.apk",
                 "android/player/build/outputs/apk/debug/player-debug.apk",
@@ -76,10 +96,10 @@ impl Target {
     /// How to get the runtime when it is missing.
     pub fn how_to_get(self) -> &'static str {
         match self {
-            Target::WindowsX64 => "put q0player.exe (x64) in runtimes/windows-x64/, or build it: cargo build --release -p q0player",
-            Target::WindowsArm64 => "put q0player.exe (ARM64) in runtimes/windows-arm64/, or build it: cargo build --release -p q0player --target aarch64-pc-windows-msvc",
-            Target::LinuxAppImage => "put a Linux q0player in runtimes/linux-x86_64/, built on Linux: cargo build --release -p q0player",
-            Target::AndroidApk => "put q0player.apk in runtimes/android-arm64/, or build it: android\\build.ps1 -Mode apk -App player",
+            Target::WindowsX64 => "put q0runtime.exe (x64) in runtimes/windows-x64/ (or beside q0build.exe), or build it: cargo build --release -p q0runtime",
+            Target::WindowsArm64 => "put q0runtime.exe (ARM64) in runtimes/windows-arm64/, or build it: cargo build --release -p q0runtime --target aarch64-pc-windows-msvc",
+            Target::LinuxAppImage => "put a Linux q0runtime in runtimes/linux-x86_64/, built on Linux: cargo build --release -p q0runtime",
+            Target::AndroidApk => "put q0runtime.apk (or q0player.apk) in runtimes/android-arm64/, or build it: android\\build.ps1 -Mode apk -App player",
         }
     }
 }
@@ -97,15 +117,29 @@ pub fn runtimes_folder() -> PathBuf {
 fn checkout() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     exe.ancestors()
-        .find(|folder| folder.join("q0player").join("Cargo.toml").is_file())
+        .find(|folder| folder.join("q0runtime").join("Cargo.toml").is_file())
         .map(Path::to_path_buf)
 }
 
 /// Where the runtime for `target` is, if anywhere.
 pub fn locate(target: Target) -> Option<PathBuf> {
-    let shipped = runtimes_folder().join(target.runtime_file());
-    if shipped.is_file() {
+    let folder = runtimes_folder();
+    if let Some(shipped) = target
+        .runtime_files()
+        .iter()
+        .map(|file| folder.join(file))
+        .find(|path| path.is_file())
+    {
         return Some(shipped);
+    }
+    if let Some(name) = target.beside_host_file() {
+        if let Some(beside) = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|dir| dir.join(name)))
+            .filter(|path| path.is_file())
+        {
+            return Some(beside);
+        }
     }
     let root = checkout()?;
     target

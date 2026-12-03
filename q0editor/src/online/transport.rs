@@ -1,7 +1,8 @@
 //! background transport for the desktop online panel. credentials live only in memory.
 use super::{EventBatch, RoomSnapshot};
 use egui::Context;
-use q0online::{Member, OperationRequest, Rank, RoomEvent, RoomPolicy};
+use q0online::delta::{WireEvent, WirePatch};
+use q0online::{Member, OperationRequest, Rank, RoomPolicy};
 use q0s_format::v2::ProjectV2;
 use serde_json::{json, Value};
 use std::io::Read;
@@ -55,11 +56,6 @@ pub enum Command {
     Submit {
         room: String,
         request: OperationRequest,
-    },
-    History {
-        room: String,
-        operation_id: String,
-        redo: bool,
     },
     Invite {
         room: String,
@@ -187,7 +183,6 @@ impl Command {
             Self::Friend { user_id, .. } => format!("friend:{user_id}"),
             Self::LeaveRoom
             | Self::Submit { .. }
-            | Self::History { .. }
             | Self::RoomInvites { .. }
             | Self::Presence { .. }
             | Self::Avatar { .. }
@@ -227,7 +222,7 @@ pub enum Reply {
     Snapshot(Box<RoomSnapshot>),
     Event {
         room: String,
-        event: RoomEvent,
+        event: WireEvent,
     },
     Events {
         room: String,
@@ -505,7 +500,7 @@ fn id_path(id: &str) -> Result<&str, Failure> {
 fn room_path(room: &str, suffix: &str) -> Result<String, Failure> {
     Ok(format!("/api/v1/rooms/{}{suffix}", id_path(room)?))
 }
-fn event(value: Value) -> Result<RoomEvent, Failure> {
+fn event(value: Value) -> Result<WireEvent, Failure> {
     let value = value.get("event").cloned().unwrap_or(value);
     decode(value)
 }
@@ -522,7 +517,7 @@ fn read_batch(mut value: Value) -> Result<(EventBatch, Option<Failure>), Failure
     let mut unreadable = None;
     if let Value::Array(events) = events {
         for event in events {
-            match decode::<RoomEvent>(event) {
+            match decode::<WireEvent>(event) {
                 Ok(event) => batch.events.push(event),
                 Err(e) => {
                     unreadable = Some(e);
@@ -562,6 +557,7 @@ fn start_poll(
     tx: mpsc::Sender<Reply>,
     ctx: Context,
     quit: Arc<AtomicBool>,
+    delta_events: Arc<AtomicBool>,
 ) -> Poll {
     let stop = Arc::new(AtomicBool::new(false));
     let revision = Arc::new(AtomicU64::new(room.revision));
@@ -581,8 +577,9 @@ fn start_poll(
             let path = match room_path(
                 &id,
                 &format!(
-                    "/events?since={}&wait=15&chat_since={chat_since}",
-                    thread_revision.load(Ordering::Acquire)
+                    "/events?since={}&wait=15&chat_since={chat_since}&delta={}",
+                    thread_revision.load(Ordering::Acquire),
+                    delta_events.load(Ordering::Acquire)
                 ),
             ) {
                 Ok(p) => p,
@@ -1018,6 +1015,7 @@ pub struct Transport {
     pub rx: mpsc::Receiver<Reply>,
     quit: Arc<AtomicBool>,
     seen: Arc<Mutex<Option<Arc<AtomicU64>>>>,
+    delta_events: Arc<AtomicBool>,
     finished: mpsc::Receiver<()>,
 }
 impl Drop for Transport {
@@ -1035,6 +1033,8 @@ impl Transport {
         let stopped = quit.clone();
         let seen = Arc::new(Mutex::new(None));
         let worker_seen = seen.clone();
+        let delta_events = Arc::new(AtomicBool::new(true));
+        let worker_delta_events = delta_events.clone();
         let (finished_tx, finished) = mpsc::channel();
         let shared_credentials = Arc::new(Mutex::new(Credentials::default()));
         let (edits_tx, edits) = mpsc::channel();
@@ -1059,6 +1059,13 @@ impl Transport {
             let agent = ureq::AgentBuilder::new()
                 .timeout_connect(Duration::from_secs(5))
                 .timeout_read(Duration::from_secs(30))
+                .build();
+            // ureq 2 clears socket timeouts when it puts a connection back in the pool.
+            let room_write_agent = ureq::AgentBuilder::new()
+                .max_idle_connections(0)
+                .timeout_connect(Duration::from_secs(5))
+                .timeout_read(Duration::from_secs(30))
+                .timeout_write(Duration::from_secs(30))
                 .build();
             let credentials = shared_credentials;
             let avatar_workers = Arc::new(AtomicUsize::new(0));
@@ -1248,7 +1255,7 @@ impl Transport {
                             }
                             Command::Create { name, project } => {
                                 let room = snapshot(request(
-                                    &agent,
+                                    &room_write_agent,
                                     &base,
                                     &credentials,
                                     "POST",
@@ -1272,6 +1279,7 @@ impl Transport {
                                     replies.clone(),
                                     ctx.clone(),
                                     stopped.clone(),
+                                    worker_delta_events.clone(),
                                 ));
                                 *worker_seen.lock().unwrap_or_else(|e| e.into_inner()) =
                                     poll.as_ref().map(|p| p.revision.clone());
@@ -1300,6 +1308,7 @@ impl Transport {
                                     replies.clone(),
                                     ctx.clone(),
                                     stopped.clone(),
+                                    worker_delta_events.clone(),
                                 ));
                                 *worker_seen.lock().unwrap_or_else(|e| e.into_inner()) =
                                     poll.as_ref().map(|p| p.revision.clone());
@@ -1323,7 +1332,6 @@ impl Transport {
                             }
                             // room edits and chat run on their own workers
                             Command::Submit { .. }
-                            | Command::History { .. }
                             | Command::Presence { .. }
                             | Command::Say { .. }
                             | Command::Conversations
@@ -1339,7 +1347,7 @@ impl Transport {
                                 rank,
                             } => {
                                 request(
-                                    &agent,
+                                    &room_write_agent,
                                     &base,
                                     &credentials,
                                     "POST",
@@ -1348,7 +1356,7 @@ impl Transport {
                                     true,
                                 )?;
                                 let invites = request(
-                                    &agent,
+                                    &room_write_agent,
                                     &base,
                                     &credentials,
                                     "GET",
@@ -1532,6 +1540,7 @@ impl Transport {
                                     replies.clone(),
                                     ctx.clone(),
                                     stopped.clone(),
+                                    worker_delta_events.clone(),
                                 ));
                                 *worker_seen.lock().unwrap_or_else(|e| e.into_inner()) =
                                     poll.as_ref().map(|p| p.revision.clone());
@@ -1709,6 +1718,7 @@ impl Transport {
             rx,
             quit,
             seen,
+            delta_events,
             finished,
         }
     }
@@ -1719,13 +1729,20 @@ impl Transport {
     }
     pub fn send(&self, command: Command) {
         let _ = match command {
-            Command::Submit { .. } | Command::History { .. } | Command::Presence { .. } => {
-                self.edits.send(command)
-            }
+            Command::Submit { .. } | Command::Presence { .. } => self.edits.send(command),
             command if command.is_chat() => self.chats.send(command),
             command => self.tx.send(command),
         };
     }
+    pub fn accepts_delta_events(&self) -> bool {
+        self.delta_events.load(Ordering::Acquire)
+    }
+
+    pub fn request_plain_events(&self, revision: u64) {
+        self.delta_events.store(false, Ordering::Release);
+        self.seen(revision);
+    }
+
     pub fn seen(&self, revision: u64) {
         if let Some(seen) = self.seen.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             seen.store(revision, Ordering::Release);
@@ -1768,6 +1785,7 @@ fn edit_worker(
             .timeout_read(Duration::from_secs(30))
             .build();
         let mut retry: Option<(Command, Instant)> = None;
+        let mut compact_upload = true;
         while !stopped.load(Ordering::Acquire) {
             let received = match &retry {
                 Some((_, at)) if *at <= Instant::now() => Ok(retry.take().unwrap().0),
@@ -1780,34 +1798,63 @@ fn edit_worker(
             };
             let result: Result<Option<Reply>, Failure> = (|| match &command {
                 Command::Submit { room, request: op } => {
-                    let v = request(
-                        &agent,
-                        &base,
-                        &credentials,
-                        "POST",
-                        &room_path(room, "/operations")?,
-                        Some(serde_json::to_value(op).unwrap()),
-                        true,
-                    )?;
-                    Ok(Some(Reply::Event {
-                        room: room.clone(),
-                        event: event(v)?,
-                    }))
-                }
-                Command::History {
-                    room,
-                    operation_id,
-                    redo,
-                } => {
-                    let v = request(
-                        &agent,
-                        &base,
-                        &credentials,
-                        "POST",
-                        &room_path(room, if *redo { "/redo" } else { "/undo" })?,
-                        Some(json!({"operation_id":operation_id})),
-                        true,
-                    )?;
+                    let path = room_path(room, "/operations")?;
+                    let mut answer = None;
+                    if compact_upload {
+                        let wire = WirePatch::encode(op.patch.clone());
+                        if wire.is_compact() {
+                            let packed = OperationRequest {
+                                operation_id: op.operation_id.clone(),
+                                base_revision: op.base_revision,
+                                patch: wire,
+                            };
+                            match request(
+                                &agent,
+                                &base,
+                                &credentials,
+                                "POST",
+                                &path,
+                                Some(serde_json::to_value(packed).unwrap()),
+                                true,
+                            ) {
+                                Ok(value) => answer = Some(value),
+                                Err(e) if e.code == "full_patch_required" => {}
+                                // Older servers reject the extra field during JSON extraction.
+                                Err(e) if e.status == 422 && e.code == "invalid_response" => {
+                                    compact_upload = false;
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        } else {
+                            // Reuse the wire encoder's original patch.
+                            let packed = OperationRequest {
+                                operation_id: op.operation_id.clone(),
+                                base_revision: op.base_revision,
+                                patch: wire,
+                            };
+                            answer = Some(request(
+                                &agent,
+                                &base,
+                                &credentials,
+                                "POST",
+                                &path,
+                                Some(serde_json::to_value(packed).unwrap()),
+                                true,
+                            )?);
+                        }
+                    }
+                    let v = match answer {
+                        Some(value) => value,
+                        None => request(
+                            &agent,
+                            &base,
+                            &credentials,
+                            "POST",
+                            &path,
+                            Some(serde_json::to_value(op).unwrap()),
+                            true,
+                        )?,
+                    };
                     Ok(Some(Reply::Event {
                         room: room.clone(),
                         event: event(v)?,
@@ -1887,13 +1934,14 @@ fn verification_url(base: &str, uri: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use q0online::RoomEvent;
 
     /// One edit from another editor version once failed the whole poll: no
     /// chat, no people, no edits, quietly retried forever.
     #[test]
     fn an_unreadable_edit_does_not_hide_the_rest_of_a_poll() {
         let readable = |revision: u64| {
-            serde_json::to_value(RoomEvent {
+            serde_json::to_value(RoomEvent::<q0online::ProjectPatch> {
                 revision,
                 actor: 1,
                 operation_id: format!("op-{revision}"),

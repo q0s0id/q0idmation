@@ -590,7 +590,7 @@ impl CanRipperApp {
             return;
         }
         let Some(reference) = self.selected_preview_ref() else {
-            self.status = "Select a vector or bitmap asset first.".to_string();
+            self.status = "Select a vector, bitmap or raster asset first.".to_string();
             return;
         };
         let Some(path) = rfd::FileDialog::new()

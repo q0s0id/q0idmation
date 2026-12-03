@@ -293,7 +293,7 @@ fn selection_box_in_a_room_keeps_frames_short() {
             // the poll would deliver it after whatever this editor sent
             let revision = room.revision + 1;
             room.events
-                .insert(revision, RoomEvent { revision, ..event });
+                .insert(revision, RoomEvent { revision, ..event }.into());
             driver.idle(40, "remote edit arrives");
         }
         eprintln!(

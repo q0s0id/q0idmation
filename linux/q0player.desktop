@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=q0player
+GenericName=q0s Media Player
+Comment=Playback runtime for q0s and q0v media
+Exec=q0player %f
+Icon=q0player
+Terminal=false
+Categories=AudioVideo;Video;Player;
+MimeType=application/x-q0s-movie;application/x-q0v-video;
+StartupWMClass=q0player

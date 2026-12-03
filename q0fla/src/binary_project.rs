@@ -341,6 +341,7 @@ impl Converter<'_> {
                 },
                 locked: info.locked,
                 hidden: info.hidden,
+                mask_preview: info.kind == 4 && info.locked,
                 // A masked layer points at its mask; it sits in the folder
                 // its mask sits in.
                 parent_folder_id: info
@@ -373,6 +374,12 @@ impl Converter<'_> {
                 let Kind::Frame { span } = self.archive.nodes[child].kind else {
                     continue;
                 };
+                if span == 0
+                    && self.archive.nodes[child].shape.is_none()
+                    && self.archive.nodes[child].children.is_empty()
+                {
+                    continue;
+                }
                 layer.ensure_explicit_keyframe(frame);
                 if info.kind != 3 {
                     self.frame_content(child, frame, &mut layer)?;
@@ -486,33 +493,31 @@ impl Converter<'_> {
                 }
                 _ => {
                     if let Some(shape) = &node.shape {
-                        targets.extend(self.shape_targets(shape)?);
-                    }
-                    if !node.children.is_empty() || targets.len() > 1 {
-                        // Like Animate's XFL groups, a group's matrix is kept
-                        // for reference: moving a group moves its members'
-                        // own matrices too. Only the group's own artwork is
-                        // drawn through it.
-                        let shape_transform = if targets.is_empty() {
-                            Some(Transform2D::IDENTITY)
+                        if xfl_content::affine_to_transform(node.affine).is_some() {
+                            let mut baked = shape.clone();
+                            baked.affine = Affine::compose(node.affine, shape.affine);
+                            targets.extend(self.shape_targets(&baked)?);
                         } else {
-                            xfl_content::affine_to_transform(node.affine)
-                        };
-                        if shape_transform.is_none() {
                             self.warnings.push(format!(
                                 "{}: degenerate group artwork transform was skipped",
                                 self.owner
                             ));
                         }
+                    }
+                    if !node.children.is_empty() {
+                        // Like Animate's XFL groups, a group's matrix is kept
+                        // for reference: moving a group moves its members'
+                        // own matrices too. Only the group's own artwork is
+                        // drawn through it (already baked above).
                         let group_id = self.allocate_group()?;
                         let mut group = empty_layer(1, "Artwork");
-                        for target in shape_transform.map(|_| targets).unwrap_or_default() {
+                        for target in targets {
                             group.push_placement(Placement {
                                 pivot: None,
                                 instance_id: 0,
                                 frame: 0,
                                 target,
-                                transform: shape_transform.unwrap_or(Transform2D::IDENTITY),
+                                transform: Transform2D::IDENTITY,
                                 tween: Tween::None,
                                 fx: PlacementFx::default(),
                             });
@@ -528,6 +533,8 @@ impl Converter<'_> {
                             layers: vec![group],
                         });
                         targets = vec![Target::Q0rg(group_id)];
+                        own = Affine::IDENTITY;
+                    } else if node.shape.is_some() {
                         own = Affine::IDENTITY;
                     }
                 }
@@ -676,5 +683,278 @@ mod tests {
             (79.8, 241.4),
             "the member lands where Flash shows it"
         );
+    }
+
+    #[test]
+    fn empty_zero_span_leading_frame_does_not_shift_timeline() {
+        let archive = Archive {
+            nodes: vec![
+                Node {
+                    kind: Kind::Page,
+                    children: vec![1],
+                    affine: Affine::IDENTITY,
+                    shape: None,
+                },
+                Node {
+                    kind: Kind::Layer(archive::LayerInfo {
+                        name: "Items".into(),
+                        kind: 0,
+                        locked: false,
+                        hidden: false,
+                        parent: None,
+                    }),
+                    children: vec![2, 3, 4],
+                    affine: Affine::IDENTITY,
+                    shape: None,
+                },
+                Node {
+                    kind: Kind::Frame { span: 0 },
+                    children: Vec::new(),
+                    affine: Affine::IDENTITY,
+                    shape: None,
+                },
+                Node {
+                    kind: Kind::Frame { span: 2 },
+                    children: vec![5],
+                    affine: Affine::IDENTITY,
+                    shape: None,
+                },
+                Node {
+                    kind: Kind::Frame { span: 3 },
+                    children: vec![6],
+                    affine: Affine::IDENTITY,
+                    shape: None,
+                },
+                Node {
+                    kind: Kind::Symbol {
+                        reference: 1,
+                        first_frame: 0,
+                        mode: q0s_format::v2::Q0rgPlaybackMode::Loop,
+                        opacity: 1.0,
+                        tint: None,
+                    },
+                    children: Vec::new(),
+                    affine: Affine::IDENTITY,
+                    shape: None,
+                },
+                Node {
+                    kind: Kind::Symbol {
+                        reference: 2,
+                        first_frame: 0,
+                        mode: q0s_format::v2::Q0rgPlaybackMode::Loop,
+                        opacity: 1.0,
+                        tint: None,
+                    },
+                    children: Vec::new(),
+                    affine: Affine::IDENTITY,
+                    shape: None,
+                },
+            ],
+            root: 0,
+            warnings: Vec::new(),
+        };
+        let mut project = ProjectV2 {
+            meta: ProjectMeta {
+                name: "zero-span".into(),
+                fps: 12,
+                stage_width: 550,
+                stage_height: 400,
+                background_color: Rgba {
+                    r: 255,
+                    g: 255,
+                    b: 255,
+                    a: 255,
+                },
+                entry_q0rg_id: 1,
+            },
+            assets: Vec::new(),
+            asset_names: HashMap::new(),
+            asset_appearances: HashMap::new(),
+            layer_metadata: HashMap::new(),
+            audio_clips: Vec::new(),
+            runtime: ProjectRuntimeData::default(),
+            q0rgs: vec![Q0rg {
+                q0rg_id: 1,
+                name: "Scene 1".into(),
+                frame_count: 1,
+                script: String::new(),
+                layers: Vec::new(),
+            }],
+        };
+        let symbols = BTreeMap::from([(1, 2), (2, 3)]);
+        let bitmaps = HashMap::new();
+        let (mut next_asset, mut next_q0rg) = (1, 4);
+        let (mut warnings, mut pending_text) = (Vec::new(), Vec::new());
+        let mut converter = Converter {
+            archive: &archive,
+            project: &mut project,
+            symbols: &symbols,
+            bitmaps: &bitmaps,
+            next_asset: &mut next_asset,
+            next_q0rg: &mut next_q0rg,
+            warnings: &mut warnings,
+            pending_text: &mut pending_text,
+            owner: "Scene 1",
+            targets: HashMap::new(),
+        };
+        converter.timeline(1).unwrap();
+        let scene = &project.q0rgs[0];
+        assert_eq!(scene.frame_count, 5);
+        assert_eq!(scene.layers.len(), 1);
+        let layer = &scene.layers[0];
+        assert_eq!(layer.explicit_keyframes, vec![0, 2]);
+        assert_eq!(layer.placements.len(), 2);
+        assert_eq!(layer.placements[0].frame, 0);
+        assert_eq!(layer.placements[0].target, Target::Q0rg(2));
+        assert_eq!(layer.placements[1].frame, 2);
+        assert_eq!(layer.placements[1].target, Target::Q0rg(3));
+    }
+
+    #[test]
+    fn single_multi_style_shape_bakes_transform_without_wrapping_in_group_symbol() {
+        let mut fills = HashMap::new();
+        fills.insert(
+            1,
+            RawFillStyle::Solid(Rgba {
+                r: 120,
+                g: 120,
+                b: 120,
+                a: 255,
+            }),
+        );
+        let mut strokes = HashMap::new();
+        strokes.insert(
+            1,
+            q0s_format::v2::Stroke {
+                color: Rgba {
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                    a: 255,
+                },
+                width: 2.0,
+                cap: q0s_format::geom::CapShape::Round,
+                join: q0s_format::geom::JoinShape::Round,
+            },
+        );
+        let seg = |x0, y0, x1, y1| crate::xfl_content::Segment {
+            start: q0s_format::v2::Vec2 { x: x0, y: y0 },
+            end: q0s_format::v2::Vec2 { x: x1, y: y1 },
+            control: None,
+        };
+        let edges = vec![crate::xfl_content::RawEdge {
+            fill0: None,
+            fill1: Some(1),
+            stroke: Some(1),
+            segments: vec![
+                seg(0.0, 0.0, 10.0, 0.0),
+                seg(10.0, 0.0, 10.0, 10.0),
+                seg(10.0, 10.0, 0.0, 10.0),
+                seg(0.0, 10.0, 0.0, 0.0),
+            ],
+        }];
+        let shape = RawShape {
+            affine: Affine::IDENTITY,
+            fills,
+            strokes,
+            edges,
+            widths: HashMap::new(),
+        };
+        let archive = Archive {
+            nodes: vec![
+                Node {
+                    kind: Kind::Page,
+                    children: vec![1],
+                    affine: Affine::IDENTITY,
+                    shape: None,
+                },
+                Node {
+                    kind: Kind::Layer(archive::LayerInfo {
+                        name: "L".into(),
+                        kind: 0,
+                        hidden: false,
+                        locked: false,
+                        parent: None,
+                    }),
+                    children: vec![2],
+                    affine: Affine::IDENTITY,
+                    shape: None,
+                },
+                Node {
+                    kind: Kind::Frame { span: 1 },
+                    children: vec![3],
+                    affine: Affine::IDENTITY,
+                    shape: None,
+                },
+                Node {
+                    kind: Kind::Shape,
+                    children: Vec::new(),
+                    affine: moved(25.0, -15.0),
+                    shape: Some(shape),
+                },
+            ],
+            root: 0,
+            warnings: Vec::new(),
+        };
+        let mut project = ProjectV2 {
+            meta: ProjectMeta {
+                name: "shape".into(),
+                fps: 24,
+                stage_width: 550,
+                stage_height: 400,
+                background_color: Rgba {
+                    r: 255,
+                    g: 255,
+                    b: 255,
+                    a: 255,
+                },
+                entry_q0rg_id: 1,
+            },
+            assets: Vec::new(),
+            asset_names: HashMap::new(),
+            asset_appearances: HashMap::new(),
+            layer_metadata: HashMap::new(),
+            audio_clips: Vec::new(),
+            runtime: ProjectRuntimeData::default(),
+            q0rgs: vec![Q0rg {
+                q0rg_id: 1,
+                name: "Head".into(),
+                frame_count: 1,
+                script: String::new(),
+                layers: Vec::new(),
+            }],
+        };
+        let symbols = BTreeMap::new();
+        let bitmaps = HashMap::new();
+        let (mut next_asset, mut next_q0rg) = (1, 2);
+        let (mut warnings, mut pending_text) = (Vec::new(), Vec::new());
+        let mut converter = Converter {
+            archive: &archive,
+            project: &mut project,
+            symbols: &symbols,
+            bitmaps: &bitmaps,
+            next_asset: &mut next_asset,
+            next_q0rg: &mut next_q0rg,
+            warnings: &mut warnings,
+            pending_text: &mut pending_text,
+            owner: "Head",
+            targets: HashMap::new(),
+        };
+        converter.timeline(1).unwrap();
+        assert_eq!(
+            project.q0rgs.len(),
+            1,
+            "a single shape with fill+stroke must not spawn a Group q0rg"
+        );
+        let placements = &project.q0rgs[0].layers[0].placements;
+        assert_eq!(placements.len(), 2);
+        for placement in placements {
+            assert!(matches!(placement.target, Target::Asset(_)));
+            assert_eq!(
+                placement.transform,
+                Transform2D::IDENTITY,
+                "shape transform must be baked into raw vector coordinates"
+            );
+        }
     }
 }

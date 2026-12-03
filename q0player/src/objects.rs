@@ -7,8 +7,9 @@ use q0s_format::q0lang::runtime::{
     ExecutionReport, Runtime, RuntimeAction, RuntimeDiagnostic, RuntimeValue, TimelineTarget,
 };
 use q0s_format::raster::{
-    active_placement_states_at, active_placement_states_with, runtime_instance_metrics_with_cache,
-    LayerTimeline, RuntimeBoundsCache,
+    active_placement_states_at, active_placement_states_with,
+    placement_instance_metrics_with_cache, runtime_instance_metrics_with_cache, LayerTimeline,
+    RuntimeBoundsCache,
 };
 use q0s_format::rig::RigControlOverride;
 use q0s_format::runtime_scene::{PlaybackRequest, RuntimeSceneState};
@@ -33,6 +34,10 @@ pub(crate) struct ObjectIndex {
     /// objects: an unscripted symbol plays by its placement, which the
     /// renderer works out by itself, so tracking it every frame was wasted.
     live: HashSet<u16>,
+    /// Indices of layers inside each `live` q0rg that can ever place a `live`
+    /// child symbol (directly or via rig variant). Skipping all other layers
+    /// avoids scanning hundreds of non-scripted animation layers every tick.
+    live_layers: HashMap<u16, Vec<usize>>,
     timelines: HashMap<(u16, u16), LayerTimeline>,
 }
 
@@ -109,23 +114,62 @@ impl ObjectIndex {
                 break;
             }
         }
-        let timelines = project
-            .q0rgs
-            .iter()
-            .filter(|q0rg| live.contains(&q0rg.q0rg_id))
-            .flat_map(|q0rg| {
-                q0rg.layers
-                    .iter()
-                    .map(|layer| ((q0rg.q0rg_id, layer.layer_id), LayerTimeline::new(layer)))
-            })
-            .collect();
+        let mut live_layers: HashMap<u16, Vec<usize>> = HashMap::new();
+        let mut timelines: HashMap<(u16, u16), LayerTimeline> = HashMap::new();
+        for q0rg in &project.q0rgs {
+            if !live.contains(&q0rg.q0rg_id) {
+                continue;
+            }
+            let live_variant_instances: HashSet<u32> = rigs
+                .get(&q0rg.q0rg_id)
+                .and_then(|&i| match &project.assets[i] {
+                    Asset::Rig(rig) => Some(rig),
+                    _ => None,
+                })
+                .into_iter()
+                .flat_map(|rig| &rig.variants)
+                .filter(|variant| {
+                    variant.choices.iter().any(|choice| match choice.target {
+                        Target::Q0rg(id) => live.contains(&id),
+                        Target::Asset(_) => false,
+                    })
+                })
+                .map(|variant| variant.instance_id)
+                .collect();
+            let mut indices = Vec::new();
+            for (layer_idx, layer) in q0rg.layers.iter().enumerate() {
+                let has_live_child = layer.placements.iter().any(|placement| {
+                    matches!(placement.target, Target::Q0rg(id) if live.contains(&id))
+                        || (placement.instance_id != 0
+                            && live_variant_instances.contains(&placement.instance_id))
+                });
+                if has_live_child {
+                    indices.push(layer_idx);
+                    timelines.insert((q0rg.q0rg_id, layer.layer_id), LayerTimeline::new(layer));
+                }
+            }
+            if !indices.is_empty() {
+                live_layers.insert(q0rg.q0rg_id, indices);
+            }
+        }
         Self {
             q0rgs,
             rigs,
             scripted,
             live,
+            live_layers,
             timelines,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_live_count(&self) -> usize {
+        self.live.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_live_layers_for(&self, q0rg_id: u16) -> usize {
+        self.live_layers.get(&q0rg_id).map_or(0, Vec::len)
     }
 
     fn q0rg<'p>(&self, project: &'p ProjectV2, id: u16) -> Option<&'p Q0rg> {
@@ -173,10 +217,31 @@ impl ObjectWorld {
             object.children.runtime_at(rest)
         }
     }
+    #[cfg(test)]
+    pub(crate) fn debug_count(&self) -> usize {
+        self.instances.len()
+            + self
+                .instances
+                .values()
+                .map(|o| o.children.debug_count())
+                .sum::<usize>()
+    }
+
     pub(crate) fn has_active_scripts(&self) -> bool {
         self.instances
             .values()
             .any(|object| object.runtime.is_some() || object.children.has_active_scripts())
+    }
+
+    pub(crate) fn has_hovered_clickable(&self) -> bool {
+        self.instances.values().any(|object| {
+            (object.hovered
+                && object.runtime.as_ref().is_some_and(|runtime| {
+                    runtime.listeners.contains_key("mouse.click")
+                        || runtime.listeners.contains_key("mouse.down")
+                }))
+                || object.children.has_hovered_clickable()
+        })
     }
 
     pub(crate) fn playback(&self, key: InstanceKey) -> Option<(u16, bool)> {
@@ -311,43 +376,52 @@ impl ObjectPass<'_> {
         });
         let rig_pose = q0s_format::parenting::merge_into(self.project, owner, frame, rig_pose);
         let mut active = Vec::new();
-        for layer in q0rg.iter().flat_map(|q0rg| &q0rg.layers) {
-            if !self.project.layer_is_visible(owner, layer.layer_id) {
-                continue;
-            }
-            let states = match index.timelines.get(&(owner, layer.layer_id)) {
-                Some(timeline) => active_placement_states_with(layer, frame, timeline),
-                None => active_placement_states_at(layer, frame),
-            };
-            for state in states {
-                let placement = &layer.placements[state.index];
-                let target = match (rig, rig_pose.as_ref()) {
-                    (Some(rig), Some(pose)) => q0s_format::rig::resolved_variant_target(
-                        rig,
-                        pose,
-                        placement.instance_id,
-                        placement.target,
-                    ),
-                    _ => placement.target,
-                };
-                if let Target::Q0rg(symbol) = target {
-                    if !index.live.contains(&symbol) {
+        if let Some(q0rg) = q0rg {
+            if let Some(layer_indices) = index.live_layers.get(&owner) {
+                for &layer_idx in layer_indices {
+                    let Some(layer) = q0rg.layers.get(layer_idx) else {
+                        continue;
+                    };
+                    if !self.project.layer_is_visible(owner, layer.layer_id) {
                         continue;
                     }
-                    let authored = rig_pose
-                        .as_ref()
-                        .and_then(|pose| pose.binding_transform(placement.instance_id))
-                        .unwrap_or_else(|| Affine::from_transform(state.transform));
-                    active.push((
-                        InstanceKey::new(owner, placement.instance_id),
-                        symbol,
-                        authored,
-                        (state.playback_start_frame, state.fx.q0rg_playback),
-                    ));
+                    let states = match index.timelines.get(&(owner, layer.layer_id)) {
+                        Some(timeline) => active_placement_states_with(layer, frame, timeline),
+                        None => active_placement_states_at(layer, frame),
+                    };
+                    for state in states {
+                        let placement = &layer.placements[state.index];
+                        let target = match (rig, rig_pose.as_ref()) {
+                            (Some(rig), Some(pose)) => q0s_format::rig::resolved_variant_target(
+                                rig,
+                                pose,
+                                placement.instance_id,
+                                placement.target,
+                            ),
+                            _ => placement.target,
+                        };
+                        if let Target::Q0rg(symbol) = target {
+                            if !index.live.contains(&symbol) {
+                                continue;
+                            }
+                            let authored = rig_pose
+                                .as_ref()
+                                .and_then(|pose| pose.binding_transform(placement.instance_id))
+                                .unwrap_or_else(|| Affine::from_transform(state.transform));
+                            active.push((
+                                InstanceKey::new(owner, placement.instance_id),
+                                symbol,
+                                authored,
+                                placement,
+                                state.playback_start_frame,
+                                state.fx,
+                            ));
+                        }
+                    }
                 }
             }
         }
-        let active_keys: HashSet<_> = active.iter().map(|(key, _, _, _)| *key).collect();
+        let active_keys: HashSet<_> = active.iter().map(|(key, ..)| *key).collect();
         world.instances.retain(|key, _| {
             if active_keys.contains(key) {
                 true
@@ -356,7 +430,7 @@ impl ObjectPass<'_> {
                 false
             }
         });
-        for (key, symbol, authored, (placed_at, playback)) in active {
+        for (key, symbol, authored, placement, placed_at, resolved_fx) in active {
             if self.remaining_objects == 0 {
                 self.diagnostic("scene", "active q0rg limit exceeded (4096)");
                 break;
@@ -416,24 +490,48 @@ impl ObjectPass<'_> {
                     symbol,
                     frame,
                     placed_at,
-                    playback,
+                    resolved_fx.q0rg_playback,
                 );
             } else if self.advance && !fresh && object.playing && request.frame.is_none() {
                 object.frame = (object.frame + 1) % definition.frame_count.max(1);
             }
             let mut local = scene.effective_affine(key, authored);
             let world_transform = Affine::compose(parent, local);
-            // Only a script reads its bounds or hears the pointer.
-            let metrics = object.runtime.as_ref().and_then(|_| {
-                runtime_instance_metrics_with_cache(
+            // Only compute expensive subtree bounds when a script will actually
+            // execute this pass or the pointer is inside the stage over a
+            // mouse-listening object.
+            let mouse_inside = matches!(
+                self.globals.get("mouse.inside"),
+                Some(RuntimeValue::Bool(true))
+            );
+            let needs_metrics = object.runtime.as_ref().is_some_and(|runtime| {
+                fresh
+                    || object.frame != old_frame
+                    || self.event.is_some()
+                    || runtime.listeners.contains_key("time.tick")
+                    || (mouse_inside
+                        && (runtime.listeners.contains_key("mouse.click")
+                            || runtime.listeners.contains_key("mouse.down")
+                            || runtime.listeners.contains_key("mouse.up")
+                            || runtime.listeners.contains_key("mouse.move")
+                            || runtime.listeners.contains_key("mouse.enter")
+                            || runtime.listeners.contains_key("mouse.leave")))
+            });
+            let metrics = if needs_metrics {
+                placement_instance_metrics_with_cache(
                     self.project,
                     owner,
+                    placement,
+                    placed_at,
+                    resolved_fx,
                     frame,
-                    key.instance_id,
+                    local,
                     scene,
                     self.bounds,
                 )
-            });
+            } else {
+                None
+            };
             let pointer = match (self.globals.get("mouse.x"), self.globals.get("mouse.y")) {
                 (Some(RuntimeValue::Number(x)), Some(RuntimeValue::Number(y))) => {
                     Some(Vec2::new(*x as f32, *y as f32))
@@ -458,8 +556,9 @@ impl ObjectPass<'_> {
             });
             let mut child = scene.take_child(key);
             let playing_before = object.playing;
+            let pos_before = (f64::from(local.tx), f64::from(local.ty));
             if let Some(mut runtime) = object.runtime.take() {
-                sync_globals(
+                let named_before = sync_globals(
                     &mut runtime,
                     self.globals,
                     self.project,
@@ -580,7 +679,7 @@ impl ObjectPass<'_> {
                 }
                 if let (Some(x), Some(y)) = (number(&runtime, "self.x"), number(&runtime, "self.y"))
                 {
-                    if scene.set_position(key, x as f32, y as f32) {
+                    if (x, y) != pos_before && scene.set_position(key, x as f32, y as f32) {
                         local.tx = x as f32;
                         local.ty = y as f32;
                     }
@@ -592,7 +691,7 @@ impl ObjectPass<'_> {
                         object.playing = playing;
                     }
                 }
-                write_named_positions(&runtime, self.project, symbol, &mut child.scene);
+                write_named_positions(&runtime, &named_before, &mut child.scene);
                 object.children.collect_playback_writes(
                     self.project,
                     symbol,
@@ -660,22 +759,25 @@ impl ObjectPass<'_> {
                             .or_else(|| label.parse().ok()),
                     };
                     if let Some(frame) = frame {
-                        if self.transitions == 0 {
-                            object.failed = true;
-                            object.playing = false;
-                            self.diagnostic(
-                                &object.name,
-                                "object frame transition budget exceeded",
-                            );
-                            break;
-                        }
-                        self.transitions -= 1;
-                        object.playing = playing;
                         let count = self
                             .index
                             .q0rg(self.project, object.symbol)
                             .map_or(1, |q| q.frame_count.max(1));
-                        jump = Some(frame.min(count - 1));
+                        let target_frame = frame.min(count - 1);
+                        object.playing = playing;
+                        if target_frame != object.frame {
+                            if self.transitions == 0 {
+                                object.failed = true;
+                                object.playing = false;
+                                self.diagnostic(
+                                    &object.name,
+                                    "object frame transition budget exceeded",
+                                );
+                                break;
+                            }
+                            self.transitions -= 1;
+                            jump = Some(target_frame);
+                        }
                     } else {
                         self.diagnostic(&object.name, format!("unknown frame label: {target:?}"));
                     }
@@ -730,7 +832,7 @@ fn sync_globals(
     bounds: &RuntimeBoundsCache,
     hovered: bool,
     local_pointer: Option<Vec2>,
-) {
+) -> Vec<(InstanceKey, String, f64, f64)> {
     for (name, value) in globals {
         runtime.vars.insert(name.clone(), value.clone());
     }
@@ -769,6 +871,7 @@ fn sync_globals(
     if let Some(metrics) = metrics {
         insert_metrics(runtime, "self", metrics, false);
     }
+    let mut named_before = Vec::new();
     for (key, name) in &project.runtime.instance_names {
         if key.q0rg_id != owner {
             continue;
@@ -782,11 +885,18 @@ fn sync_globals(
             bounds,
         ) {
             insert_metrics(runtime, name, metrics, true);
+            named_before.push((
+                *key,
+                name.clone(),
+                f64::from(metrics.x),
+                f64::from(metrics.y),
+            ));
         }
     }
     object
         .children
         .sync_playback_globals(project, owner, runtime);
+    named_before
 }
 
 fn insert_metrics(
@@ -817,16 +927,15 @@ fn insert_metrics(
 
 fn write_named_positions(
     runtime: &Runtime,
-    project: &ProjectV2,
-    owner: u16,
+    named_before: &[(InstanceKey, String, f64, f64)],
     scene: &mut RuntimeSceneState,
 ) {
-    for (key, name) in &project.runtime.instance_names {
-        if key.q0rg_id == owner {
-            if let (Some(x), Some(y)) = (
-                number(runtime, &format!("{name}.x")),
-                number(runtime, &format!("{name}.y")),
-            ) {
+    for (key, name, before_x, before_y) in named_before {
+        if let (Some(x), Some(y)) = (
+            number(runtime, &format!("{name}.x")),
+            number(runtime, &format!("{name}.y")),
+        ) {
+            if (x, y) != (*before_x, *before_y) {
                 scene.set_position(*key, x as f32, y as f32);
             }
         }
@@ -971,13 +1080,18 @@ impl Player {
             advance,
             event,
         };
+        let root_affine = if project.camera_on(owner) {
+            project.camera_affine_in(owner, frame)
+        } else {
+            Affine::IDENTITY
+        };
         self.scene_runtime.rig_overrides = self.rig_runtime_overrides.clone();
         pass.visit(
             &mut self.objects,
             &mut self.scene_runtime,
             owner,
             frame,
-            Affine::IDENTITY,
+            root_affine,
             0,
         );
         let available =
@@ -985,7 +1099,11 @@ impl Player {
         self.initial_script_diagnostics
             .extend(pass.diagnostics.into_iter().take(available));
         if !pass.scene_actions.is_empty() {
+            let frame_before = self.current_frame();
             self.apply_q0lang_actions_with_budget(&pass.scene_actions, &mut pass.transitions);
+            if event.is_some() && self.current_frame() != frame_before {
+                self.update_objects(false);
+            }
         }
     }
 

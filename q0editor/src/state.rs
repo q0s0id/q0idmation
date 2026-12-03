@@ -548,6 +548,11 @@ pub struct ProjectState {
     pub(crate) render_revision: u64,
     /// Advances when library rows (names, kinds, uses, or item count) can change.
     pub(crate) library_revision: u64,
+    /// Advances when unnamed, unfiled raw vector graphics change (brush/eraser).
+    /// Collapsed Library panels keep their row list warm and only adjust the
+    /// Graphics folder badge until Graphics is opened or searched.
+    pub(crate) raw_graphics_revision: u64,
+    pub(crate) uses_3d_cache: std::cell::Cell<Option<(u64, bool)>>,
 }
 
 impl ProjectState {
@@ -559,7 +564,20 @@ impl ProjectState {
             revision: 0,
             render_revision: 0,
             library_revision: 0,
+            raw_graphics_revision: 0,
+            uses_3d_cache: std::cell::Cell::new(None),
         }
+    }
+
+    pub fn project_uses_3d(&self) -> bool {
+        if let Some((rev, uses)) = self.uses_3d_cache.get() {
+            if rev == self.revision {
+                return uses;
+            }
+        }
+        let uses = q0s_format::three::frame::project_uses_3d(&self.project);
+        self.uses_3d_cache.set(Some((self.revision, uses)));
+        uses
     }
 
     pub fn replace(&mut self, mut project: ProjectV2, path: Option<PathBuf>) {
@@ -570,11 +588,27 @@ impl ProjectState {
         self.revision = self.revision.wrapping_add(1);
         self.render_revision = self.render_revision.wrapping_add(1);
         self.library_revision = self.library_revision.wrapping_add(1);
+        self.raw_graphics_revision = self.raw_graphics_revision.wrapping_add(1);
     }
 
     pub fn mark_dirty(&mut self) {
         self.mark_render_dirty();
         self.library_revision = self.library_revision.wrapping_add(1);
+        self.raw_graphics_revision = self.raw_graphics_revision.wrapping_add(1);
+    }
+
+    /// Mark an unnamed, unfiled raw vector drawing edit (brush/eraser) whose
+    /// render caches are updated incrementally and whose collapsed Library
+    /// Graphics count is patched without rebuilding thousands of library rows.
+    pub fn mark_raw_graphics_dirty(&mut self) {
+        let prev_revision = self.revision;
+        self.mark_render_dirty();
+        self.raw_graphics_revision = self.raw_graphics_revision.wrapping_add(1);
+        if let Some((cached_rev, uses_3d)) = self.uses_3d_cache.get() {
+            if cached_rev == prev_revision {
+                self.uses_3d_cache.set(Some((self.revision, uses_3d)));
+            }
+        }
     }
 
     /// Invalidate revision-scoped render state without rebuilding library rows.
@@ -602,6 +636,10 @@ impl ProjectState {
 
     pub fn library_revision(&self) -> u64 {
         self.library_revision
+    }
+
+    pub fn raw_graphics_revision(&self) -> u64 {
+        self.raw_graphics_revision
     }
 
     pub fn title(&self) -> String {
@@ -1037,6 +1075,13 @@ impl BrushLibraryFilter {
 pub enum BrushSizePreview {
     Size,
     MinimumSize,
+    GlowRadius,
+    EraserSize,
+    EraserMinimumSize,
+    StrokeWidth,
+    KnifeGap,
+    RasterSize,
+    RasterMinimumSize,
 }
 
 #[derive(Debug, Clone)]
@@ -1088,6 +1133,7 @@ pub struct Session {
     pub current_tool: Tool,
     pub tool_state: ToolState,
     pub selection: Selection,
+    pub(crate) pending_raw_edit: Option<crate::tools::PendingRawEdit>,
     pub transform_pivot: Option<TransformPivot>,
     pub marquee_base_selection: Option<Selection>,
     /// Points picked on further paths alongside a `SubselectPoints`
@@ -1205,6 +1251,8 @@ pub struct Session {
     pub scene3d: crate::scene3d::Scene3dSession,
     /// The 3D tools on the stage and the free 3D view.
     pub tools3d: crate::tools3d::Tools3dSession,
+    /// The raster tools: which is picked, the stroke and the selection.
+    pub raster: crate::raster::RasterSession,
     /// The background preview both windows share.
     pub sim_preview: crate::sim_preview::SimPreview,
     pub rig_auto_key: bool,
@@ -1306,6 +1354,7 @@ impl Session {
             frame: self.current_frame,
             layer_id: self.current_layer_id,
             selection: self.selection.clone(),
+            pending_raw_edit: self.pending_raw_edit.clone(),
             timeline_selection: self.timeline_selection,
             timeline_cell_selection: self.timeline_cell_selection.clone(),
             timeline_layer_selection: self.timeline_layer_selection,
@@ -1320,15 +1369,31 @@ impl Session {
     }
 
     pub fn restore_history_pivot(&mut self, state: Option<HistoryPivotState>, project: &ProjectV2) {
+        self.pending_raw_edit = None;
         let Some(state) = state else {
             self.transform_pivot = None;
             return;
         };
+        // Undo/redo must never hijack current_q0rg_id into a different symbol
+        // without restoring its breadcrumb/edit-in-place stack (otherwise the
+        // stage disappears and the user is trapped inside the symbol at (0, 0)).
+        if self.current_q0rg_id != state.q0rg_id {
+            self.tool_state = ToolState::Idle;
+            self.marquee_base_selection = None;
+            self.selection_history_gesture = None;
+            self.frame_edit_gesture = None;
+            self.frame_edit_selection.clear();
+            self.symbol_edit_click = None;
+            self.transform_pivot = None;
+            self.reconcile_with(project);
+            return;
+        }
         self.current_q0rg_id = state.q0rg_id;
         self.current_layer_id = state.layer_id;
         self.current_frame = state.frame;
         self.pending_timeline_frame = None;
         self.selection = state.selection;
+        self.pending_raw_edit = state.pending_raw_edit;
         self.timeline_selection = state.timeline_selection;
         self.timeline_cell_selection = state.timeline_cell_selection;
         self.timeline_layer_selection = state.timeline_layer_selection;
@@ -1425,6 +1490,7 @@ impl Session {
             frame_edit_gesture: None,
             frame_edit_selection: Vec::new(),
             symbol_edit_click: None,
+            pending_raw_edit: None,
             timeline_horizontal_scroll: 0.0,
             preview_loop_ranges: HashMap::new(),
             show_animation_preview: false,
@@ -1492,6 +1558,7 @@ impl Session {
             lights: Default::default(),
             scene3d: Default::default(),
             tools3d: Default::default(),
+            raster: Default::default(),
             sim_preview: Default::default(),
             rig_auto_key: true,
             rig_selected_node: None,
@@ -1555,15 +1622,39 @@ impl Session {
 
     pub fn reconcile_with(&mut self, project: &ProjectV2) {
         let previous_q0rg_id = self.current_q0rg_id;
-        self.breadcrumb
-            .retain(|id| project.q0rgs.iter().any(|q0rg| q0rg.q0rg_id == *id));
-        if !project
-            .q0rgs
-            .iter()
-            .any(|q| q.q0rg_id == self.current_q0rg_id)
+        let exists = |id: u16| project.q0rgs.iter().any(|q0rg| q0rg.q0rg_id == id);
+        // The symbol being edited is gone (an undo took back the variant
+        // just made, say): step out of it the way Exit does, to the symbol
+        // it was opened from and the frame it was opened at.
+        while !exists(self.current_q0rg_id) {
+            let Some(parent) = self.breadcrumb.pop() else {
+                self.current_q0rg_id = project.meta.entry_q0rg_id;
+                break;
+            };
+            if let Some(context) = self
+                .edit_in_place
+                .last()
+                .copied()
+                .filter(|context| context.parent_q0rg_id == parent)
+            {
+                self.edit_in_place.pop();
+                self.current_frame = context.parent_frame;
+            }
+            self.current_q0rg_id = parent;
+        }
+        self.breadcrumb.retain(|id| exists(*id));
+        // Editing in place draws the symbol where its instance sits, with
+        // the parent dimmed behind it. Kept for a symbol no longer open, it
+        // drew the whole timeline moved and turned under a ghost of the
+        // parent; it is kept only while it still leads to the open symbol.
+        self.edit_in_place
+            .retain(|context| self.breadcrumb.contains(&context.parent_q0rg_id));
+        if self
+            .edit_in_place
+            .last()
+            .is_some_and(|context| self.breadcrumb.last() != Some(&context.parent_q0rg_id))
         {
-            self.current_q0rg_id = project.meta.entry_q0rg_id;
-            self.breadcrumb.clear();
+            self.edit_in_place.clear();
         }
         if let Some(q) = project
             .q0rgs
@@ -1748,7 +1839,8 @@ impl Session {
                         q0s_format::v2::Asset::Bitmap(_)
                         | q0s_format::v2::Asset::Q0v(_)
                         | q0s_format::v2::Asset::Rig(_)
-                        | q0s_format::v2::Asset::Model(_) => None,
+                        | q0s_format::v2::Asset::Model(_)
+                        | q0s_format::v2::Asset::Raster(_) => None,
                     })
                     .is_some();
                 if !exists {
@@ -2431,7 +2523,8 @@ fn path_ref_exists(project: &ProjectV2, r: PathRef) -> bool {
             q0s_format::v2::Asset::Bitmap(_)
             | q0s_format::v2::Asset::Q0v(_)
             | q0s_format::v2::Asset::Rig(_)
-            | q0s_format::v2::Asset::Model(_) => None,
+            | q0s_format::v2::Asset::Model(_)
+            | q0s_format::v2::Asset::Raster(_) => None,
         })
         .is_some()
 }
@@ -2454,7 +2547,8 @@ fn path_anchor_count(project: &ProjectV2, r: PathRef) -> Option<usize> {
             q0s_format::v2::Asset::Bitmap(_)
             | q0s_format::v2::Asset::Q0v(_)
             | q0s_format::v2::Asset::Rig(_)
-            | q0s_format::v2::Asset::Model(_) => None,
+            | q0s_format::v2::Asset::Model(_)
+            | q0s_format::v2::Asset::Raster(_) => None,
         })
         .map(|path| path.anchors.len())
 }
@@ -2477,7 +2571,8 @@ fn path_segment_count(project: &ProjectV2, r: PathRef) -> Option<usize> {
             q0s_format::v2::Asset::Bitmap(_)
             | q0s_format::v2::Asset::Q0v(_)
             | q0s_format::v2::Asset::Rig(_)
-            | q0s_format::v2::Asset::Model(_) => None,
+            | q0s_format::v2::Asset::Model(_)
+            | q0s_format::v2::Asset::Raster(_) => None,
         })
         .map(|path| {
             if path.anchors.len() < 2 {
@@ -2539,9 +2634,9 @@ fn collapse_mixed_selection(paths: Vec<PathRef>, objects: Vec<PlacementRef>) -> 
 /// Pixel and video buffers are shared between clones, but drawings are not,
 /// so a big project keeps fewer steps: the steps are capped by count and by
 /// the memory they hold, whichever comes first.
-const HISTORY_CAP: usize = 64;
+pub(crate) const HISTORY_CAP: usize = 64;
 /// Memory undo may hold. Phones end an app that grows past a few hundred MB.
-const HISTORY_BUDGET: usize = if cfg!(target_os = "android") {
+pub(crate) const HISTORY_BUDGET: usize = if cfg!(target_os = "android") {
     160 << 20
 } else {
     1536 << 20
@@ -2550,49 +2645,91 @@ const HISTORY_BUDGET: usize = if cfg!(target_os = "android") {
 /// Roughly how much memory a copy of `project` holds of its own. Shared
 /// pixel and video buffers count their share.
 pub(crate) fn project_copy_bytes(project: &ProjectV2) -> usize {
-    use std::mem::size_of;
-    let paths = |paths: &[q0s_format::v2::Path]| -> usize {
-        paths
-            .iter()
-            .map(|path| 32 + path.anchors.len() * size_of::<q0s_format::v2::Anchor>())
-            .sum()
-    };
-    let mut bytes = size_of::<ProjectV2>();
-    for asset in &project.assets {
-        bytes += size_of::<q0s_format::v2::Asset>()
-            + match asset {
-                q0s_format::v2::Asset::Vector(vector) => paths(&vector.paths),
-                q0s_format::v2::Asset::Bitmap(bitmap) => {
-                    bitmap.rgba.len() / std::sync::Arc::strong_count(&bitmap.rgba).max(1)
-                }
-                q0s_format::v2::Asset::Q0v(video) => {
-                    video.bytes.len() / std::sync::Arc::strong_count(&video.bytes).max(1)
-                }
-                q0s_format::v2::Asset::Rig(_) => 4096,
-                q0s_format::v2::Asset::Model(model) => {
-                    let data = &model.data;
-                    (data.vertex_count() * 48
-                        + data.triangle_count() * 24
-                        + data.textures.iter().map(|t| t.rgba.len()).sum::<usize>())
-                        / std::sync::Arc::strong_count(&model.data).max(1)
-                }
-            };
-    }
-    for appearance in project.asset_appearances.values() {
-        bytes += 256
-            + paths(&appearance.erase_mask)
-            + paths(&appearance.material_source)
-            + paths(&appearance.clip_mask);
-    }
-    for q0rg in &project.q0rgs {
-        bytes += 64 + q0rg.name.len() + q0rg.script.len();
-        for layer in &q0rg.layers {
-            bytes += 64
-                + layer.name.len()
-                + layer.placements.len() * size_of::<q0s_format::v2::Placement>();
+    let assets: usize = project.assets.iter().map(asset_copy_bytes).sum();
+    let appearances: usize = project
+        .asset_appearances
+        .values()
+        .map(appearance_copy_bytes)
+        .sum();
+    let timelines: usize = project
+        .q0rgs
+        .iter()
+        .map(|q0rg| {
+            64 + q0rg.name.len()
+                + q0rg.script.len()
+                + q0rg.layers.iter().map(layer_copy_bytes).sum::<usize>()
+        })
+        .sum();
+    std::mem::size_of::<ProjectV2>() + assets + appearances + timelines
+}
+
+fn paths_copy_bytes(paths: &[q0s_format::v2::Path]) -> usize {
+    paths
+        .iter()
+        .map(|path| 32 + path.anchors.len() * std::mem::size_of::<q0s_format::v2::Anchor>())
+        .sum()
+}
+
+fn asset_copy_bytes(asset: &q0s_format::v2::Asset) -> usize {
+    use q0s_format::v2::Asset;
+    std::mem::size_of::<Asset>()
+        + match asset {
+            Asset::Vector(vector) => paths_copy_bytes(&vector.paths),
+            Asset::Bitmap(bitmap) => {
+                bitmap.rgba.len() / std::sync::Arc::strong_count(&bitmap.rgba).max(1)
+            }
+            Asset::Q0v(video) => {
+                video.bytes.len() / std::sync::Arc::strong_count(&video.bytes).max(1)
+            }
+            Asset::Rig(_) => 4096,
+            Asset::Raster(raster) => raster.held_bytes(),
+            Asset::Model(model) => {
+                let data = &model.data;
+                (data.vertex_count() * 48
+                    + data.triangle_count() * 24
+                    + data.textures.iter().map(|t| t.rgba.len()).sum::<usize>())
+                    / std::sync::Arc::strong_count(&model.data).max(1)
+            }
         }
-    }
-    bytes
+}
+
+fn appearance_copy_bytes(appearance: &q0s_format::v2::VectorAppearance) -> usize {
+    256 + paths_copy_bytes(&appearance.erase_mask)
+        + paths_copy_bytes(&appearance.material_source)
+        + paths_copy_bytes(&appearance.clip_mask)
+}
+
+fn layer_copy_bytes(layer: &q0s_format::v2::Layer) -> usize {
+    64 + layer.name.len()
+        + layer.placements.len() * std::mem::size_of::<q0s_format::v2::Placement>()
+}
+
+pub(crate) fn room_patch_bytes(patch: &q0online::ProjectPatch) -> usize {
+    use q0online::ResourceValue;
+    patch.changes.len() * std::mem::size_of::<q0online::Change>()
+        + patch
+            .changes
+            .iter()
+            .flat_map(|change| change.before.iter().chain(&change.after))
+            .map(|value| match value {
+                ResourceValue::Meta(meta) => meta.name.len(),
+                ResourceValue::Runtime(runtime) => runtime
+                    .frame_scripts
+                    .iter()
+                    .map(|script| script.source.len())
+                    .sum(),
+                ResourceValue::AudioClips(clips) => {
+                    clips.len() * std::mem::size_of::<q0s_format::v2::AudioClip>()
+                }
+                ResourceValue::Q0rg(q0rg) => q0rg.name.len() + q0rg.script.len(),
+                ResourceValue::Layer(record) => layer_copy_bytes(&record.layer),
+                ResourceValue::Asset(record) => {
+                    asset_copy_bytes(&record.asset)
+                        + record.appearance.as_ref().map_or(0, appearance_copy_bytes)
+                }
+                ResourceValue::LibraryFolder { .. } => 0,
+            })
+            .sum::<usize>()
 }
 
 #[derive(Clone, Copy)]
@@ -2609,6 +2746,7 @@ pub struct HistoryPivotState {
     frame: u16,
     layer_id: u16,
     selection: Selection,
+    pending_raw_edit: Option<crate::tools::PendingRawEdit>,
     timeline_selection: Option<TimelineSelection>,
     timeline_cell_selection: Option<(u16, Vec<(u16, u16)>)>,
     timeline_layer_selection: Option<TimelineLayerSelection>,
@@ -2629,13 +2767,309 @@ impl HistoryPivotState {
     }
 }
 
+/// Pre-edit snapshot of a single asset and its per-asset metadata so raw
+/// drawing/erasing undo steps never clone untouched project assets.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SavedAsset {
+    pub asset_id: u16,
+    /// `None` means the asset did not exist before the edit (undo deletes it).
+    pub asset: Option<q0s_format::v2::Asset>,
+    pub appearance: Option<q0s_format::v2::VectorAppearance>,
+    pub name: Option<String>,
+    pub folder: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct LayerPatch {
+    /// Saved `(q0rg_id, q0rg_frame_count, layer_id, Layer)` snapshots before the edit.
+    pub layers: Vec<(u16, u16, u16, q0s_format::v2::Layer)>,
+    /// Optional saved `RigAsset`s (for `rig_bound` edits).
+    pub rigs: Vec<q0s_format::v2::RigAsset>,
+    /// Optional saved non-rig assets (for brush/eraser/raw vector edits).
+    pub assets: Vec<SavedAsset>,
+}
+
+impl LayerPatch {
+    pub(crate) fn capture_layers(project: &ProjectV2, layer_keys: &[(u16, u16)]) -> Option<Self> {
+        Self::capture(project, layer_keys, &[])
+    }
+
+    fn capture(
+        project: &ProjectV2,
+        layer_keys: &[(u16, u16)],
+        rig_q0rg_ids: &[u16],
+    ) -> Option<Self> {
+        let mut unique_layers = Vec::with_capacity(layer_keys.len());
+        for &(q0rg_id, layer_id) in layer_keys {
+            if !unique_layers.contains(&(q0rg_id, layer_id)) {
+                unique_layers.push((q0rg_id, layer_id));
+            }
+        }
+        let mut layers = Vec::with_capacity(unique_layers.len());
+        for (q0rg_id, layer_id) in unique_layers {
+            let q0rg = project.q0rgs.iter().find(|q| q.q0rg_id == q0rg_id)?;
+            let layer = q0rg.layers.iter().find(|l| l.layer_id == layer_id)?;
+            layers.push((q0rg_id, q0rg.frame_count, layer_id, layer.clone()));
+        }
+        if layers.is_empty() && rig_q0rg_ids.is_empty() {
+            return None;
+        }
+        let mut rigs = Vec::new();
+        for &rig_q0rg_id in rig_q0rg_ids {
+            if let Some(rig) = q0s_format::rig::rig_for_q0rg(project, rig_q0rg_id) {
+                if !rigs
+                    .iter()
+                    .any(|existing: &q0s_format::v2::RigAsset| existing.asset_id == rig.asset_id)
+                {
+                    rigs.push(rig.clone());
+                }
+            }
+        }
+        Some(Self {
+            layers,
+            rigs,
+            assets: Vec::new(),
+        })
+    }
+
+    /// Record the pre-edit state of existing assets (idempotent per `asset_id`).
+    /// Scans `project.assets` in reverse so recently created drawings resolve in O(1).
+    pub(crate) fn record_assets_before(
+        &mut self,
+        project: &ProjectV2,
+        asset_ids: impl IntoIterator<Item = u16>,
+    ) {
+        let mut missing: std::collections::HashSet<u16> = std::collections::HashSet::new();
+        for asset_id in asset_ids {
+            if !self.assets.iter().any(|entry| entry.asset_id == asset_id) {
+                missing.insert(asset_id);
+            }
+        }
+        if missing.is_empty() {
+            return;
+        }
+        let mut found: std::collections::HashMap<u16, q0s_format::v2::Asset> =
+            std::collections::HashMap::with_capacity(missing.len());
+        for asset in project.assets.iter().rev() {
+            let id = asset.id();
+            if missing.contains(&id) {
+                found.insert(id, asset.clone());
+                if found.len() == missing.len() {
+                    break;
+                }
+            }
+        }
+        for asset_id in missing {
+            let folder = project
+                .runtime
+                .library_item_folders
+                .get(&q0s_format::v2::LibraryItemReference::Asset(asset_id))
+                .cloned();
+            self.assets.push(SavedAsset {
+                asset_id,
+                asset: found.remove(&asset_id),
+                appearance: project.asset_appearances.get(&asset_id).cloned(),
+                name: project.asset_names.get(&asset_id).cloned(),
+                folder,
+            });
+        }
+    }
+
+    /// Record an asset created during the edit (undo will remove it).
+    pub(crate) fn record_new_asset(&mut self, asset_id: u16) {
+        if self.assets.iter().any(|entry| entry.asset_id == asset_id) {
+            return;
+        }
+        self.assets.push(SavedAsset {
+            asset_id,
+            asset: None,
+            appearance: None,
+            name: None,
+            folder: None,
+        });
+    }
+
+    /// Net change in plain unfiled raw vector count produced by applying this patch.
+    pub(crate) fn has_asset_changes(&self) -> bool {
+        !self.assets.is_empty()
+    }
+
+    fn bytes(&self) -> usize {
+        use std::mem::size_of;
+        let mut bytes = 64;
+        for (_, _, _, layer) in &self.layers {
+            bytes += 64
+                + layer.name.len()
+                + layer.explicit_keyframes.len() * size_of::<u16>()
+                + layer.placements.len() * size_of::<q0s_format::v2::Placement>();
+        }
+        for rig in &self.rigs {
+            bytes +=
+                256 + rig.nodes.len() * 128 + rig.controls.len() * 128 + rig.deformers.len() * 128;
+        }
+        for saved in &self.assets {
+            bytes += 96
+                + saved.name.as_ref().map_or(0, String::len)
+                + saved.folder.as_ref().map_or(0, String::len);
+            if let Some(q0s_format::v2::Asset::Vector(vector)) = &saved.asset {
+                bytes += vector
+                    .paths
+                    .iter()
+                    .map(|path| 32 + path.anchors.len() * size_of::<q0s_format::v2::Anchor>())
+                    .sum::<usize>();
+            }
+        }
+        bytes
+    }
+
+    fn apply_in_place(project: &mut ProjectV2, patch: Self) -> Self {
+        let mut inverse_layers = Vec::with_capacity(patch.layers.len());
+        for (q0rg_id, saved_frame_count, layer_id, saved_layer) in patch.layers {
+            if let Some(q0rg) = project.q0rgs.iter_mut().find(|q| q.q0rg_id == q0rg_id) {
+                let prev_frame_count = q0rg.frame_count;
+                q0rg.frame_count = saved_frame_count;
+                if let Some(layer) = q0rg.layers.iter_mut().find(|l| l.layer_id == layer_id) {
+                    let prev_layer = std::mem::replace(layer, saved_layer);
+                    inverse_layers.push((q0rg_id, prev_frame_count, layer_id, prev_layer));
+                }
+            }
+        }
+        let mut inverse_rigs = Vec::with_capacity(patch.rigs.len());
+        for saved_rig in patch.rigs {
+            if let Some(q0s_format::v2::Asset::Rig(rig)) = project
+                .assets
+                .iter_mut()
+                .find(|a| a.id() == saved_rig.asset_id)
+            {
+                let prev_rig = std::mem::replace(rig, saved_rig);
+                inverse_rigs.push(prev_rig);
+            }
+        }
+        let mut inverse_assets = Vec::with_capacity(patch.assets.len());
+        for saved in patch.assets {
+            let id = saved.asset_id;
+            let prev_asset = match saved.asset {
+                Some(restored) => {
+                    if let Some(existing) = project.assets.iter_mut().rev().find(|a| a.id() == id) {
+                        Some(std::mem::replace(existing, restored))
+                    } else {
+                        project.assets.push(restored);
+                        None
+                    }
+                }
+                None => {
+                    if project.assets.last().is_some_and(|a| a.id() == id) {
+                        project.assets.pop()
+                    } else {
+                        project
+                            .assets
+                            .iter()
+                            .rposition(|a| a.id() == id)
+                            .map(|idx| project.assets.remove(idx))
+                    }
+                }
+            };
+            let prev_appearance = match saved.appearance {
+                Some(appearance) => project.asset_appearances.insert(id, appearance),
+                None => project.asset_appearances.remove(&id),
+            };
+            let prev_name = match saved.name {
+                Some(name) => project.asset_names.insert(id, name),
+                None => project.asset_names.remove(&id),
+            };
+            let folder_key = q0s_format::v2::LibraryItemReference::Asset(id);
+            let prev_folder = match saved.folder {
+                Some(folder) => project
+                    .runtime
+                    .library_item_folders
+                    .insert(folder_key, folder),
+                None => project.runtime.library_item_folders.remove(&folder_key),
+            };
+            inverse_assets.push(SavedAsset {
+                asset_id: id,
+                asset: prev_asset,
+                appearance: prev_appearance,
+                name: prev_name,
+                folder: prev_folder,
+            });
+        }
+        Self {
+            layers: inverse_layers,
+            rigs: inverse_rigs,
+            assets: inverse_assets,
+        }
+    }
+
+    pub(crate) fn changed_timeline_ids(&self) -> std::collections::HashSet<u16> {
+        let mut ids: std::collections::HashSet<u16> =
+            self.layers.iter().map(|(q, _, _, _)| *q).collect();
+        for rig in &self.rigs {
+            ids.insert(rig.owner_q0rg_id);
+        }
+        ids
+    }
+
+    pub(crate) fn changed_asset_ids(&self) -> std::collections::HashSet<u16> {
+        self.rigs
+            .iter()
+            .map(|rig| rig.asset_id)
+            .chain(self.assets.iter().map(|asset| asset.asset_id))
+            .collect()
+    }
+}
+
+pub(crate) enum HistoryTransition<'a> {
+    SelectionOnly(&'a ProjectV2),
+    Full {
+        from: &'a ProjectV2,
+        to: &'a ProjectV2,
+    },
+    Layers {
+        before_patch: &'a LayerPatch,
+        to: &'a ProjectV2,
+    },
+}
+
+#[allow(clippy::large_enum_variant)]
+enum HistoryChange {
+    SelectionOnly,
+    Full(ProjectV2),
+    Layers(LayerPatch),
+}
+
 struct HistoryEntry {
     // Selection-only entries do not copy or modify project artwork.
-    project: Option<ProjectV2>,
-    /// What `project` holds in memory, from `project_copy_bytes`.
+    change: HistoryChange,
+    /// What `change` holds in memory, from `project_copy_bytes` or `LayerPatch::bytes`.
     bytes: usize,
     timeline_position: Option<TimelineHistoryPosition>,
     pivot_state: Option<HistoryPivotState>,
+}
+
+const ASYNC_DROP_THRESHOLD_BYTES: usize = 4 * 1024 * 1024;
+
+fn drop_entry_background(entry: HistoryEntry) {
+    if entry.bytes >= ASYNC_DROP_THRESHOLD_BYTES {
+        let _ = std::thread::Builder::new()
+            .name("q0e-history-drop".into())
+            .spawn(move || drop(entry));
+    } else {
+        drop(entry);
+    }
+}
+
+fn drop_entries_background(entries: Vec<HistoryEntry>) {
+    if entries.is_empty() {
+        return;
+    }
+    let total: usize = entries.iter().map(|entry| entry.bytes).sum();
+    if total >= ASYNC_DROP_THRESHOLD_BYTES {
+        let _ = std::thread::Builder::new()
+            .name("q0e-history-drop".into())
+            .spawn(move || drop(entries));
+    } else {
+        drop(entries);
+    }
 }
 
 pub struct History {
@@ -2670,10 +3104,13 @@ impl History {
     /// newest step always stays, so one undo is always there.
     fn trim(&mut self) {
         let mut held = self.held_bytes();
+        let mut evicted = Vec::new();
         while self.undo.len() > 1 && (self.undo.len() > HISTORY_CAP || held > HISTORY_BUDGET) {
             let dropped = self.undo.remove(0);
             held = held.saturating_sub(dropped.bytes);
+            evicted.push(dropped);
         }
+        drop_entries_background(evicted);
     }
 
     pub fn can_redo(&self) -> bool {
@@ -2727,27 +3164,28 @@ impl History {
     pub fn undo_changes_project(&self) -> bool {
         self.undo
             .last()
-            .is_some_and(|entry| entry.project.is_some())
+            .is_some_and(|entry| !matches!(entry.change, HistoryChange::SelectionOnly))
     }
 
     pub fn redo_changes_project(&self) -> bool {
         self.redo
             .last()
-            .is_some_and(|entry| entry.project.is_some())
+            .is_some_and(|entry| !matches!(entry.change, HistoryChange::SelectionOnly))
     }
 
     pub fn snapshot_selection(&mut self, state: HistoryPivotState) {
         self.undo.push(HistoryEntry {
-            project: None,
+            change: HistoryChange::SelectionOnly,
             bytes: 0,
             timeline_position: None,
             pivot_state: Some(state),
         });
         self.snapshot_revision = self.snapshot_revision.wrapping_add(1);
         if self.undo.len() > HISTORY_CAP {
-            self.undo.remove(0);
+            let dropped = self.undo.remove(0);
+            drop_entry_background(dropped);
         }
-        self.redo.clear();
+        drop_entries_background(std::mem::take(&mut self.redo));
     }
 
     /// Record the project's CURRENT state as the "before" of the upcoming change.
@@ -2763,23 +3201,99 @@ impl History {
         self.snapshot_inner(current, Some(session.history_pivot_state()));
     }
 
-    fn snapshot_inner(&mut self, current: &ProjectV2, pivot_state: Option<HistoryPivotState>) {
+    /// Record only the touched timeline layers (and optional rig assets) instead
+    /// of cloning the entire `ProjectV2`. Used by placement drags, transforms,
+    /// and pivot edits so starting an interaction stays sub-millisecond even on
+    /// projects with thousands of symbols and vector assets.
+    pub(crate) fn snapshot_layers_with_session(
+        &mut self,
+        current: &ProjectV2,
+        session: &Session,
+        layer_keys: &[(u16, u16)],
+        rig_q0rg_ids: &[u16],
+    ) {
+        let Some(patch) = LayerPatch::capture(current, layer_keys, rig_q0rg_ids) else {
+            self.snapshot_with_session(current, session);
+            return;
+        };
+        self.push_layer_patch_with_pivot(patch, Some(session.history_pivot_state()));
+    }
+
+    /// Push a pre-built `LayerPatch` (with optional asset snapshots) onto the
+    /// undo stack without cloning untouched parts of `ProjectV2`.
+    pub(crate) fn push_layer_patch_with_pivot(
+        &mut self,
+        patch: LayerPatch,
+        pivot_state: Option<HistoryPivotState>,
+    ) {
         if self.undo.last().is_some_and(|entry| {
-            entry.project.as_ref() == Some(current) && entry.pivot_state == pivot_state
+            matches!(&entry.change, HistoryChange::Layers(prev) if *prev == patch)
+                && entry.pivot_state == pivot_state
+        }) {
+            return;
+        }
+        let bytes = patch.bytes();
+        self.undo.push(HistoryEntry {
+            change: HistoryChange::Layers(patch),
+            bytes,
+            timeline_position: None,
+            pivot_state,
+        });
+        self.snapshot_revision = self.snapshot_revision.wrapping_add(1);
+        drop_entries_background(std::mem::take(&mut self.redo));
+        self.trim();
+    }
+
+    pub(crate) fn snapshot_inner(
+        &mut self,
+        current: &ProjectV2,
+        pivot_state: Option<HistoryPivotState>,
+    ) {
+        if self.undo.last().is_some_and(|entry| {
+            matches!(&entry.change, HistoryChange::Full(prev) if prev == current)
+                && entry.pivot_state == pivot_state
         }) {
             return;
         }
         let project = current.clone();
         let bytes = project_copy_bytes(&project);
         self.undo.push(HistoryEntry {
-            project: Some(project),
+            change: HistoryChange::Full(project),
             bytes,
             timeline_position: None,
             pivot_state,
         });
         self.snapshot_revision = self.snapshot_revision.wrapping_add(1);
-        self.redo.clear();
+        drop_entries_background(std::mem::take(&mut self.redo));
         self.trim();
+    }
+
+    /// Drain the editor's native gesture boundaries into room patches. Walk
+    /// backward so separate history steps made in the same frame stay separate.
+    pub(crate) fn take_room_steps(&mut self, project: &ProjectV2) -> Vec<q0online::ProjectPatch> {
+        use std::borrow::Cow;
+
+        let mut after = Cow::Borrowed(project);
+        let mut steps = Vec::new();
+        for entry in std::mem::take(&mut self.undo).into_iter().rev() {
+            let before = match entry.change {
+                HistoryChange::SelectionOnly => continue,
+                HistoryChange::Full(before) => before,
+                HistoryChange::Layers(layers) => {
+                    let mut before = after.as_ref().clone();
+                    LayerPatch::apply_in_place(&mut before, layers);
+                    before
+                }
+            };
+            if let Ok(patch) = q0online::ProjectPatch::diff(&before, &after) {
+                if !patch.is_empty() {
+                    steps.push(patch.inverse());
+                }
+            }
+            after = Cow::Owned(before);
+        }
+        steps.reverse();
+        steps
     }
 
     /// Pop the latest "before"; move `current` onto the redo stack.
@@ -2793,16 +3307,71 @@ impl History {
             return Err(current);
         };
         self.snapshot_revision = self.snapshot_revision.wrapping_add(1);
-        let (restored, redo_project) = if let Some(project) = prior.project {
-            reconcile(&current, &project);
-            (project, Some(current))
-        } else {
-            reconcile(&current, &current);
-            (current, None)
+        let (restored, redo_change, bytes) = match prior.change {
+            HistoryChange::Full(project) => {
+                reconcile(&current, &project);
+                let bytes = project_copy_bytes(&current);
+                (project, HistoryChange::Full(current), bytes)
+            }
+            HistoryChange::Layers(patch) => {
+                let mut restored = current;
+                let inverse = LayerPatch::apply_in_place(&mut restored, patch);
+                reconcile(&restored, &restored);
+                let bytes = inverse.bytes();
+                (restored, HistoryChange::Layers(inverse), bytes)
+            }
+            HistoryChange::SelectionOnly => {
+                reconcile(&current, &current);
+                (current, HistoryChange::SelectionOnly, 0)
+            }
         };
-        let bytes = redo_project.as_ref().map_or(0, project_copy_bytes);
         self.redo.push(HistoryEntry {
-            project: redo_project,
+            change: redo_change,
+            bytes,
+            timeline_position: None,
+            pivot_state: None,
+        });
+        Ok(restored)
+    }
+
+    /// Pop the latest "before" for the editor, reporting scoped layer patches
+    /// directly so undo does not clone or diff the entire project.
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn pop_undo_with_transition(
+        &mut self,
+        current: ProjectV2,
+        reconcile: impl FnOnce(HistoryTransition<'_>),
+    ) -> Result<ProjectV2, ProjectV2> {
+        let Some(prior) = self.undo.pop() else {
+            return Err(current);
+        };
+        self.snapshot_revision = self.snapshot_revision.wrapping_add(1);
+        let (restored, redo_change, bytes) = match prior.change {
+            HistoryChange::Full(project) => {
+                reconcile(HistoryTransition::Full {
+                    from: &current,
+                    to: &project,
+                });
+                let bytes = project_copy_bytes(&current);
+                (project, HistoryChange::Full(current), bytes)
+            }
+            HistoryChange::Layers(patch) => {
+                let mut restored = current;
+                let inverse = LayerPatch::apply_in_place(&mut restored, patch);
+                reconcile(HistoryTransition::Layers {
+                    before_patch: &inverse,
+                    to: &restored,
+                });
+                let bytes = inverse.bytes();
+                (restored, HistoryChange::Layers(inverse), bytes)
+            }
+            HistoryChange::SelectionOnly => {
+                reconcile(HistoryTransition::SelectionOnly(&current));
+                (current, HistoryChange::SelectionOnly, 0)
+            }
+        };
+        self.redo.push(HistoryEntry {
+            change: redo_change,
             bytes,
             timeline_position: None,
             pivot_state: None,
@@ -2821,16 +3390,71 @@ impl History {
             return Err(current);
         };
         self.snapshot_revision = self.snapshot_revision.wrapping_add(1);
-        let (restored, undo_project) = if let Some(project) = next.project {
-            reconcile(&current, &project);
-            (project, Some(current))
-        } else {
-            reconcile(&current, &current);
-            (current, None)
+        let (restored, undo_change, bytes) = match next.change {
+            HistoryChange::Full(project) => {
+                reconcile(&current, &project);
+                let bytes = project_copy_bytes(&current);
+                (project, HistoryChange::Full(current), bytes)
+            }
+            HistoryChange::Layers(patch) => {
+                let mut restored = current;
+                let inverse = LayerPatch::apply_in_place(&mut restored, patch);
+                reconcile(&restored, &restored);
+                let bytes = inverse.bytes();
+                (restored, HistoryChange::Layers(inverse), bytes)
+            }
+            HistoryChange::SelectionOnly => {
+                reconcile(&current, &current);
+                (current, HistoryChange::SelectionOnly, 0)
+            }
         };
-        let bytes = undo_project.as_ref().map_or(0, project_copy_bytes);
         self.undo.push(HistoryEntry {
-            project: undo_project,
+            change: undo_change,
+            bytes,
+            timeline_position: None,
+            pivot_state: None,
+        });
+        Ok(restored)
+    }
+
+    /// Pop the latest "after" off redo for the editor, preserving scoped layer
+    /// transitions without cloning or diffing untouched symbols/assets.
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn pop_redo_with_transition(
+        &mut self,
+        current: ProjectV2,
+        reconcile: impl FnOnce(HistoryTransition<'_>),
+    ) -> Result<ProjectV2, ProjectV2> {
+        let Some(next) = self.redo.pop() else {
+            return Err(current);
+        };
+        self.snapshot_revision = self.snapshot_revision.wrapping_add(1);
+        let (restored, undo_change, bytes) = match next.change {
+            HistoryChange::Full(project) => {
+                reconcile(HistoryTransition::Full {
+                    from: &current,
+                    to: &project,
+                });
+                let bytes = project_copy_bytes(&current);
+                (project, HistoryChange::Full(current), bytes)
+            }
+            HistoryChange::Layers(patch) => {
+                let mut restored = current;
+                let inverse = LayerPatch::apply_in_place(&mut restored, patch);
+                reconcile(HistoryTransition::Layers {
+                    before_patch: &inverse,
+                    to: &restored,
+                });
+                let bytes = inverse.bytes();
+                (restored, HistoryChange::Layers(inverse), bytes)
+            }
+            HistoryChange::SelectionOnly => {
+                reconcile(HistoryTransition::SelectionOnly(&current));
+                (current, HistoryChange::SelectionOnly, 0)
+            }
+        };
+        self.undo.push(HistoryEntry {
+            change: undo_change,
             bytes,
             timeline_position: None,
             pivot_state: None,
@@ -2845,11 +3469,12 @@ impl Default for History {
     }
 }
 
-/// The fill new shapes start with, and the one "default colours" brings back.
+/// The fill new shapes start with, and the one "default colours" brings back:
+/// black like the stroke, so a quick sketch on a new white stage shows.
 pub const DEFAULT_FILL: Rgba = Rgba {
-    r: 255,
-    g: 255,
-    b: 255,
+    r: 0,
+    g: 0,
+    b: 0,
     a: 255,
 };
 /// The stroke new shapes and lines start with.
@@ -3016,7 +3641,7 @@ mod default_project_tests {
 
     #[test]
     fn undo_steps_share_pixels_and_forget_old_steps_past_the_budget() {
-        use super::{HistoryEntry, HISTORY_BUDGET};
+        use super::{HistoryChange, HistoryEntry, HISTORY_BUDGET};
         use q0s_format::v2::{BitmapAsset, ProjectV2};
         let mut project = default_project();
         project.assets.push(Asset::Bitmap(BitmapAsset {
@@ -3034,7 +3659,9 @@ mod default_project_tests {
             Some(Asset::Bitmap(bitmap)) => bitmap.rgba.clone(),
             _ => panic!("the bitmap"),
         };
-        let stored = history.undo[0].project.as_ref().expect("a snapshot");
+        let HistoryChange::Full(stored) = &history.undo[0].change else {
+            panic!("a snapshot");
+        };
         assert!(
             std::sync::Arc::ptr_eq(&pixels(stored), &pixels(&project)),
             "an undo step shares the pixels instead of copying 4 MB"
@@ -3046,7 +3673,7 @@ mod default_project_tests {
         let mut history = History::new();
         for _ in 0..3 {
             history.undo.push(HistoryEntry {
-                project: Some(default_project()),
+                change: HistoryChange::Full(default_project()),
                 bytes: HISTORY_BUDGET,
                 timeline_position: None,
                 pivot_state: None,
@@ -3054,5 +3681,61 @@ mod default_project_tests {
             history.trim();
         }
         assert_eq!(history.undo.len(), 1);
+    }
+
+    #[test]
+    fn scoped_layer_snapshot_undoes_and_redoes_without_full_project_copy() {
+        let mut project = default_project();
+        project.q0rgs[0].layers[0].push_placement(q0s_format::v2::Placement {
+            pivot: None,
+            instance_id: 42,
+            frame: 0,
+            target: q0s_format::v2::Target::Q0rg(2),
+            transform: q0s_format::v2::Transform2D::IDENTITY,
+            tween: q0s_format::v2::Tween::None,
+            fx: Default::default(),
+        });
+        let before = project.clone();
+        let session = super::Session::for_project(&project);
+        let mut history = History::new();
+        history.snapshot_layers_with_session(&project, &session, &[(1, 1)], &[]);
+        project.q0rgs[0].layers[0].placements[0].transform.tx = 123.0;
+        let after = project.clone();
+
+        let undone = history.pop_undo(project, |_, _| {}).expect("undo");
+        assert_eq!(undone, before);
+        let redone = history.pop_redo(undone, |_, _| {}).expect("redo");
+        assert_eq!(redone, after);
+    }
+
+    #[test]
+    fn undo_after_exiting_symbol_does_not_trap_session_inside_child_q0rg() {
+        let mut project = default_project();
+        let stage_id = project.meta.entry_q0rg_id;
+        let child_id = 2u16;
+        let mut child = project.q0rgs[0].clone();
+        child.q0rg_id = child_id;
+        child.name = "Child".to_string();
+        child.layers[0].layer_id = 10;
+        child.layers[0].placements.clear();
+        project.q0rgs.push(child);
+
+        let mut session = super::Session::for_project(&project);
+        // Simulate editing inside child_id, then exiting back to Stage.
+        session.current_q0rg_id = child_id;
+        session.current_layer_id = 10;
+        let child_pivot_state = session.history_pivot_state();
+
+        // Exit back to Stage (breadcrumb & edit_in_place are empty).
+        session.current_q0rg_id = stage_id;
+        session.current_layer_id = project.q0rgs[0].layers[0].layer_id;
+        session.breadcrumb.clear();
+        session.edit_in_place.clear();
+
+        // Restoring the child's history pivot state during Undo on Stage must keep Stage active!
+        session.restore_history_pivot(Some(child_pivot_state), &project);
+        assert_eq!(session.current_q0rg_id, stage_id);
+        assert!(session.breadcrumb.is_empty());
+        assert!(session.edit_in_place.is_empty());
     }
 }

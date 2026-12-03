@@ -24,6 +24,8 @@ pub enum ShortcutCommand {
     PasteInPlace,
     Duplicate,
     Delete,
+    /// Ctrl+A: everything in whatever is being worked on.
+    SelectAll,
     ConvertToSymbol,
     BreakApart,
     FlipHorizontal,
@@ -115,6 +117,7 @@ impl ShortcutCommand {
         Self::PasteInPlace,
         Self::Duplicate,
         Self::Delete,
+        Self::SelectAll,
         Self::ConvertToSymbol,
         Self::BreakApart,
         Self::FlipHorizontal,
@@ -181,6 +184,7 @@ impl ShortcutCommand {
             Self::PasteInPlace => "Paste in place",
             Self::Duplicate => "Duplicate selection",
             Self::Delete => "Delete selection",
+            Self::SelectAll => "Select all",
             Self::ConvertToSymbol => "Convert to symbol",
             Self::BreakApart => "Break apart",
             Self::FlipHorizontal => "flip horizontally",
@@ -253,6 +257,7 @@ impl ShortcutCommand {
                 ShortcutChord::key(K::Delete),
                 ShortcutChord::key(K::Backspace),
             ],
+            C::SelectAll => vec![ShortcutChord::cmd(K::A)],
             C::ConvertToSymbol => vec![ShortcutChord::cmd(K::G)],
             C::BreakApart => vec![ShortcutChord::cmd(K::B)],
             C::FlipHorizontal => vec![ShortcutChord::shift(K::H)],
@@ -335,8 +340,17 @@ pub enum ShortcutKey {
     Plus,
     Equals,
     Slash,
+    Backslash,
+    Pipe,
+    Questionmark,
     Comma,
     Period,
+    Semicolon,
+    Colon,
+    Quote,
+    OpenBracket,
+    CloseBracket,
+    Backtick,
     Num0,
     Num1,
     Num2,
@@ -409,8 +423,16 @@ impl ShortcutKey {
             Key::Plus => Self::Plus,
             Key::Equals => Self::Equals,
             Key::Slash => Self::Slash,
+            Key::Backslash => Self::Backslash,
+            Key::Pipe => Self::Pipe,
+            Key::Questionmark => Self::Questionmark,
             Key::Comma => Self::Comma,
             Key::Period => Self::Period,
+            Key::Semicolon => Self::Semicolon,
+            Key::Colon => Self::Colon,
+            Key::OpenBracket => Self::OpenBracket,
+            Key::CloseBracket => Self::CloseBracket,
+            Key::Backtick => Self::Backtick,
             Key::Num0 => Self::Num0,
             Key::Num1 => Self::Num1,
             Key::Num2 => Self::Num2,
@@ -463,8 +485,8 @@ impl ShortcutKey {
         })
     }
 
-    pub const fn to_egui(self) -> Key {
-        match self {
+    pub const fn to_egui(self) -> Option<Key> {
+        Some(match self {
             Self::ArrowDown => Key::ArrowDown,
             Self::ArrowLeft => Key::ArrowLeft,
             Self::ArrowRight => Key::ArrowRight,
@@ -484,8 +506,17 @@ impl ShortcutKey {
             Self::Plus => Key::Plus,
             Self::Equals => Key::Equals,
             Self::Slash => Key::Slash,
+            Self::Backslash => Key::Backslash,
+            Self::Pipe => Key::Pipe,
+            Self::Questionmark => Key::Questionmark,
             Self::Comma => Key::Comma,
             Self::Period => Key::Period,
+            Self::Semicolon => Key::Semicolon,
+            Self::Colon => Key::Colon,
+            Self::Quote => return None,
+            Self::OpenBracket => Key::OpenBracket,
+            Self::CloseBracket => Key::CloseBracket,
+            Self::Backtick => Key::Backtick,
             Self::Num0 => Key::Num0,
             Self::Num1 => Key::Num1,
             Self::Num2 => Key::Num2,
@@ -534,7 +565,7 @@ impl ShortcutKey {
             Self::F10 => Key::F10,
             Self::F11 => Key::F11,
             Self::F12 => Key::F12,
-        }
+        })
     }
 
     pub const fn label(self) -> &'static str {
@@ -558,8 +589,17 @@ impl ShortcutKey {
             Self::Plus => "+",
             Self::Equals => "=",
             Self::Slash => "/",
+            Self::Backslash => "\\",
+            Self::Pipe => "|",
+            Self::Questionmark => "?",
             Self::Comma => ",",
             Self::Period => ".",
+            Self::Semicolon => ";",
+            Self::Colon => ":",
+            Self::Quote => "'",
+            Self::OpenBracket => "[",
+            Self::CloseBracket => "]",
+            Self::Backtick => "`",
             Self::Num0 => "0",
             Self::Num1 => "1",
             Self::Num2 => "2",
@@ -683,6 +723,56 @@ impl ShortcutChord {
         })
     }
 
+    pub fn from_text(text: &str, modifiers: Modifiers) -> Option<Self> {
+        let command = modifiers.command || modifiers.ctrl || modifiers.mac_cmd;
+        let alt = modifiers.alt;
+        let (key, shift) = match text {
+            "'" => (ShortcutKey::Quote, false),
+            "\"" => (ShortcutKey::Quote, true),
+            "[" => (ShortcutKey::OpenBracket, false),
+            "{" => (ShortcutKey::OpenBracket, true),
+            "]" => (ShortcutKey::CloseBracket, false),
+            "}" => (ShortcutKey::CloseBracket, true),
+            ";" => (ShortcutKey::Semicolon, false),
+            ":" => (ShortcutKey::Colon, modifiers.shift),
+            "\\" => (ShortcutKey::Backslash, false),
+            "|" => (ShortcutKey::Pipe, modifiers.shift),
+            "`" => (ShortcutKey::Backtick, false),
+            "~" => (ShortcutKey::Backtick, true),
+            "?" => (ShortcutKey::Questionmark, modifiers.shift),
+            "<" => (ShortcutKey::Comma, true),
+            ">" => (ShortcutKey::Period, true),
+            _ => return None,
+        };
+        Some(Self {
+            key,
+            command,
+            shift,
+            alt,
+        })
+    }
+
+    fn text_fallback_str(self) -> Option<&'static str> {
+        match (self.shift, self.key) {
+            (false, ShortcutKey::Quote) => Some("'"),
+            (true, ShortcutKey::Quote) => Some("\""),
+            (false, ShortcutKey::OpenBracket) => Some("["),
+            (true, ShortcutKey::OpenBracket) => Some("{"),
+            (false, ShortcutKey::CloseBracket) => Some("]"),
+            (true, ShortcutKey::CloseBracket) => Some("}"),
+            (false, ShortcutKey::Semicolon) => Some(";"),
+            (true, ShortcutKey::Semicolon) | (_, ShortcutKey::Colon) => Some(":"),
+            (false, ShortcutKey::Backslash) => Some("\\"),
+            (true, ShortcutKey::Backslash) | (_, ShortcutKey::Pipe) => Some("|"),
+            (false, ShortcutKey::Backtick) => Some("`"),
+            (true, ShortcutKey::Backtick) => Some("~"),
+            (true, ShortcutKey::Slash) | (_, ShortcutKey::Questionmark) => Some("?"),
+            (true, ShortcutKey::Comma) => Some("<"),
+            (true, ShortcutKey::Period) => Some(">"),
+            _ => None,
+        }
+    }
+
     pub fn modifiers(self) -> Modifiers {
         let mut modifiers = if self.command {
             Modifiers::COMMAND
@@ -699,7 +789,38 @@ impl ShortcutChord {
     }
 
     pub fn matches(self, input: &mut egui::InputState) -> bool {
-        input.consume_key(self.modifiers(), self.key.to_egui())
+        let mods = self.modifiers();
+        if let Some(key) = self.key.to_egui() {
+            if input.consume_key(mods, key) {
+                return true;
+            }
+        }
+        if self.shift {
+            let shifted_alt_key = match self.key {
+                ShortcutKey::Semicolon => Some(Key::Colon),
+                ShortcutKey::Backslash => Some(Key::Pipe),
+                ShortcutKey::Slash => Some(Key::Questionmark),
+                _ => None,
+            };
+            if let Some(key) = shifted_alt_key {
+                if input.consume_key(mods, key) {
+                    return true;
+                }
+            }
+        }
+        if !self.command && !self.alt {
+            if let Some(expected) = self.text_fallback_str() {
+                if let Some(pos) = input
+                    .events
+                    .iter()
+                    .position(|event| matches!(event, egui::Event::Text(text) if text == expected))
+                {
+                    input.events.remove(pos);
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub fn display(self) -> String {
@@ -713,6 +834,13 @@ impl ShortcutChord {
         let shifted_label = match (self.shift, self.key) {
             (true, ShortcutKey::Comma) => Some("<"),
             (true, ShortcutKey::Period) => Some(">"),
+            (true, ShortcutKey::OpenBracket) => Some("{"),
+            (true, ShortcutKey::CloseBracket) => Some("}"),
+            (true, ShortcutKey::Semicolon) | (true, ShortcutKey::Colon) => Some(":"),
+            (true, ShortcutKey::Quote) => Some("\""),
+            (true, ShortcutKey::Backtick) => Some("~"),
+            (true, ShortcutKey::Backslash) | (true, ShortcutKey::Pipe) => Some("|"),
+            (true, ShortcutKey::Slash) | (true, ShortcutKey::Questionmark) => Some("?"),
             _ => None,
         };
         if self.shift && shifted_label.is_none() {
@@ -926,5 +1054,38 @@ mod tests {
             hotkeys.command_for(ShortcutChord::cmd(ShortcutKey::Y)),
             Some(ShortcutCommand::Copy)
         );
+    }
+
+    #[test]
+    fn punctuation_keys_brackets_semicolon_and_quote_roundtrip_and_match() {
+        for (egui_key, expected) in [
+            (Key::OpenBracket, ShortcutKey::OpenBracket),
+            (Key::CloseBracket, ShortcutKey::CloseBracket),
+            (Key::Semicolon, ShortcutKey::Semicolon),
+            (Key::Backslash, ShortcutKey::Backslash),
+            (Key::Backtick, ShortcutKey::Backtick),
+            (Key::Colon, ShortcutKey::Colon),
+            (Key::Pipe, ShortcutKey::Pipe),
+            (Key::Questionmark, ShortcutKey::Questionmark),
+        ] {
+            assert_eq!(ShortcutKey::from_egui(egui_key), Some(expected));
+            assert_eq!(expected.to_egui(), Some(egui_key));
+        }
+
+        // Single quote has no egui::Key variant in egui 0.27; it must capture and match via Text.
+        let quote_chord =
+            ShortcutChord::from_text("'", Modifiers::NONE).expect("quote chord from text");
+        assert_eq!(quote_chord, ShortcutChord::key(ShortcutKey::Quote));
+        assert_eq!(quote_chord.display(), "'");
+
+        let dquote_chord =
+            ShortcutChord::from_text("\"", Modifiers::SHIFT).expect("double quote chord");
+        assert_eq!(dquote_chord, ShortcutChord::shift(ShortcutKey::Quote));
+        assert_eq!(dquote_chord.display(), "\"");
+
+        let mut input = egui::InputState::default();
+        input.events.push(egui::Event::Text("'".to_string()));
+        assert!(quote_chord.matches(&mut input));
+        assert!(input.events.is_empty());
     }
 }

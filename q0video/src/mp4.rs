@@ -3,7 +3,7 @@
 
 #[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
-#[cfg(windows)]
+#[cfg(any(windows, all(unix, not(target_os = "android"))))]
 use std::path::Path;
 #[cfg(windows)]
 use std::ptr;
@@ -458,6 +458,239 @@ impl Drop for Mp4Encoder {
         if !self.finalized {
             // Sink Writer cleanup is handled by COM object release. We avoid
             // finalizing an explicitly cancelled or failed file.
+        }
+    }
+}
+
+/// H.264/MP4 encoder for Linux/Unix backed by `ffmpeg`. Video frames stream
+/// directly as raw NV12 over stdin; when timeline audio is enabled, PCM
+/// samples are buffered to a temporary file and muxed into AAC cleanly on
+/// `finish()` so dual pipes can never deadlock.
+#[cfg(all(unix, not(target_os = "android")))]
+pub struct Mp4Encoder {
+    child: Option<std::process::Child>,
+    stdin: Option<std::process::ChildStdin>,
+    spec: Mp4Spec,
+    output_path: std::path::PathBuf,
+    video_only_path: Option<std::path::PathBuf>,
+    audio: Option<(
+        Mp4AudioSpec,
+        std::path::PathBuf,
+        std::io::BufWriter<std::fs::File>,
+    )>,
+    finalized: bool,
+}
+
+#[cfg(all(unix, not(target_os = "android")))]
+impl Mp4Encoder {
+    pub fn create(path: &Path, spec: Mp4Spec) -> Result<Self, String> {
+        Self::create_with_audio(path, spec, None)
+    }
+
+    pub fn create_with_audio(
+        path: &Path,
+        spec: Mp4Spec,
+        audio: Option<Mp4AudioSpec>,
+    ) -> Result<Self, String> {
+        use std::process::{Command, Stdio};
+
+        spec.validate()?;
+        if let Some(audio_spec) = audio {
+            audio_spec.validate()?;
+        }
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let (video_target, video_only_path, audio_state) = if let Some(audio_spec) = audio {
+            let temp_video = std::env::temp_dir()
+                .join(format!("q0video-vid-{}-{nonce}.mp4", std::process::id()));
+            let temp_pcm = std::env::temp_dir()
+                .join(format!("q0video-aud-{}-{nonce}.pcm", std::process::id()));
+            let pcm_file = std::fs::File::create(&temp_pcm)
+                .map_err(|error| format!("create temporary mp4 audio buffer: {error}"))?;
+            (
+                temp_video.clone(),
+                Some(temp_video),
+                Some((audio_spec, temp_pcm, std::io::BufWriter::new(pcm_file))),
+            )
+        } else {
+            (path.to_path_buf(), None, None)
+        };
+
+        let size = format!("{}x{}", spec.width, spec.height);
+        let fps = spec.fps.to_string();
+        let bitrate = spec.bitrate.to_string();
+        let mut child = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "nv12",
+                "-s:v",
+                &size,
+                "-r",
+                &fps,
+                "-i",
+                "pipe:0",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-b:v",
+                &bitrate,
+                "-movflags",
+                "+faststart",
+            ])
+            .arg(&video_target)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    "MP4 export on Linux requires `ffmpeg` in PATH (install ffmpeg via your package manager)".to_string()
+                } else {
+                    format!("launch ffmpeg for mp4 export: {error}")
+                }
+            })?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "failed to open ffmpeg video stdin".to_string())?;
+        Ok(Self {
+            child: Some(child),
+            stdin: Some(stdin),
+            spec,
+            output_path: path.to_path_buf(),
+            video_only_path,
+            audio: audio_state,
+            finalized: false,
+        })
+    }
+
+    pub fn write_rgba_frame(&mut self, rgba: &[u8]) -> Result<(), String> {
+        let nv12 = rgba_to_nv12(rgba, self.spec.width, self.spec.height)?;
+        self.write_nv12_frame(&nv12)
+    }
+
+    pub fn write_nv12_frame(&mut self, nv12: &[u8]) -> Result<(), String> {
+        use std::io::Write as _;
+
+        let expected = (self.spec.width as usize)
+            .checked_mul(self.spec.height as usize)
+            .and_then(|pixels| pixels.checked_mul(3))
+            .map(|total| total / 2)
+            .ok_or_else(|| "nv12 frame size overflow".to_string())?;
+        if nv12.len() != expected {
+            return Err(format!(
+                "nv12 frame length mismatch: got {}, expected {expected}",
+                nv12.len()
+            ));
+        }
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| "mp4 encoder is already finalized".to_string())?;
+        stdin
+            .write_all(nv12)
+            .map_err(|error| format!("write video frame to ffmpeg: {error}"))
+    }
+
+    pub fn write_audio_pcm_i16(&mut self, samples: &[i16]) -> Result<(), String> {
+        use std::io::Write as _;
+
+        let Some((_, _, writer)) = self.audio.as_mut() else {
+            return Ok(());
+        };
+        let mut bytes = Vec::with_capacity(samples.len() * 2);
+        for &sample in samples {
+            bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        writer
+            .write_all(&bytes)
+            .map_err(|error| format!("write temporary mp4 audio pcm: {error}"))
+    }
+
+    pub fn finish(mut self) -> Result<(), String> {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        self.stdin.take();
+        if let Some(child) = self.child.take() {
+            let output = child
+                .wait_with_output()
+                .map_err(|error| format!("wait for ffmpeg mp4 encode: {error}"))?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Err(format!("ffmpeg mp4 encode failed: {}", stderr.trim()));
+            }
+        }
+        if let (Some(video_only), Some((audio_spec, pcm_path, mut writer))) =
+            (self.video_only_path.take(), self.audio.take())
+        {
+            writer
+                .flush()
+                .map_err(|error| format!("flush temporary mp4 audio: {error}"))?;
+            drop(writer);
+            let sample_rate = audio_spec.sample_rate.to_string();
+            let channels = audio_spec.channels.to_string();
+            let bitrate = audio_spec.bitrate.to_string();
+            let mux = Command::new("ffmpeg")
+                .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+                .arg(&video_only)
+                .args(["-f", "s16le", "-ar", &sample_rate, "-ac", &channels, "-i"])
+                .arg(&pcm_path)
+                .args([
+                    "-c:v",
+                    "copy",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    &bitrate,
+                    "-shortest",
+                    "-movflags",
+                    "+faststart",
+                ])
+                .arg(&self.output_path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .output();
+            let _ = std::fs::remove_file(&video_only);
+            let _ = std::fs::remove_file(&pcm_path);
+            let output = mux.map_err(|error| format!("mux mp4 audio with ffmpeg: {error}"))?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Err(format!("ffmpeg mp4 audio mux failed: {}", stderr.trim()));
+            }
+        }
+        self.finalized = true;
+        Ok(())
+    }
+}
+
+#[cfg(all(unix, not(target_os = "android")))]
+impl Drop for Mp4Encoder {
+    fn drop(&mut self) {
+        self.stdin.take();
+        if let Some(mut child) = self.child.take() {
+            if !self.finalized {
+                let _ = child.kill();
+            }
+            let _ = child.wait();
+        }
+        if let Some(video_only) = self.video_only_path.take() {
+            let _ = std::fs::remove_file(video_only);
+        }
+        if let Some((_, pcm_path, writer)) = self.audio.take() {
+            drop(writer);
+            let _ = std::fs::remove_file(pcm_path);
         }
     }
 }

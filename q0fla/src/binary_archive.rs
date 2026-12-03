@@ -410,9 +410,6 @@ impl Decoder<'_> {
         let version = self.reader.u8()?;
         self.context = format!("CPicFrame schema {version} tail");
         let span = self.reader.u16()?;
-        if span == 0 {
-            return None;
-        }
         self.reader.skip(if version > 2 { 2 } else { 1 })?;
         if version > 1 {
             self.reader.skip(2)?;

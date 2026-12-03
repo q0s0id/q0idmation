@@ -1,0 +1,14 @@
+[package]
+name = "q0runtime"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Standalone QIR runtime for apps built with Q0Build."
+
+[dependencies]
+eframe = "0.27"
+q0qir = { path = "../q0qir" }
+q0player = { path = "../q0player", default-features = false, features = ["qir-runtime"] }

@@ -80,6 +80,8 @@ pub struct PlayerApp {
     script_backdrop: Option<q0s_format::q0lang::runtime::Backdrop>,
     timeline_audio: Option<TimelineAudioPlayback>,
     observed_scene_generation: u64,
+    observed_audio_sync_generation: u64,
+    observed_audio_playing: bool,
     last_pointer_stage: Option<(f32, f32, bool)>,
     /// Touch screens: controls and system bars hidden, the movie alone.
     immersive: bool,
@@ -284,6 +286,8 @@ impl PlayerApp {
             script_backdrop: None,
             timeline_audio: None,
             observed_scene_generation: 0,
+            observed_audio_sync_generation: 0,
+            observed_audio_playing: false,
             last_pointer_stage: None,
             immersive: false,
             screen_kept_on: false,
@@ -476,8 +480,15 @@ impl PlayerApp {
     }
 
     fn sync_timeline_audio(&mut self) -> Result<(), String> {
-        let has_audio = self.player.as_ref().is_some_and(Player::has_audio_timeline);
-        if !has_audio {
+        let Some(player) = self.player.as_ref() else {
+            self.timeline_audio = None;
+            self.observed_audio_sync_generation = 0;
+            self.observed_audio_playing = false;
+            return Ok(());
+        };
+        self.observed_audio_sync_generation = player.audio_sync_generation();
+        self.observed_audio_playing = player.is_playing();
+        if !player.has_audio_timeline() {
             self.timeline_audio = None;
             return Ok(());
         }
@@ -491,9 +502,35 @@ impl PlayerApp {
             .sync(player)
     }
 
-    fn set_timeline_audio_playing(&self, playing: bool) {
+    fn set_timeline_audio_playing(&mut self, playing: bool) {
+        self.observed_audio_playing = playing;
         if let Some(audio) = self.timeline_audio.as_ref() {
             audio.set_playing(playing);
+        }
+    }
+
+    /// Keep the timeline audio sink in lockstep with script-driven jumps
+    /// (`gorun!`, `gostop!`, `rootrun!`, `rootstop!`) and pauses (`stop!`).
+    fn sync_audio_with_player(&mut self) {
+        let Some(player) = self.player.as_ref() else {
+            self.observed_audio_sync_generation = 0;
+            self.observed_audio_playing = false;
+            return;
+        };
+        let audio_gen = player.audio_sync_generation();
+        let playing = player.is_playing();
+        if audio_gen != self.observed_audio_sync_generation {
+            if let Err(error) = self.sync_timeline_audio() {
+                self.status = format!("audio warning: {error}");
+            }
+        } else if playing != self.observed_audio_playing {
+            if playing {
+                if let Err(error) = self.sync_timeline_audio() {
+                    self.status = format!("audio warning: {error}");
+                }
+            } else {
+                self.set_timeline_audio_playing(false);
+            }
         }
     }
 
@@ -667,6 +704,8 @@ impl PlayerApp {
         self.scrub = None;
         self.timeline_audio = None;
         self.observed_scene_generation = 0;
+        self.observed_audio_sync_generation = 0;
+        self.observed_audio_playing = false;
         self.last_pointer_stage = None;
         self.file_path = None;
         self.stats = None;
@@ -1263,15 +1302,35 @@ impl App for PlayerApp {
             .is_some_and(|p| p.is_playing() || p.has_live_effects());
         self.share_window(ctx);
         let steps = self.maybe_advance();
+        self.sync_audio_with_player();
         let keep_awake = was_playing || game_input_active;
         if keep_awake != self.screen_kept_on {
             self.screen_kept_on = keep_awake;
             super::platform::keep_screen_on(keep_awake);
         }
-        if was_playing || game_input_active {
-            // Interactive q0.input movies own a fixed-step runtime clock even
-            // while authored timeline transport is paused.
+        if game_input_active
+            || self
+                .player
+                .as_ref()
+                .is_some_and(crate::Player::has_live_effects)
+        {
+            // Interactive q0.input movies and live simulations need full
+            // display refresh responsiveness even between authored keyframes.
             ctx.request_repaint();
+        } else if was_playing {
+            // Pace authored movie playback to its own FPS instead of redrawing
+            // the exact same frame 4-8x on high-refresh monitors.
+            let wait = self
+                .player
+                .as_ref()
+                .and_then(crate::Player::time_until_next_frame)
+                .unwrap_or(Duration::ZERO)
+                .saturating_sub(Duration::from_millis(2));
+            if wait.is_zero() {
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(wait);
+            }
         }
 
         let show_chrome = self.chrome_shown();
@@ -1296,6 +1355,16 @@ impl App for PlayerApp {
         // pixels (when auto_resolution is on) and refreshes the texture
         // — done last so the central area's pixel size is already known.
         self.viewport(ctx);
+        self.sync_scene_resources_if_needed();
+        self.sync_audio_with_player();
+        let playing_after = self
+            .player
+            .as_ref()
+            .is_some_and(|p| p.is_playing() || p.has_live_effects());
+        if playing_after && !was_playing {
+            self.last_tick = Instant::now();
+            ctx.request_repaint();
+        }
         if transport_allowed && !transport_pinned {
             self.transport_bar(ctx, false);
         }
@@ -1881,6 +1950,9 @@ impl PlayerApp {
         }
         if inside && scroll != egui::Vec2::ZERO {
             player.dispatch_pointer_event("mouse.wheel", x, y, true, scroll.x, scroll.y);
+        }
+        if inside && player.is_hovering_clickable() {
+            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         self.last_pointer_stage = Some(now);
     }

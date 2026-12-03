@@ -2,17 +2,16 @@
 //!
 //! egui uses its own font registry rather than resolving family names through
 //! the operating system. This module:
-//!   1. Maintains a hardcoded list of well-known Windows fonts and their
-//!      typical filenames in `C:\Windows\Fonts\`.
+//!   1. Maintains a list of well-known Windows and Linux/Unix fonts and their
+//!      typical filenames in system and per-user font directories.
 //!   2. Reads the file from disk and registers it with egui under a
 //!      stable family name (`q0lang`), so the script editor can pick it
 //!      up via `FontId::new(size, FontFamily::Name("q0lang".into()))`.
 //!   3. Keeps egui's built-in monospace fonts as fallbacks, so missing
 //!      glyphs do not turn the editor text into boxes.
-//!
-//! q0s currently targets Windows. The loader still fails gracefully so
-//! non-Windows builds continue to compile.
 
+#[cfg(not(windows))]
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -22,48 +21,163 @@ use egui::{Context, FontData, FontDefinitions, FontFamily};
 /// the script editor will render with the user's chosen font.
 pub const Q0LANG_FAMILY: &str = "q0lang";
 
-/// Display name → typical Windows font filename (any of these), tried in
-/// order. Filenames vary by OS install (regular vs bold vs variant), so
-/// each entry is a best-effort hit list.
+/// Display name → typical font filenames (any of these), tried in order.
+/// Filenames vary by OS install (regular vs bold vs variant), so each entry
+/// is a best-effort hit list.
 pub fn known_fonts() -> &'static [(&'static str, &'static [&'static str])] {
     &[
         ("Impact", &["impact.ttf"]),
-        ("Arial", &["arial.ttf", "ariblk.ttf"]),
+        (
+            "Arial",
+            &[
+                "arial.ttf",
+                "ariblk.ttf",
+                "LiberationSans-Regular.ttf",
+                "DejaVuSans.ttf",
+            ],
+        ),
         ("Arial Black", &["ariblk.ttf"]),
-        ("Consolas", &["consola.ttf"]),
-        ("Courier New", &["cour.ttf", "couri.ttf"]),
+        (
+            "Consolas",
+            &[
+                "consola.ttf",
+                "DejaVuSansMono.ttf",
+                "LiberationMono-Regular.ttf",
+                "NotoSansMono-Regular.ttf",
+            ],
+        ),
+        (
+            "Courier New",
+            &[
+                "cour.ttf",
+                "couri.ttf",
+                "LiberationMono-Regular.ttf",
+                "DejaVuSansMono.ttf",
+            ],
+        ),
         ("Tahoma", &["tahoma.ttf"]),
-        ("Verdana", &["verdana.ttf"]),
+        ("Verdana", &["verdana.ttf", "DejaVuSans.ttf"]),
         ("Segoe UI", &["segoeui.ttf"]),
         ("Segoe UI Mono", &["segoeuib.ttf"]),
-        ("Times New Roman", &["times.ttf"]),
+        (
+            "Times New Roman",
+            &[
+                "times.ttf",
+                "LiberationSerif-Regular.ttf",
+                "DejaVuSerif.ttf",
+            ],
+        ),
         ("Comic Sans MS", &["comic.ttf"]),
         ("Trebuchet MS", &["trebuc.ttf"]),
         ("Georgia", &["georgia.ttf"]),
         ("Lucida Console", &["lucon.ttf"]),
         ("Cascadia Mono", &["CascadiaMono.ttf"]),
         ("Cascadia Code", &["CascadiaCode.ttf"]),
+        ("DejaVu Sans Mono", &["DejaVuSansMono.ttf"]),
+        ("Liberation Mono", &["LiberationMono-Regular.ttf"]),
+        ("Noto Sans Mono", &["NotoSansMono-Regular.ttf"]),
+        (
+            "Ubuntu Mono",
+            &["UbuntuMono-R.ttf", "UbuntuMono-Regular.ttf"],
+        ),
+        ("JetBrains Mono", &["JetBrainsMono-Regular.ttf"]),
+        ("Fira Code", &["FiraCode-Regular.ttf", "FiraCode-VF.ttf"]),
+        ("DejaVu Sans", &["DejaVuSans.ttf"]),
+        ("Liberation Sans", &["LiberationSans-Regular.ttf"]),
+        ("Noto Sans", &["NotoSans-Regular.ttf"]),
     ]
 }
 
-/// Search paths Windows uses for fonts. Per-user fonts (no admin install)
-/// land under `%LOCALAPPDATA%\Microsoft\Windows\Fonts\`.
+/// Search paths the current OS uses for installed fonts.
 fn font_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Ok(windir) = std::env::var("WINDIR") {
-        dirs.push(PathBuf::from(windir).join("Fonts"));
-    } else {
-        dirs.push(PathBuf::from(r"C:\Windows\Fonts"));
+    #[cfg(windows)]
+    {
+        if let Ok(windir) = std::env::var("WINDIR") {
+            dirs.push(PathBuf::from(windir).join("Fonts"));
+        } else {
+            dirs.push(PathBuf::from(r"C:\Windows\Fonts"));
+        }
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            dirs.push(
+                PathBuf::from(local)
+                    .join("Microsoft")
+                    .join("Windows")
+                    .join("Fonts"),
+            );
+        }
     }
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        dirs.push(
-            PathBuf::from(local)
-                .join("Microsoft")
-                .join("Windows")
-                .join("Fonts"),
-        );
+    #[cfg(not(windows))]
+    {
+        for dir in [
+            "/usr/share/fonts",
+            "/usr/local/share/fonts",
+            "/System/Library/Fonts",
+            "/Library/Fonts",
+        ] {
+            dirs.push(PathBuf::from(dir));
+        }
+        #[cfg(target_os = "android")]
+        for dir in ["/system/fonts", "/product/fonts", "/system_ext/fonts"] {
+            dirs.push(PathBuf::from(dir));
+        }
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            dirs.push(home.join(".local/share/fonts"));
+            dirs.push(home.join(".fonts"));
+            dirs.push(home.join("Library/Fonts"));
+        }
     }
     dirs
+}
+
+/// On Unix/Linux, fonts live in nested subdirectories like
+/// `/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf`. Index them once by
+/// lowercase filename so lookups and `available_fonts` stay fast.
+#[cfg(not(windows))]
+fn font_file_index() -> &'static HashMap<String, PathBuf> {
+    static INDEX: OnceLock<HashMap<String, PathBuf>> = OnceLock::new();
+    INDEX.get_or_init(|| {
+        let mut map = HashMap::new();
+        let mut stack = font_dirs();
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let Ok(kind) = entry.file_type() else {
+                    continue;
+                };
+                let path = entry.path();
+                if kind.is_dir() {
+                    stack.push(path);
+                } else if kind.is_file() || kind.is_symlink() {
+                    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                        map.entry(name.to_ascii_lowercase()).or_insert(path);
+                    }
+                }
+            }
+        }
+        map
+    })
+}
+
+fn resolve_font_file(filename: &str) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        for dir in font_dirs() {
+            let path = dir.join(filename);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        font_file_index()
+            .get(&filename.to_ascii_lowercase())
+            .cloned()
+    }
 }
 
 /// Try every typical filename of `display_name` against every search dir
@@ -75,10 +189,8 @@ pub fn load_font_bytes(display_name: &str) -> Option<Vec<u8>> {
         .find(|(name, _)| name.eq_ignore_ascii_case(display_name))
         .map(|(_, files)| *files)
         .unwrap_or(&[]);
-    let dirs = font_dirs();
     for filename in candidates {
-        for dir in &dirs {
-            let path = dir.join(filename);
+        if let Some(path) = resolve_font_file(filename) {
             if let Ok(bytes) = std::fs::read(&path) {
                 return Some(bytes);
             }
@@ -129,12 +241,19 @@ pub fn install(ctx: &Context, display_name: &str) -> bool {
 
 /// System fonts covering scripts egui's own fonts lack, file and face
 /// index: Chinese, Japanese and Korean names in imported FLA files, and
-/// symbols. Windows first, then Android's system fonts.
-const SCRIPT_FALLBACKS: [(&str, u32); 7] = [
+/// symbols. Windows first, then Linux, then Android's system fonts.
+const SCRIPT_FALLBACKS: [(&str, u32); 11] = [
     ("msyh.ttc", 0),
     ("YuGothR.ttc", 0),
     ("malgun.ttf", 0),
     ("seguisym.ttf", 0),
+    ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0),
+    ("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 0),
+    (
+        "/usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf",
+        0,
+    ),
+    ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0),
     ("/system/fonts/NotoSansCJK-Regular.ttc", 0),
     ("/system/fonts/NotoSansSymbols-Regular-Subsetted.ttf", 0),
     ("/system/fonts/DroidSansFallback.ttf", 0),
@@ -198,9 +317,8 @@ fn script_fallback_bytes(slot: usize) -> Option<&'static [u8]> {
             if path.is_absolute() {
                 FallbackFontBytes::load(path).ok()
             } else {
-                font_dirs()
-                    .iter()
-                    .find_map(|dir| FallbackFontBytes::load(&dir.join(path)).ok())
+                resolve_font_file(SCRIPT_FALLBACKS[slot].0)
+                    .and_then(|resolved| FallbackFontBytes::load(&resolved).ok())
             }
         })
         .as_ref()
@@ -230,10 +348,7 @@ pub fn add_script_fallbacks(defs: &mut FontDefinitions) {
 pub fn available_fonts(currently_selected: &str) -> Vec<String> {
     let mut out = Vec::new();
     for (display_name, files) in known_fonts() {
-        let dirs = font_dirs();
-        let found = files
-            .iter()
-            .any(|f| dirs.iter().any(|d| d.join(f).exists()));
+        let found = files.iter().any(|f| resolve_font_file(f).is_some());
         if found {
             out.push((*display_name).to_string());
         }

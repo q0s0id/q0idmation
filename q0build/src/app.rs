@@ -165,7 +165,7 @@ impl Q0Build {
             .unwrap_or_default();
         profile.manifest.app.name = stem.clone();
         profile.manifest.app.id = default_app_id(&stem, "");
-        if let Ok((project, _)) = inspect::load_project(path) {
+        if let Ok((project, _, _)) = inspect::load_project(path) {
             profile.manifest.window.width = u32::from(project.meta.stage_width).max(64);
             profile.manifest.window.height = u32::from(project.meta.stage_height).max(64);
             let color = project.meta.background_color;
@@ -204,7 +204,7 @@ impl Q0Build {
         self.movie_for = self.profile.movie.clone();
         self.movie = self.profile.movie.as_ref().map(|path| {
             inspect::load_project(path)
-                .map(|(project, bytes)| inspect::project_report(&project, bytes))
+                .map(|(project, bytes, format)| inspect::project_report(&project, bytes, format))
         });
     }
 
@@ -951,7 +951,7 @@ impl Q0Build {
             for (number, step) in [
                 "Choose the movie: its settings are kept beside it as a .q0build profile.",
                 "Name the app and set its window, runtime and save folder on the pages at the left.",
-                "Tick the targets: Windows, Linux and Android each need their q0player runtime.",
+                "Tick the targets: Windows, Linux and Android each need their QIR runtime.",
                 "Test run (F5) plays it as it will be; Build (Ctrl+B) writes and checks the apps.",
             ]
             .iter()
@@ -1325,8 +1325,8 @@ impl Q0Build {
             );
             style::row(
                 ui,
-                "Player keys",
-                "q0player's F9 (movie only) and F4 (performance log). Off for finished apps.",
+                "Diagnostic key (F4)",
+                "F4 copies frame timings and saves a log in the app's data folder. Off for finished apps.",
                 |ui| {
                     ui.checkbox(&mut behaviour.player_hotkeys, "");
                 },
@@ -1562,7 +1562,7 @@ impl Q0Build {
             });
         });
         style::group(ui, "Windows", |ui| {
-            style::row(ui, "Icon and file details", "Writes the icon, name, version and author into the exe, so Explorer and Task Manager show the app, not q0player.", |ui| {
+            style::row(ui, "Icon and file details", "Writes the icon, name, version and author into the exe for Explorer, the taskbar and Task Manager.", |ui| {
                 ui.checkbox(&mut self.profile.windows.file_info, "");
             });
         });
@@ -1597,7 +1597,7 @@ impl Q0Build {
             style::row(
                 ui,
                 "Leave out \"Open with\"",
-                "q0player answers for .q0s files; an app should not. Keep this on.",
+                "Removes file associations from the APK template so the app is not offered for .q0s files. Keep this on.",
                 |ui| {
                     ui.checkbox(&mut self.profile.android.drop_open_with, "");
                 },
@@ -1717,10 +1717,11 @@ impl Q0Build {
                 .clicked()
                 {
                     if let Some(path) = self.profile.movie.clone() {
-                        self.inspector = Some(
-                            inspect::load_project(&path)
-                                .map(|(project, bytes)| inspect::project_report(&project, bytes)),
-                        );
+                        self.inspector = Some(inspect::load_project(&path).map(
+                            |(project, bytes, format)| {
+                                inspect::project_report(&project, bytes, format)
+                            },
+                        ));
                     }
                 }
                 if style::button(ui, "Another file…", Tone::Plain, true).clicked() {
@@ -1728,10 +1729,11 @@ impl Q0Build {
                         .add_filter("q0s movie", &["q0s", "q1s"])
                         .pick_file()
                     {
-                        self.inspector = Some(
-                            inspect::load_project(&path)
-                                .map(|(project, bytes)| inspect::project_report(&project, bytes)),
-                        );
+                        self.inspector = Some(inspect::load_project(&path).map(
+                            |(project, bytes, format)| {
+                                inspect::project_report(&project, bytes, format)
+                            },
+                        ));
                     }
                 }
             });
@@ -1743,8 +1745,14 @@ impl Q0Build {
                         .num_columns(2)
                         .spacing(vec2(24.0, 4.0))
                         .show(ui, |ui| {
+                            let layers_text = if report.raster_layers > 0 {
+                                format!("{} ({} raster)", report.layers, report.raster_layers)
+                            } else {
+                                report.layers.to_string()
+                            };
                             for (label, value) in [
                                 ("Name", report.name.clone()),
+                                ("Format", report.format.clone()),
                                 ("File", builder::size(report.file_bytes)),
                                 (
                                     "Stage",
@@ -1755,7 +1763,7 @@ impl Q0Build {
                                 ),
                                 ("Scenes", report.scenes.join(", ")),
                                 ("Symbols", report.symbols.to_string()),
-                                ("Layers", report.layers.to_string()),
+                                ("Layers", layers_text),
                                 (
                                     "Longest timeline",
                                     format!("{} frames", report.longest_timeline),
@@ -1838,7 +1846,7 @@ impl Q0Build {
                     if let Some(path) = self.profile.movie.clone() {
                         self.scripts = Some(
                             inspect::load_project(&path)
-                                .map(|(project, _)| inspect::check_scripts(&project)),
+                                .map(|(project, _, _)| inspect::check_scripts(&project)),
                         );
                     }
                 }
@@ -1849,7 +1857,7 @@ impl Q0Build {
                     {
                         self.scripts = Some(
                             inspect::load_project(&path)
-                                .map(|(project, _)| inspect::check_scripts(&project)),
+                                .map(|(project, _, _)| inspect::check_scripts(&project)),
                         );
                     }
                 }
@@ -1959,7 +1967,14 @@ impl Q0Build {
                                                 manifest.window.start
                                             ),
                                         ),
-                                        ("Movie", builder::size(built.bundle.movie.len() as u64)),
+                                        (
+                                            "Movie",
+                                            format!(
+                                                "{} ({})",
+                                                builder::size(built.bundle.movie.len() as u64),
+                                                inspect::format_label(&built.bundle.movie)
+                                            ),
+                                        ),
                                         ("Whole file", builder::size(built.file_bytes)),
                                         ("Checksum", "matches".into()),
                                     ] {
@@ -1972,10 +1987,17 @@ impl Q0Build {
                             ui.horizontal(|ui| {
                                 if style::button(ui, "Save the movie…", Tone::Plain, true).clicked()
                                 {
+                                    let ext = if built.bundle.movie.starts_with(b"Q1S\0") {
+                                        "q1s"
+                                    } else if built.bundle.movie.starts_with(b"Q0V\0") {
+                                        "q0v"
+                                    } else {
+                                        "q0s"
+                                    };
                                     if let Some(out) = rfd::FileDialog::new()
-                                        .add_filter("q0s movie", &["q1s"])
+                                        .add_filter("q0s movie", &[ext])
                                         .set_file_name(format!(
-                                            "{}.q1s",
+                                            "{}.{ext}",
                                             q0qir::file_safe(&manifest.app.name)
                                         ))
                                         .save_file()

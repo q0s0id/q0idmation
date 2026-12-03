@@ -9,7 +9,7 @@ use egui::{
 use q0s_format::v2::{Asset, Placement, ProjectV2, Rgba, Target, Transform2D, Tween};
 
 use crate::app::{Action, EditorApp, LibrarySelection, LibrarySource, ProjectLibrarySummary};
-use crate::render::{active_placements_at, placement_bbox, q0rg_frame_bbox, StageView};
+use crate::render::{active_placements_at, placement_bbox, StageView};
 use crate::state::{LibraryDragPayload, LibraryItem, LibraryRename, Selection};
 use crate::ui::FitToScreen;
 
@@ -55,6 +55,7 @@ impl LibraryIcon {
             }
             Asset::Rig(_) => Self::Symbol,
             Asset::Model(_) => Self::Model,
+            Asset::Raster(_) => Self::Bitmap,
         }
     }
 }
@@ -94,6 +95,7 @@ struct FolderDrag {
     path: String,
 }
 
+#[derive(Debug)]
 enum TreeRow {
     Folder {
         tab_id: u64,
@@ -109,6 +111,7 @@ enum TreeRow {
 
 /// The Graphics folder of one library (`owner` None) or a timeline's
 /// graphics folder inside it.
+#[derive(Debug)]
 struct GraphicsFolderRow {
     tab_id: u64,
     owner: Option<u16>,
@@ -470,6 +473,8 @@ fn folder_drop(app: &mut EditorApp, response: &Response, tab_id: u64, destinatio
 pub(crate) struct LibraryCache {
     key: u64,
     rows: Arc<Vec<LibraryRow>>,
+    tree_key: u64,
+    tree_rows: Arc<Vec<TreeRow>>,
     item_keys: HashSet<(u64, LibraryKey)>,
     audio_only_items: HashSet<(u64, LibraryKey)>,
     #[allow(clippy::type_complexity)]
@@ -491,6 +496,62 @@ struct LibraryPreviewBackgroundKey {
     item: LibraryKey,
     frame: u16,
     library_revision: u64,
+    /// The backgrounds allowed when it was picked.
+    shown: u8,
+}
+
+impl LibraryCache {
+    /// Drop cached preview bounds only when the currently previewed q0rg
+    /// actually contains one of the edited q0rgs. Moving or styling unrelated
+    /// objects on stage must not force a heavy selected library item to
+    /// recompute its bounds every frame.
+    pub(crate) fn invalidate_preview_bounds_for_q0rgs(
+        &mut self,
+        project: &ProjectV2,
+        tab_id: u64,
+        edited_q0rgs: &[u16],
+    ) {
+        let Some((key, _)) = self.preview_bounds else {
+            return;
+        };
+        if key.tab_id != tab_id {
+            return;
+        }
+        if let LibraryKey::Q0rg(preview_q0rg_id) = key.item {
+            if crate::render::q0rg_reaches_any_q0rg(project, preview_q0rg_id, edited_q0rgs) {
+                self.preview_bounds = None;
+            }
+        }
+    }
+
+    /// Update the collapsed `Graphics` folder drawing count in-place after a
+    /// raw brush/eraser edit so the Library panel does not rescan and re-sort
+    /// thousands of rows on every stroke. Returns `false` if the `Graphics`
+    /// folder appeared or emptied and needs a full `library_revision` rebuild.
+    pub(crate) fn adjust_collapsed_graphics_count(&mut self, tab_id: u64, delta: isize) -> bool {
+        if self.key == u64::MAX || self.tree_key == u64::MAX {
+            return true;
+        }
+        if delta == 0 {
+            return true;
+        }
+        let Some(tree_rows) = Arc::get_mut(&mut self.tree_rows) else {
+            return false;
+        };
+        for row in tree_rows.iter_mut().rev() {
+            if let TreeRow::Graphics(folder) = row {
+                if folder.tab_id == tab_id && folder.owner.is_none() {
+                    let next = folder.count as isize + delta;
+                    if next > 0 {
+                        folder.count = next as usize;
+                        return true;
+                    }
+                    return false;
+                }
+            }
+        }
+        false
+    }
 }
 
 impl Default for LibraryCache {
@@ -498,12 +559,33 @@ impl Default for LibraryCache {
         Self {
             key: u64::MAX,
             rows: Arc::new(Vec::new()),
+            tree_key: u64::MAX,
+            tree_rows: Arc::new(Vec::new()),
             item_keys: HashSet::new(),
             audio_only_items: HashSet::new(),
             preview_bounds: None,
             preview_backgrounds: HashMap::new(),
         }
     }
+}
+
+fn library_tree_cache_key(app: &EditorApp, rows_key: u64) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    rows_key.hash(&mut hasher);
+    (!app.library_search.trim().is_empty()).hash(&mut hasher);
+    let mut collapsed: Vec<&(u64, String)> = app.library_collapsed_folders.iter().collect();
+    collapsed.sort_unstable();
+    collapsed.len().hash(&mut hasher);
+    for entry in collapsed {
+        entry.hash(&mut hasher);
+    }
+    let mut open_graphics: Vec<&(u64, Option<u16>)> = app.library_open_graphics.iter().collect();
+    open_graphics.sort_unstable();
+    open_graphics.len().hash(&mut hasher);
+    for entry in open_graphics {
+        entry.hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 #[cfg(test)]
@@ -538,6 +620,10 @@ fn hash_library_project(project: &ProjectV2, hasher: &mut impl Hasher) {
         id.hash(hasher);
         project.asset_names.get(&id).hash(hasher);
         match asset {
+            Asset::Raster(raster) => {
+                7_u8.hash(hasher);
+                raster.tiles.len().hash(hasher);
+            }
             Asset::Bitmap(bitmap) => {
                 0_u8.hash(hasher);
                 bitmap.width.hash(hasher);
@@ -580,6 +666,7 @@ fn library_rows_cache_key(
     app.library_search.hash(&mut hasher);
     app.library_sort_ascending.hash(&mut hasher);
     app.library_sort_by_uses.hash(&mut hasher);
+    let searching = !app.library_search.trim().is_empty();
     for library in libraries {
         if matches!(source, LibrarySource::Project(tab_id) if tab_id != library.tab_id) {
             continue;
@@ -590,6 +677,13 @@ fn library_rows_cache_key(
             continue;
         };
         revision.hash(&mut hasher);
+        let graphics_visible =
+            searching || app.library_open_graphics.contains(&(library.tab_id, None));
+        graphics_visible.hash(&mut hasher);
+        if graphics_visible {
+            app.project_raw_graphics_revision_for_tab(library.tab_id)
+                .hash(&mut hasher);
+        }
     }
     hasher.finish()
 }
@@ -827,20 +921,18 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
             });
         }
         if app.library_sort_by_uses {
-            rows.sort_by(|left, right| {
-                left.folder
-                    .as_deref()
-                    .unwrap_or("")
-                    .to_lowercase()
-                    .cmp(&right.folder.as_deref().unwrap_or("").to_lowercase())
-                    .then_with(|| {
-                        if app.library_sort_ascending {
-                            left.uses.cmp(&right.uses)
-                        } else {
-                            right.uses.cmp(&left.uses)
-                        }
-                    })
-                    .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
+            let ascending = app.library_sort_ascending;
+            rows.sort_by_cached_key(|row| {
+                let uses_key = if ascending {
+                    row.uses
+                } else {
+                    usize::MAX - row.uses
+                };
+                (
+                    row.folder.as_deref().unwrap_or("").to_lowercase(),
+                    uses_key,
+                    row.name.to_lowercase(),
+                )
             });
         } else {
             rows.sort_by_cached_key(|row| {
@@ -862,6 +954,8 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
             .collect();
         app.library_cache = LibraryCache {
             key: cache_key,
+            tree_key: u64::MAX,
+            tree_rows: Arc::new(Vec::new()),
             item_keys,
             audio_only_items,
             preview_bounds: None,
@@ -871,14 +965,16 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
     }
     let all_rows = Arc::clone(&app.library_cache.rows);
     let rows = all_rows;
-    let tree_rows = library_tree(app, &rows, source);
+    let tree_key = library_tree_cache_key(app, cache_key);
+    if app.library_cache.tree_key != tree_key {
+        app.library_cache.tree_rows = Arc::new(library_tree(app, &rows, source));
+        app.library_cache.tree_key = tree_key;
+    }
+    let tree_rows = Arc::clone(&app.library_cache.tree_rows);
     app.library_multi_selection.retain(|selection| {
-        rows.iter()
-            .any(|row| row.tab_id == selection.tab_id && row.key == key_for_item(selection.item))
-            && app
-                .library_cache
-                .item_keys
-                .contains(&(selection.tab_id, key_for_item(selection.item)))
+        app.library_cache
+            .item_keys
+            .contains(&(selection.tab_id, key_for_item(selection.item)))
     });
     if app
         .library_selection
@@ -888,21 +984,19 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
     }
 
     draw_preview(app, ui, app.library_selection);
+    preview_grip(app, ui);
 
     let needle = app.library_search.trim().to_lowercase();
 
-    let selected_active_item = app
+    let selected_single = app
         .library_selection
-        .filter(|selection| {
-            Some(selection.tab_id) == active_tab && app.library_multi_selection.len() <= 1
-        })
-        .map(|selection| selection.item);
-    let selected_audio_only = app.library_selection.is_some_and(|selection| {
+        .filter(|_| app.library_multi_selection.len() <= 1);
+    let selected_audio_only = selected_single.is_some_and(|selection| {
         app.library_cache
             .audio_only_items
             .contains(&(selection.tab_id, key_for_item(selection.item)))
     });
-    let mut place_selected: Option<LibraryItem> = None;
+    let mut place_selected: Option<(LibrarySelection, bool)> = None;
     let mut enter_selected = None;
     let mut rename_selected = None;
     let mut delete_selected = None;
@@ -914,41 +1008,66 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                 .color(app.settings.theme.text_dim.to_color32()),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if app.library_multi_selection.len() > 1 {
-                    if ui
-                        .button(format!("Delete {} selected", app.library_multi_selection.len()))
-                        .clicked()
-                    {
-                        delete_multi_selected = true;
-                    }
-                } else if let Some(item) = selected_active_item {
-                    let can_place = !matches!(item, LibraryItem::Q0rg(id) if id == app.session.current_q0rg_id)
-                    && !selected_audio_only;
+            if app.library_multi_selection.len() > 1 {
                 if ui
-                    .add_enabled(can_place, egui::Button::new("Place").small())
+                    .button(format!(
+                        "Delete {} selected",
+                        app.library_multi_selection.len()
+                    ))
                     .clicked()
                 {
-                    place_selected = Some(item);
+                    delete_multi_selected = true;
                 }
-                if icon_button_enabled(ui, can_rename_item(app, item), Icon::Rename, "Rename library item (F2)").clicked()
-                {
-                    rename_selected = Some(item);
-                }
-                let can_delete = !matches!(
-                    item,
-                    LibraryItem::Q0rg(id) if id == app.state.project.meta.entry_q0rg_id
-                );
-                if icon_button_enabled(ui, can_delete, Icon::Delete, "Delete library item")
+            } else if let Some(selection) = selected_single {
+                let item = selection.item;
+                let is_active_tab = Some(selection.tab_id) == active_tab;
+                let is_current_q0rg = is_active_tab
+                    && matches!(item, LibraryItem::Q0rg(id) if id == app.session.current_q0rg_id);
+                let can_place = !is_current_q0rg;
+                let place_label = if selected_audio_only {
+                    "Place on timeline"
+                } else {
+                    "Place"
+                };
+                let place_hint = if selected_audio_only {
+                    "Place sound on the active layer at the current frame"
+                } else {
+                    "Place in the centre of the stage"
+                };
+                if ui
+                    .add_enabled(can_place, egui::Button::new(place_label).small())
+                    .on_hover_text(place_hint)
                     .clicked()
                 {
-                    delete_selected = Some(item);
+                    place_selected = Some((selection, selected_audio_only));
                 }
-                if let LibraryItem::Q0rg(id) = item {
-                    if ui
-                        .add_enabled(can_place, egui::Button::new("Edit").small())
+                if is_active_tab {
+                    if icon_button_enabled(
+                        ui,
+                        can_rename_item(app, item),
+                        Icon::Rename,
+                        "Rename library item (F2)",
+                    )
+                    .clicked()
+                    {
+                        rename_selected = Some(item);
+                    }
+                    let can_delete = !matches!(
+                        item,
+                        LibraryItem::Q0rg(id) if id == app.state.project.meta.entry_q0rg_id
+                    );
+                    if icon_button_enabled(ui, can_delete, Icon::Delete, "Delete library item")
                         .clicked()
                     {
-                        enter_selected = Some(id);
+                        delete_selected = Some(item);
+                    }
+                    if let LibraryItem::Q0rg(id) = item {
+                        if ui
+                            .add_enabled(can_place, egui::Button::new("Edit").small())
+                            .clicked()
+                        {
+                            enter_selected = Some(id);
+                        }
                     }
                 }
             }
@@ -1066,8 +1185,12 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                         ui.visuals().text_color(),
                         0.035,
                     );
+                    // Stripes follow each row's place in the whole list, not
+                    // its place among the rows in view, so they hold still
+                    // as the list scrolls.
                     egui::Grid::new("library_items")
                         .striped(true)
+                        .start_row(visible_rows.start)
                         .num_columns(columns)
                         .min_col_width(28.0)
                         .spacing([8.0, 2.0])
@@ -1284,20 +1407,50 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                                 ));
                                 if row_is_active {
                                     response.clone().context_menu(|ui| {
+                                        let is_current_q0rg = matches!(
+                                            payload,
+                                            LibraryItem::Q0rg(id) if id == app.session.current_q0rg_id
+                                        );
+                                        if !is_current_q0rg {
+                                            let label = if audio_only {
+                                                "Place on timeline"
+                                            } else {
+                                                "Place on stage"
+                                            };
+                                            if ui.button(label).clicked() {
+                                                place_selected = Some((row_selection, audio_only));
+                                                ui.close_menu();
+                                            }
+                                        }
                                         if can_rename_item(app, payload)
                                             && ui.button("Rename").clicked()
                                         {
                                             rename = Some(payload);
                                             ui.close_menu();
                                         }
-                                        let can_delete = !matches!(
-                                            payload,
-                                            LibraryItem::Q0rg(id)
-                                                if id == app.state.project.meta.entry_q0rg_id
-                                        );
-                                        if can_delete && ui.button("Delete").clicked() {
-                                            delete = Some(payload);
-                                            ui.close_menu();
+                                        if is_selected
+                                            && app.library_multi_selection.len() > 1
+                                        {
+                                            if ui
+                                                .button(format!(
+                                                    "Delete {} selected",
+                                                    app.library_multi_selection.len()
+                                                ))
+                                                .clicked()
+                                            {
+                                                delete_multi_selected = true;
+                                                ui.close_menu();
+                                            }
+                                        } else {
+                                            let can_delete = !matches!(
+                                                payload,
+                                                LibraryItem::Q0rg(id)
+                                                    if id == app.state.project.meta.entry_q0rg_id
+                                            );
+                                            if can_delete && ui.button("Delete").clicked() {
+                                                delete = Some(payload);
+                                                ui.close_menu();
+                                            }
                                         }
                                         ui.menu_button("Move to folder", |ui| {
                                             if ui.button("Unfoldered").clicked() {
@@ -1341,6 +1494,9 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                                         LibraryKey::Q0rg(id) => enter = Some((row.tab_id, id)),
                                         LibraryKey::Asset(id) if row.icon == LibraryIcon::Model => {
                                             app.queue(crate::app::Action::EditModel(id));
+                                        }
+                                        LibraryKey::Asset(_) if audio_only => {
+                                            place_selected = Some((row_selection, true));
                                         }
                                         LibraryKey::Asset(_) => {}
                                     }
@@ -1459,12 +1615,43 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
             app.session.selection = Selection::None;
         }
     }
-    if let Some(item) = place_selected {
-        let center = q0s_format::v2::Vec2::new(
-            app.state.project.meta.stage_width as f32 * 0.5,
-            app.state.project.meta.stage_height as f32 * 0.5,
-        );
-        app.queue(Action::PlaceLibraryItemAt(item, center));
+    if let Some((selection, is_audio)) = place_selected {
+        let payload = LibraryDragPayload {
+            source_tab_id: selection.tab_id,
+            item: selection.item,
+        };
+        if is_audio {
+            let max_frame = app
+                .state
+                .project
+                .q0rgs
+                .iter()
+                .find(|q| q.q0rg_id == app.session.current_q0rg_id)
+                .map(|q| q.frame_count.saturating_sub(1))
+                .unwrap_or(0);
+            let frame = app.session.timeline_frame().min(max_frame);
+            app.queue(Action::PlaceLibraryDragOnTimeline(
+                payload,
+                app.session.current_layer_id,
+                frame,
+            ));
+            if crate::touch::ENABLED {
+                app.touch.on_audio_placed();
+            }
+        } else {
+            let center = q0s_format::v2::Vec2::new(
+                app.state.project.meta.stage_width as f32 * 0.5,
+                app.state.project.meta.stage_height as f32 * 0.5,
+            );
+            if Some(selection.tab_id) == active_tab {
+                app.queue(Action::PlaceLibraryItemAt(selection.item, center));
+            } else {
+                app.queue(Action::PlaceLibraryDragAt(payload, center));
+            }
+            if crate::touch::ENABLED {
+                app.touch.on_stage_item_placed();
+            }
+        }
     }
     if let Some((tab_id, id)) = enter {
         if Some(tab_id) != active_tab {
@@ -2169,6 +2356,15 @@ fn collect_rows_for_project(
         };
         let uses = asset_uses.get(&id).copied().unwrap_or(0);
         let (name, kind, detail) = match asset {
+            Asset::Raster(raster) => (
+                project
+                    .asset_names
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| format!("Raster {id}")),
+                "raster",
+                format!("{} tiles", raster.tiles.len()),
+            ),
             Asset::Bitmap(bitmap) => (
                 format!("Bitmap {id}"),
                 "bitmap",
@@ -2282,8 +2478,65 @@ fn collect_rows_for_project(
     rows
 }
 
+/// The bar under the preview: drag it to make the preview taller or
+/// shorter, double-click for the usual height.
+fn preview_grip(app: &mut EditorApp, ui: &mut Ui) {
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), 8.0), Sense::click_and_drag());
+    let response = response
+        .on_hover_cursor(egui::CursorIcon::ResizeVertical)
+        .on_hover_text("Drag to resize the preview; double-click for the usual size");
+    if response.dragged() {
+        app.settings.library_preview_height = (app.settings.library_preview_height
+            + response.drag_delta().y)
+            .clamp(PREVIEW_HEIGHTS.0, PREVIEW_HEIGHTS.1);
+    }
+    if response.double_clicked() {
+        app.settings.library_preview_height = crate::settings::default_library_preview_height();
+    }
+    if response.drag_stopped() || response.double_clicked() {
+        app.settings.save();
+    }
+    let lit = ui.ctx().animate_bool_with_time(
+        response.id,
+        response.hovered() || response.dragged(),
+        0.12,
+    );
+    let theme = &app.settings.theme;
+    let color = crate::ui::blend(theme.text_dim.to_color32(), theme.accent.to_color32(), lit);
+    ui.painter().rect_filled(
+        Rect::from_center_size(rect.center(), vec2(28.0 + 10.0 * lit, 3.0)),
+        1.5,
+        color.gamma_multiply(0.55 + 0.45 * lit),
+    );
+}
+
+/// How short and how tall the preview may be dragged.
+const PREVIEW_HEIGHTS: (f32, f32) = (48.0, 640.0);
+
+thread_local! {
+    /// The preview backgrounds allowed, as `PreviewBackgrounds::mask`, set
+    /// as each frame begins.
+    static SHOWN_BACKGROUNDS: std::cell::Cell<u8> = const { std::cell::Cell::new(0b111) };
+}
+
+/// Takes this frame's allowed preview backgrounds from the settings.
+pub(crate) fn set_shown_backgrounds(backgrounds: crate::settings::PreviewBackgrounds) {
+    SHOWN_BACKGROUNDS.with(|shown| shown.set(backgrounds.mask()));
+}
+
+fn shown_backgrounds() -> u8 {
+    SHOWN_BACKGROUNDS.with(std::cell::Cell::get)
+}
+
 fn draw_preview(app: &mut EditorApp, ui: &mut Ui, selection: Option<LibrarySelection>) {
-    let height = (ui.clip_rect().bottom() - ui.cursor().top() - 145.0).clamp(64.0, 142.0);
+    // As tall as asked, but always leaving the list some room under it.
+    let room = (ui.clip_rect().bottom() - ui.cursor().top() - 145.0).max(PREVIEW_HEIGHTS.0);
+    let height = app
+        .settings
+        .library_preview_height
+        .clamp(PREVIEW_HEIGHTS.0, PREVIEW_HEIGHTS.1)
+        .min(room);
     let (rect, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::drag());
     let border = app.settings.theme.stroke_dark.to_color32();
@@ -2336,7 +2589,9 @@ fn draw_preview(app: &mut EditorApp, ui: &mut Ui, selection: Option<LibrarySelec
         tab_id: selection.tab_id,
         item: key,
         frame,
-        project_revision: app.project_revision_for_tab(selection.tab_id).unwrap_or(0),
+        project_revision: app
+            .project_render_revision_for_tab(selection.tab_id)
+            .unwrap_or(0),
     };
     let cached_bounds = app
         .library_cache
@@ -2350,6 +2605,7 @@ fn draw_preview(app: &mut EditorApp, ui: &mut Ui, selection: Option<LibrarySelec
         library_revision: app
             .project_library_revision_for_tab(selection.tab_id)
             .unwrap_or(0),
+        shown: shown_backgrounds(),
     };
     let cached_background = app
         .library_cache
@@ -2448,7 +2704,13 @@ fn draw_preview(app: &mut EditorApp, ui: &mut Ui, selection: Option<LibrarySelec
                 }
             }
             let bbox = cached_bounds.unwrap_or_else(|| match key {
-                LibraryKey::Q0rg(id) => q0rg_frame_bbox(project, id, frame),
+                LibraryKey::Q0rg(id) => crate::render::q0rg_frame_bbox_cached(
+                    project,
+                    textures,
+                    (selection.tab_id, render_revision),
+                    id,
+                    frame,
+                ),
                 LibraryKey::Asset(id) => placement_bbox(
                     project,
                     &Placement {
@@ -2522,6 +2784,17 @@ enum PreviewBackground {
     Checker,
 }
 
+impl PreviewBackground {
+    /// Its bit in `PreviewBackgrounds::mask`.
+    fn bit(self) -> u8 {
+        match self {
+            Self::Light => 1,
+            Self::Dark => 2,
+            Self::Checker => 4,
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 struct PreviewColorStats {
     visible_weight: f32,
@@ -2555,6 +2828,34 @@ impl PreviewColorStats {
         }
     }
 
+    /// The best background among those `shown` allows. A light background
+    /// ruled out gives way to the checkerboard and then dark (it was picked
+    /// for dark art), and the other way round; a checkerboard ruled out
+    /// gives way to whichever plain one suits the art's average.
+    fn background_within(self, shown: u8) -> PreviewBackground {
+        let wanted = self.background();
+        if shown & wanted.bit() != 0 {
+            return wanted;
+        }
+        let average = if self.visible_weight > f32::EPSILON {
+            self.luminance_sum / self.visible_weight
+        } else {
+            0.5
+        };
+        let order = match wanted {
+            PreviewBackground::Light => [PreviewBackground::Checker, PreviewBackground::Dark],
+            PreviewBackground::Dark => [PreviewBackground::Checker, PreviewBackground::Light],
+            PreviewBackground::Checker if average >= 0.5 => {
+                [PreviewBackground::Dark, PreviewBackground::Light]
+            }
+            PreviewBackground::Checker => [PreviewBackground::Light, PreviewBackground::Dark],
+        };
+        order
+            .into_iter()
+            .find(|background| shown & background.bit() != 0)
+            .unwrap_or(wanted)
+    }
+
     fn background(self) -> PreviewBackground {
         if self.visible_weight <= f32::EPSILON {
             return PreviewBackground::Checker;
@@ -2585,7 +2886,7 @@ fn preview_background_for_key(
         LibraryKey::Asset(id) => collect_asset_color_stats(project, id, &mut stats),
         LibraryKey::Q0rg(id) => collect_q0rg_color_stats(project, id, frame, 0, &mut stats),
     }
-    stats.background()
+    stats.background_within(shown_backgrounds())
 }
 
 fn preview_label_for_key(project: &ProjectV2, key: LibraryKey) -> String {
@@ -2607,6 +2908,11 @@ fn preview_label_for_key(project: &ProjectV2, key: LibraryKey) -> String {
                     .cloned()
                     .unwrap_or_else(|| "Vector asset".to_string()),
                 Asset::Bitmap(_) => "Bitmap asset".to_string(),
+                Asset::Raster(_) => project
+                    .asset_names
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| "Raster drawing".to_string()),
                 Asset::Q0v(_) => project
                     .asset_names
                     .get(&id)
@@ -2717,6 +3023,24 @@ fn collect_asset_color_stats(project: &ProjectV2, asset_id: u16, stats: &mut Pre
                 stats.add(material.color, 1.0);
             }
         }
+        Asset::Raster(raster) => {
+            let stride = (raster.tiles.len() / 64).max(1);
+            for tile in raster.tiles.values().step_by(stride) {
+                for pixel in tile.pixels().as_chunks::<4>().0.iter().step_by(97) {
+                    let mut straight = [pixel[0], pixel[1], pixel[2], pixel[3]];
+                    q0s_format::pixels::unpremultiply(&mut straight);
+                    stats.add(
+                        Rgba {
+                            r: straight[0],
+                            g: straight[1],
+                            b: straight[2],
+                            a: straight[3],
+                        },
+                        1.0,
+                    );
+                }
+            }
+        }
         Asset::Rig(_) => {}
     }
 }
@@ -2764,6 +3088,8 @@ fn draw_preview_background(
 pub(crate) struct LibraryFramePreview {
     bounds: Option<(f32, f32, f32, f32)>,
     background: PreviewBackground,
+    /// The backgrounds allowed when it was picked.
+    shown: u8,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2802,7 +3128,15 @@ pub(crate) fn draw_cached_q0rg_frame_preview(
             .as_ref()
             .is_some_and(|(_, start)| start.elapsed() >= std::time::Duration::from_millis(4))
     {
-        draw_preview_background(painter, rect, PreviewBackground::Checker, light, dark);
+        let waiting = [
+            PreviewBackground::Checker,
+            PreviewBackground::Light,
+            PreviewBackground::Dark,
+        ]
+        .into_iter()
+        .find(|background| shown_backgrounds() & background.bit() != 0)
+        .unwrap_or(PreviewBackground::Checker);
+        draw_preview_background(painter, rect, waiting, light, dark);
         ctx.request_repaint();
         return;
     }
@@ -2812,13 +3146,29 @@ pub(crate) fn draw_cached_q0rg_frame_preview(
     {
         textures.library_frame_previews.clear();
     }
-    let preview = *textures
+    let shown = shown_backgrounds();
+    if !textures.library_frame_previews.contains_key(&key) {
+        let bounds =
+            crate::render::q0rg_frame_bbox_cached(project, textures, revision, q0rg_id, frame);
+        let background = preview_background_for_key(project, LibraryKey::Q0rg(q0rg_id), frame);
+        textures.library_frame_previews.insert(
+            key,
+            LibraryFramePreview {
+                bounds,
+                background,
+                shown,
+            },
+        );
+    }
+    let entry = textures
         .library_frame_previews
-        .entry(key)
-        .or_insert_with(|| LibraryFramePreview {
-            bounds: q0rg_frame_bbox(project, q0rg_id, frame),
-            background: preview_background_for_key(project, LibraryKey::Q0rg(q0rg_id), frame),
-        });
+        .get_mut(&key)
+        .expect("library frame preview inserted");
+    if entry.shown != shown {
+        entry.background = preview_background_for_key(project, LibraryKey::Q0rg(q0rg_id), frame);
+        entry.shown = shown;
+    }
+    let preview = *entry;
     draw_preview_background(painter, rect, preview.background, light, dark);
     if let Some(bounds) = preview.bounds {
         crate::render::render_stage_with_revision(
@@ -3122,6 +3472,16 @@ mod tests {
             1.0,
         );
         assert_eq!(transparent.background(), PreviewBackground::Checker);
+        // Without the checkerboard it takes a plain one; with only one
+        // allowed it takes that one.
+        assert_ne!(
+            transparent.background_within(0b011),
+            PreviewBackground::Checker
+        );
+        assert_eq!(
+            transparent.background_within(0b010),
+            PreviewBackground::Dark
+        );
     }
 
     #[test]
@@ -3219,5 +3579,107 @@ mod tests {
                 "Asset(2) at 2"
             ]
         );
+    }
+
+    #[test]
+    fn audio_item_can_be_placed_onto_timeline_from_library_button() {
+        let ctx = egui::Context::default();
+        let mut app = EditorApp::default();
+        app.handle(
+            &ctx,
+            Action::CreateProject(crate::app::NewProjectSpec::default()),
+        );
+        let tab = app.active_project_tab_id().expect("a project tab");
+        app.state.project.q0rgs[0].frame_count = 30;
+        let samples = vec![1000i16; 8_000];
+        let spec = q0video::q0v::Q0vSpec {
+            width: 0,
+            height: 0,
+            fps: 8_000,
+            timeline_frames: samples.len() as u32,
+            video: false,
+            audio: true,
+            audio_sample_rate: 8_000,
+            audio_channels: 1,
+        };
+        let mut writer =
+            q0video::q0v::Q0vWriter::new(std::io::Cursor::new(Vec::new()), spec).unwrap();
+        writer.write_audio_pcm_i16(&samples).unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+        app.state
+            .project
+            .assets
+            .push(Asset::Q0v(q0s_format::v2::Q0vAsset {
+                asset_id: 77,
+                bytes: bytes.into(),
+            }));
+        app.state.project.asset_names.insert(77, "Sfx".to_string());
+        app.state.mark_dirty();
+
+        let selection = LibrarySelection {
+            tab_id: tab,
+            item: LibraryItem::Asset(77),
+        };
+        app.session.current_frame = 5;
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(340.0, 560.0));
+        let run = |app: &mut EditorApp, events: Vec<egui::Event>| {
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render(app, ui);
+                    });
+                },
+            );
+            app.flush_pending_actions();
+            out
+        };
+
+        // Warm one frame so per-tab library view state binds to `tab` first.
+        run(&mut app, Vec::new());
+        app.library_selection = Some(selection);
+        app.library_multi_selection = vec![selection];
+
+        let output = run(&mut app, Vec::new());
+        let button_pos = output
+            .shapes
+            .iter()
+            .find_map(|painted| {
+                let egui::Shape::Text(text) = &painted.shape else {
+                    return None;
+                };
+                (text.galley.job.text == "Place on timeline")
+                    .then(|| text.visual_bounding_rect().center())
+            })
+            .expect("Place on timeline button must be shown for selected audio");
+
+        run(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(button_pos),
+                egui::Event::PointerButton {
+                    pos: button_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: button_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerGone,
+            ],
+        );
+
+        assert_eq!(app.state.project.audio_clips.len(), 1);
+        assert_eq!(app.state.project.audio_clips[0].asset_id, 77);
+        assert_eq!(app.state.project.audio_clips[0].start_frame, 5);
     }
 }

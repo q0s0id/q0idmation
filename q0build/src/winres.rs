@@ -296,10 +296,7 @@ pub fn apply(exe: &std::path::Path, icon: &AppIcon, info: &FileInfo) -> Result<(
 
 #[cfg(not(windows))]
 pub fn apply(_exe: &std::path::Path, _icon: &AppIcon, _info: &FileInfo) -> Result<(), String> {
-    Err(
-        "exe icons and file details can only be written on Windows; the exe keeps q0player's"
-            .into(),
-    )
+    Err("exe icons and file details can only be written on Windows".into())
 }
 
 #[cfg(test)]

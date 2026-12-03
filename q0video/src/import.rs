@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-#[cfg(windows)]
+#[cfg(any(windows, all(unix, not(target_os = "android"))))]
 use std::io::Cursor;
 #[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
@@ -16,7 +16,7 @@ use windows::Win32::Media::MediaFoundation::*;
 #[cfg(windows)]
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
-#[cfg(windows)]
+#[cfg(any(windows, all(unix, not(target_os = "android"))))]
 use crate::q0v::{Q0vSpec, Q0vWriter};
 
 /// Decode an ordinary MP4 into the portable q0v container used by q0editor
@@ -124,9 +124,117 @@ pub fn transcode_mp4_to_q0v(path: &Path) -> Result<Vec<u8>, String> {
     Ok(writer.finish()?.into_inner())
 }
 
-#[cfg(not(windows))]
+#[cfg(all(unix, not(target_os = "android")))]
+pub fn transcode_mp4_to_q0v(path: &Path) -> Result<Vec<u8>, String> {
+    use std::process::Command;
+
+    let probe = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height,r_frame_rate",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(path)
+        .output()
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                "MP4 import on Linux requires `ffmpeg` and `ffprobe` in PATH".to_string()
+            } else {
+                format!("run ffprobe on mp4: {error}")
+            }
+        })?;
+    if !probe.status.success() {
+        return Err(format!(
+            "ffprobe failed on mp4: {}",
+            String::from_utf8_lossy(&probe.stderr).trim()
+        ));
+    }
+    let line = String::from_utf8_lossy(&probe.stdout);
+    let mut parts = line.trim().split(',');
+    let width: u32 = parts
+        .next()
+        .and_then(|s| s.trim().parse().ok())
+        .ok_or_else(|| "could not read mp4 video width".to_string())?;
+    let height: u32 = parts
+        .next()
+        .and_then(|s| s.trim().parse().ok())
+        .ok_or_else(|| "could not read mp4 video height".to_string())?;
+    let (fps_num, fps_den) = parts
+        .next()
+        .and_then(|rate| {
+            let mut frac = rate.trim().split('/');
+            let num: u32 = frac.next()?.parse().ok()?;
+            let den: u32 = frac.next().unwrap_or("1").parse().ok()?;
+            (num > 0 && den > 0).then_some((num, den))
+        })
+        .unwrap_or((30, 1));
+
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let temp_dir =
+        std::env::temp_dir().join(format!("q0video-import-{}-{nonce}", std::process::id()));
+    std::fs::create_dir_all(&temp_dir)
+        .map_err(|error| format!("create temp mp4 import dir: {error}"))?;
+    let pattern = temp_dir.join("frame_%06d.png");
+    let extract = Command::new("ffmpeg")
+        .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+        .arg(path)
+        .args(["-vsync", "0"])
+        .arg(&pattern)
+        .output();
+    let result = (|| -> Result<Vec<u8>, String> {
+        let output = extract.map_err(|error| format!("run ffmpeg for mp4 import: {error}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "ffmpeg mp4 decode failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        let mut frame_paths: Vec<PathBuf> = std::fs::read_dir(&temp_dir)
+            .map_err(|error| format!("read decoded mp4 frames: {error}"))?
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("png"))
+            .collect();
+        frame_paths.sort();
+        if frame_paths.is_empty() {
+            return Err("mp4 contained no video frames".to_string());
+        }
+        let spec = Q0vSpec {
+            width,
+            height,
+            fps_num,
+            fps_den,
+            audio: false,
+            audio_sample_rate: 0,
+            audio_channels: 0,
+        };
+        let mut writer = Q0vWriter::new(Cursor::new(Vec::new()), spec)?;
+        for (index, frame_path) in frame_paths.iter().enumerate() {
+            let png = std::fs::read(frame_path)
+                .map_err(|error| format!("read decoded mp4 frame: {error}"))?;
+            let timestamp = (index as u64)
+                .saturating_mul(crate::q0v::MEDIA_TICKS_PER_SECOND)
+                .saturating_mul(u64::from(fps_den))
+                / u64::from(fps_num.max(1));
+            writer.write_video_frame(timestamp, &png)?;
+        }
+        Ok(writer.finish()?.into_inner())
+    })();
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    result
+}
+
+#[cfg(not(any(windows, all(unix, not(target_os = "android")))))]
 pub fn transcode_mp4_to_q0v(_path: &Path) -> Result<Vec<u8>, String> {
-    Err("mp4 to q0v conversion is currently available on Windows only".to_string())
+    Err("mp4 to q0v conversion is not supported on this platform".to_string())
 }
 /// Start MP4 decoding on a fresh worker thread. Media Foundation requires a
 /// predictable COM apartment; GUI threads may already be initialized as STA,

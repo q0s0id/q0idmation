@@ -59,7 +59,7 @@ pub(crate) fn read_bitmap() -> Result<Option<ClipboardBitmap>, String> {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 const MAX_CLIPBOARD_BYTES: usize = 64 * 1024 * 1024;
 
 #[cfg(windows)]
@@ -71,7 +71,7 @@ fn read_encoded_format(format: u32) -> Result<Vec<u8>, String> {
         .map_err(|error| format!("clipboard image read failed: {error}"))
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn validate_bitmap_payload(encoded: Vec<u8>) -> Result<ClipboardBitmap, String> {
     if encoded.is_empty() || encoded.len() > MAX_CLIPBOARD_BYTES {
         return Err("clipboard image is empty or exceeds the 64 MiB limit".to_owned());
@@ -161,7 +161,49 @@ fn dib_to_bmp(mut dib: Vec<u8>) -> Result<Vec<u8>, String> {
     Ok(encoded)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub(crate) fn read_bitmap() -> Result<Option<ClipboardBitmap>, String> {
+    use std::process::Command;
+
+    let mut commands: Vec<(&str, Vec<&str>)> = Vec::new();
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        commands.push(("wl-paste", vec!["--no-newline", "--type", "image/png"]));
+        commands.push(("wl-paste", vec!["--no-newline", "--type", "image/bmp"]));
+    }
+    commands.push((
+        "xclip",
+        vec!["-selection", "clipboard", "-t", "image/png", "-o"],
+    ));
+    commands.push((
+        "xclip",
+        vec!["-selection", "clipboard", "-t", "image/bmp", "-o"],
+    ));
+
+    let mut last_error = None;
+    for (program, args) in commands {
+        let output = match Command::new(program).args(&args).output() {
+            Ok(output) => output,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                last_error = Some(format!("clipboard helper `{program}` failed: {error}"));
+                continue;
+            }
+        };
+        if !output.status.success() || output.stdout.is_empty() {
+            continue;
+        }
+        match validate_bitmap_payload(output.stdout) {
+            Ok(bitmap) => return Ok(Some(bitmap)),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    match last_error {
+        Some(error) => Err(error),
+        None => Ok(None),
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub(crate) fn read_bitmap() -> Result<Option<ClipboardBitmap>, String> {
     Ok(None)
 }

@@ -566,11 +566,68 @@ fn finish_pieces(pieces: Vec<Vec<Cubic>>, affine: Affine) -> Vec<VPath> {
 /// `path` cut at the parameters `cuts` (sorted, inside the path) into open
 /// pieces. A closed path cut once opens into one line from the cut round
 /// to it again.
-pub(crate) fn split_path(path: &VPath, cuts: &[f32]) -> Vec<VPath> {
+#[cfg(test)]
+fn split_path(path: &VPath, cuts: &[f32]) -> Vec<VPath> {
     if cuts.is_empty() || segment_count(path) == 0 {
         return vec![path.clone()];
     }
     finish_pieces(split_cubics(path, cuts), Affine::IDENTITY)
+}
+
+/// Subtract a brush footprint from a stroke's centerline without refitting its
+/// surviving curves. Explicit boundary crossings also catch gaps much smaller
+/// than the distance between samples on a long line.
+pub(crate) fn trim_path_in_region(
+    path: &VPath,
+    affine: Affine,
+    region: &geo::MultiPolygon<f64>,
+    boundaries: &[VPath],
+) -> Option<Vec<VPath>> {
+    use geo::{BoundingRect, Contains};
+
+    let count = segment_count(path);
+    if count == 0 {
+        return None;
+    }
+    let bounds = region.bounding_rect()?;
+    let path_box = control_box(path, affine);
+    let region_box = (
+        bounds.min().x as f32,
+        bounds.min().y as f32,
+        bounds.max().x as f32,
+        bounds.max().y as f32,
+    );
+    if !overlap(path_box, region_box, 0.0) {
+        return None;
+    }
+    let mut cuts: Vec<f32> = boundaries
+        .iter()
+        .filter(|boundary| overlap(path_box, control_box(boundary, Affine::IDENTITY), 0.0))
+        .flat_map(|boundary| crossings(path, affine, boundary, Affine::IDENTITY).0)
+        .map(|(t, _)| t)
+        .map(|t| {
+            if path.closed && t == count as f32 {
+                0.0
+            } else {
+                t
+            }
+        })
+        .filter(|t| (path.closed || 0.0 < *t) && *t < count as f32)
+        .collect();
+    cuts.sort_by(f32::total_cmp);
+    cuts.dedup_by(|a, b| (*a - *b).abs() <= f32::EPSILON);
+    let mut removed = false;
+    let mut pieces = split_cubics(path, &cuts);
+    pieces.retain(|piece| {
+        let Some(cubic) = piece.iter().find(|cubic| !degenerate(cubic)) else {
+            return false;
+        };
+        let point = placed_at(cubic, affine, 0.5);
+        let inside = region.contains(&geo::Point::new(f64::from(point.x), f64::from(point.y)));
+        removed |= inside;
+        !inside
+    });
+    removed.then(|| finish_pieces(pieces, affine))
 }
 
 /// Move the start of a run of cubics to `point`, a straight start staying
@@ -669,22 +726,39 @@ fn drawings(
     else {
         return Vec::new();
     };
-    crate::render::active_placements_at(layer, frame)
-        .into_iter()
-        .filter_map(|(placement_idx, transform)| {
-            let placement = layer.placements.get(placement_idx)?;
-            if placement.frame != frame || placement.tween.is_motion() {
-                return None;
+    let mut candidates = Vec::new();
+    let mut needed = std::collections::HashSet::new();
+    for (placement_idx, transform) in crate::render::active_placements_at(layer, frame) {
+        let Some(placement) = layer.placements.get(placement_idx) else {
+            continue;
+        };
+        if placement.frame != frame || placement.tween.is_motion() {
+            continue;
+        }
+        let Target::Asset(asset_id) = placement.target else {
+            continue;
+        };
+        candidates.push((placement_idx, asset_id, Affine::from_transform(transform)));
+        needed.insert(asset_id);
+    }
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let stroked: std::collections::HashSet<u16> = project
+        .assets
+        .iter()
+        .filter_map(|asset| match asset {
+            Asset::Vector(vector)
+                if needed.contains(&vector.asset_id) && vector.stroke.is_some() =>
+            {
+                Some(vector.asset_id)
             }
-            let Target::Asset(asset_id) = placement.target else {
-                return None;
-            };
-            matches!(
-                project.assets.iter().find(|asset| asset.id() == asset_id),
-                Some(Asset::Vector(vector)) if vector.stroke.is_some()
-            )
-            .then(|| (placement_idx, asset_id, Affine::from_transform(transform)))
+            _ => None,
         })
+        .collect();
+    candidates
+        .into_iter()
+        .filter(|(_, asset_id, _)| stroked.contains(asset_id))
         .collect()
 }
 
@@ -693,6 +767,226 @@ fn vector(project: &ProjectV2, asset_id: u16) -> Option<&q0s_format::v2::VectorA
         Asset::Vector(vector) => Some(vector),
         _ => None,
     }
+}
+
+/// A moved fill parts existing raw strokes wherever its visible edge meets
+/// them. The fill stays intact and each resulting stroke remains selectable.
+pub(crate) fn part_strokes_at_edited_fills(
+    project: &mut ProjectV2,
+    q0rg_id: u16,
+    layer_id: u16,
+    frame: u16,
+    edited: &std::collections::BTreeSet<u16>,
+) -> std::collections::BTreeSet<u16> {
+    let mut changed = std::collections::BTreeSet::new();
+    if edited.is_empty()
+        || !project.layer_is_visible(q0rg_id, layer_id)
+        || project.layer_is_locked(q0rg_id, layer_id)
+    {
+        return changed;
+    }
+    let Some(layer) = project
+        .q0rgs
+        .iter()
+        .find(|q| q.q0rg_id == q0rg_id)
+        .and_then(|q| q.layers.iter().find(|layer| layer.layer_id == layer_id))
+    else {
+        return changed;
+    };
+    let active = crate::render::active_placements_at(layer, frame);
+    let mut needed_ids = std::collections::HashSet::new();
+    let mut has_edited = false;
+    for &(index, _) in &active {
+        let placement = &layer.placements[index];
+        if placement.frame != frame || placement.tween.is_motion() {
+            continue;
+        }
+        let Target::Asset(id) = placement.target else {
+            continue;
+        };
+        if edited.contains(&id)
+            && placement.transform == q0s_format::v2::Transform2D::IDENTITY
+            && placement.fx.is_identity()
+        {
+            has_edited = true;
+            needed_ids.insert(id);
+        } else if crate::tools::is_raw_vector_placement(project, placement, id)
+            && placement.fx.is_identity()
+        {
+            needed_ids.insert(id);
+        }
+    }
+    if !has_edited {
+        return changed;
+    }
+    let mut vectors_by_id: std::collections::HashMap<u16, &q0s_format::v2::VectorAsset> =
+        std::collections::HashMap::with_capacity(needed_ids.len());
+    for asset in &project.assets {
+        if let Asset::Vector(vector) = asset {
+            if needed_ids.contains(&vector.asset_id) {
+                vectors_by_id.insert(vector.asset_id, vector);
+            }
+        }
+    }
+    let mut boundaries = Vec::new();
+    for &(index, _) in &active {
+        let placement = &layer.placements[index];
+        let Target::Asset(id) = placement.target else {
+            continue;
+        };
+        if !edited.contains(&id)
+            || placement.frame != frame
+            || placement.transform != q0s_format::v2::Transform2D::IDENTITY
+            || placement.tween.is_motion()
+            || !placement.fx.is_identity()
+        {
+            continue;
+        }
+        let Some(fill) = vectors_by_id
+            .get(&id)
+            .copied()
+            .filter(|fill| fill.fill.is_some())
+        else {
+            continue;
+        };
+        #[cfg(feature = "appearance-mask-eraser")]
+        if project
+            .asset_appearances
+            .get(&id)
+            .is_some_and(|appearance| {
+                !appearance.clip_mask.is_empty() || !appearance.erase_mask.is_empty()
+            })
+        {
+            let visible = crate::tools::raw_selectable_fill_surface(project, id, fill);
+            boundaries.extend(crate::brush::coverage_to_linear_paths(&visible));
+            continue;
+        }
+        boundaries.extend(
+            fill.paths
+                .iter()
+                .filter(|path| path.closed && path.anchors.len() >= 3)
+                .cloned(),
+        );
+    }
+    if boundaries.is_empty() {
+        return changed;
+    }
+
+    let boundary_boxes: Vec<(f32, f32, f32, f32)> = boundaries
+        .iter()
+        .map(|boundary| control_box(boundary, Affine::IDENTITY))
+        .collect();
+    let all_boundaries_box =
+        boundary_boxes
+            .iter()
+            .copied()
+            .fold((f32::MAX, f32::MAX, f32::MIN, f32::MIN), |acc, b| {
+                (
+                    acc.0.min(b.0),
+                    acc.1.min(b.1),
+                    acc.2.max(b.2),
+                    acc.3.max(b.3),
+                )
+            });
+
+    let mut updates = std::collections::BTreeMap::new();
+    for &(index, transform) in &active {
+        let placement = &layer.placements[index];
+        if placement.frame != frame || placement.tween.is_motion() || !placement.fx.is_identity() {
+            continue;
+        }
+        let Target::Asset(id) = placement.target else {
+            continue;
+        };
+        if !crate::tools::is_raw_vector_placement(project, placement, id) {
+            continue;
+        }
+        let Some(strokes) = vectors_by_id
+            .get(&id)
+            .copied()
+            .filter(|v| v.stroke.is_some())
+        else {
+            continue;
+        };
+        let affine = Affine::from_transform(transform);
+        for (index, path) in strokes
+            .paths
+            .iter()
+            .enumerate()
+            .filter(|(_, path)| cuttable(strokes, path))
+        {
+            let path_box = control_box(path, affine);
+            let reach = strokes
+                .stroke
+                .map_or(MEET, |stroke| stroke.width * 0.5 + MEET);
+            if !overlap(path_box, all_boundaries_box, reach) {
+                continue;
+            }
+            let mut cuts = Vec::new();
+            let mut samples_on_stroke = None;
+            for (boundary, &boundary_box) in boundaries.iter().zip(&boundary_boxes) {
+                if !overlap(path_box, boundary_box, reach) {
+                    continue;
+                }
+                let (crossed, _) = crossings(path, affine, boundary, Affine::IDENTITY);
+                if !crossed.is_empty() {
+                    cuts.extend(crossed);
+                    continue;
+                }
+                // A corner can touch the visible width of the stroke while
+                // staying just outside its centerline.
+                let samples = samples_on_stroke.get_or_insert_with(|| samples(path, affine));
+                let closest = boundary
+                    .anchors
+                    .iter()
+                    .filter_map(|anchor| {
+                        let point = anchor.point;
+                        let point_box = (point.x, point.y, point.x, point.y);
+                        if !overlap(path_box, point_box, reach) {
+                            return None;
+                        }
+                        nearest_on(samples, point).map(|(t, distance)| (t, distance, point))
+                    })
+                    .min_by(|a, b| a.1.total_cmp(&b.1));
+                if let Some((t, _, point)) = closest.filter(|entry| entry.1 <= reach) {
+                    let segment = (t.floor() as usize).min(segment_count(path) - 1);
+                    let cubic = cubic(path, segment);
+                    let local = refine_nearest(&cubic, affine, point, t - segment as f32);
+                    cuts.push((segment as f32 + local, placed_at(&cubic, affine, local)));
+                }
+            }
+            let cuts: Vec<_> = clean_cuts(path, affine, cuts)
+                .into_iter()
+                .map(|(t, _)| t)
+                .collect();
+            if !cuts.is_empty() {
+                let pieces = finish_pieces(split_cubics(path, &cuts), affine);
+                if !pieces.is_empty() {
+                    updates
+                        .entry(id)
+                        .or_insert_with(std::collections::BTreeMap::new)
+                        .insert(index, pieces);
+                }
+            }
+        }
+    }
+    let ids = updates.keys().copied().collect();
+    let writable =
+        crate::brush::prepare_writable_raw_assets(project, q0rg_id, layer_id, frame, &ids);
+    for (original, replacements) in updates {
+        let id = writable.get(&original).copied().unwrap_or(original);
+        let Some(Asset::Vector(vector)) = project.assets.iter_mut().find(|asset| asset.id() == id)
+        else {
+            continue;
+        };
+        for (index, pieces) in replacements {
+            let mut pieces = pieces.into_iter();
+            vector.paths[index] = pieces.next().expect("stroke has a surviving piece");
+            vector.paths.extend(pieces);
+        }
+        changed.insert(id);
+    }
+    changed
 }
 
 /// Cuts the line `new_path` of `asset_id` on `layer_id` and every line it

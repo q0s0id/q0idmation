@@ -418,6 +418,25 @@ pub fn menus(app: &mut EditorApp, ui: &mut Ui) {
                 app.queue(Action::BreakApartSelection);
                 ui.close_menu();
             }
+            let has_lines =
+                crate::tools::selected_paint(&app.state.project, &app.session.selection)
+                    .stroke
+                    .is_some()
+                    || matches!(
+                        app.session.selection,
+                        crate::state::Selection::Placement { .. }
+                    );
+            if ui
+                .add_enabled(has_lines, egui::Button::new("Convert Lines to Fills"))
+                .on_hover_text(
+                    "The selected lines become fills of their colour, so a gradient can paint them",
+                )
+                .on_disabled_hover_text("Select lines on the stage first")
+                .clicked()
+            {
+                app.queue(Action::ConvertStrokeToFill);
+                ui.close_menu();
+            }
             if ui
                 .add_enabled(
                     app.can_trace_bitmap_selection(),
@@ -806,15 +825,21 @@ fn consume_shortcut(
             return false;
         }
         let pressed = input.modifiers;
-        let plus_key_allows_shift =
-            matches!(shortcut.key, ShortcutKey::Plus | ShortcutKey::Equals) && !shortcut.shift;
+        let shifted_symbol_allows_shift = matches!(
+            shortcut.key,
+            ShortcutKey::Plus
+                | ShortcutKey::Equals
+                | ShortcutKey::Colon
+                | ShortcutKey::Pipe
+                | ShortcutKey::Questionmark
+        ) && !shortcut.shift;
         if pressed.command != shortcut.command
             || pressed.alt != shortcut.alt
-            || (pressed.shift != shortcut.shift && !(plus_key_allows_shift && pressed.shift))
+            || (pressed.shift != shortcut.shift && !(shifted_symbol_allows_shift && pressed.shift))
         {
             return false;
         }
-        input.consume_key(shortcut.modifiers(), shortcut.key.to_egui())
+        shortcut.matches(input)
     })
 }
 
@@ -880,7 +905,7 @@ fn action_for_shortcut(command: ShortcutCommand) -> Option<Action> {
         C::ToggleSnap => Action::ToggleSnap,
         C::StageOnly => Action::ToggleStageOnly,
         C::Fullscreen => Action::ToggleFullscreen,
-        C::PerformanceSnapshot | C::ClearSelection | C::OpenChat => return None,
+        C::PerformanceSnapshot | C::ClearSelection | C::OpenChat | C::SelectAll => return None,
     })
 }
 
@@ -894,6 +919,12 @@ fn dispatch_shortcut(
     match command {
         ShortcutCommand::PerformanceSnapshot => app.copy_performance_snapshot(ctx),
         ShortcutCommand::OpenChat => app.online.open_chat(),
+        ShortcutCommand::SelectAll => {
+            if matches!(app.session.tool_state, crate::state::ToolState::Idle) {
+                let scope = crate::select_all::scope(app, ctx);
+                app.queue(Action::SelectAll(scope));
+            }
+        }
         ShortcutCommand::ClearSelection => {
             if matches!(app.session.tool_state, crate::state::ToolState::Idle) {
                 app.session.selection = crate::state::Selection::None;
@@ -1029,6 +1060,7 @@ pub fn handle_global_shortcuts(app: &mut EditorApp, ctx: &egui::Context) {
             test(ShortcutCommand::PasteInPlace);
             test(ShortcutCommand::Duplicate);
             test(ShortcutCommand::Delete);
+            test(ShortcutCommand::SelectAll);
         }
         test(ShortcutCommand::Export);
         test(ShortcutCommand::FastPreviewScene);

@@ -7,10 +7,12 @@ use eframe::App;
 use egui::Context;
 use q0s_format::q0lang::runtime::{RuntimeAction, RuntimeDiagnostic, TimelineTarget};
 use q0s_format::transform::Affine;
+#[cfg(test)]
+use q0s_format::v2::{Anchor, Path as VPath};
 use q0s_format::v2::{
-    Anchor, Asset, AudioClip, Layer, LayerKey, LayerKind, LayerMetadata, Path as VPath, Placement,
-    ProjectDependencyKind, ProjectDependencyNode, ProjectDependencySource, ProjectScene, ProjectV2,
-    Q0rg, Q0vAsset, Target, Transform2D, Tween, Vec2, VectorAsset,
+    Asset, AudioClip, Layer, LayerKey, LayerKind, LayerMetadata, Placement, ProjectDependencyKind,
+    ProjectDependencyNode, ProjectDependencySource, ProjectScene, ProjectV2, Q0rg, Q0vAsset,
+    Target, Transform2D, Tween, Vec2, VectorAsset,
 };
 
 use crate::file_io;
@@ -25,6 +27,82 @@ use crate::state::{
 use crate::ui::FitToScreen;
 
 const MAX_PREVIEW_FRAME_SCRIPT_TRANSITIONS: usize = 64;
+
+/// New objects on parented layers (no id yet: just drawn, pasted or dropped)
+/// sit where they show on the stage. Their parent carries them from the
+/// moment they take an id, so each is first moved into its parent's space,
+/// where it shows exactly where it was put. On the timeline being edited
+/// the parent is read on the frame shown, if that frame belongs to the
+/// object's keyframe. Returns whether anything moved.
+pub(crate) fn place_new_objects_under_parents(
+    project: &mut ProjectV2,
+    current_q0rg: u16,
+    current_frame: u16,
+) -> bool {
+    if project.runtime.layer_parents.is_empty() {
+        return false;
+    }
+    let mut moves = Vec::new();
+    for key in project.runtime.layer_parents.keys() {
+        let Some(layer) = project
+            .q0rgs
+            .iter()
+            .find(|q0rg| q0rg.q0rg_id == key.q0rg_id)
+            .and_then(|q0rg| {
+                q0rg.layers
+                    .iter()
+                    .find(|layer| layer.layer_id == key.layer_id)
+            })
+        else {
+            continue;
+        };
+        for (index, placement) in layer.placements.iter().enumerate() {
+            if placement.instance_id != 0 {
+                continue;
+            }
+            let shown = key.q0rg_id == current_q0rg
+                && placement.frame <= current_frame
+                && !layer
+                    .placements
+                    .iter()
+                    .any(|other| other.frame > placement.frame && other.frame <= current_frame);
+            let frame = if shown {
+                current_frame
+            } else {
+                placement.frame
+            };
+            let Some(inverse) =
+                q0s_format::parenting::parent_world(project, key.q0rg_id, key.layer_id, frame)
+                    .and_then(|parent| parent.inverse())
+            else {
+                continue;
+            };
+            moves.push((key.q0rg_id, key.layer_id, index, inverse));
+        }
+    }
+    let mut moved = false;
+    for (q0rg_id, layer_id, index, inverse) in moves {
+        let Some(placement) = project
+            .q0rgs
+            .iter_mut()
+            .find(|q0rg| q0rg.q0rg_id == q0rg_id)
+            .and_then(|q0rg| {
+                q0rg.layers
+                    .iter_mut()
+                    .find(|layer| layer.layer_id == layer_id)
+            })
+            .and_then(|layer| layer.placements.get_mut(index))
+        else {
+            continue;
+        };
+        let local = Affine::compose(inverse, Affine::from_transform(placement.transform));
+        if let Some(transform) = q0s_format::parenting::affine_to_transform(local) {
+            moved |= transform != placement.transform;
+            placement.transform = transform;
+        }
+    }
+    moved
+}
 
 fn valid_library_folder_path(path: &str) -> bool {
     !path.is_empty()
@@ -399,6 +477,7 @@ pub struct EditorApp {
     unsaved_action: Option<Action>,
     pending_asset_delete: Option<(u16, usize)>,
     pending_q0rg_delete: Option<(u16, usize)>,
+    pending_library_items_delete: Option<(Vec<LibraryItem>, usize)>,
     pending_layer_delete: Option<(u16, u16, usize, usize)>,
     pending_frame_truncate: Option<(u16, u16, usize, usize, usize, usize)>,
     pending_q0rg_replacement: Option<ReplaceQ0rgDialog>,
@@ -611,6 +690,7 @@ struct ProjectWorkspace {
     q0enc: crate::q0enc::Q0EncState,
     pending_asset_delete: Option<(u16, usize)>,
     pending_q0rg_delete: Option<(u16, usize)>,
+    pending_library_items_delete: Option<(Vec<LibraryItem>, usize)>,
     pending_layer_delete: Option<(u16, u16, usize, usize)>,
     pending_frame_truncate: Option<(u16, u16, usize, usize, usize, usize)>,
     media_import_job: Option<MediaImportJob>,
@@ -687,6 +767,8 @@ pub struct NewProjectSpec {
     pub height: u16,
     pub fps: u16,
     pub frame_count: u16,
+    /// The stage's colour.
+    pub background: q0s_format::v2::Rgba,
 }
 
 fn unsaved_project_file_name(project_name: &str) -> String {
@@ -762,6 +844,12 @@ impl Default for NewProjectSpec {
             height: crate::state::DEFAULT_STAGE_HEIGHT,
             fps: 24,
             frame_count: 24,
+            background: q0s_format::v2::Rgba {
+                r: 255,
+                g: 255,
+                b: 255,
+                a: 255,
+            },
         }
     }
 }
@@ -870,6 +958,8 @@ pub enum Action {
     MoveLibraryItemToFolder(LibraryItem, Option<String>),
     SetQ0rgFrameCount(u16, u16),
     DeleteSelection,
+    /// Select All, over what it was worked out to mean when asked for.
+    SelectAll(crate::select_all::Scope),
     RemoveSelectedTimelineFrames,
     ConvertSelectionToQ0rg,
     BreakApartSelection,
@@ -1211,6 +1301,7 @@ impl Action {
             Self::MoveLibraryItemToFolder(..) => "move-library-item-to-folder",
             Self::SetQ0rgFrameCount(..) => "set-q0rg-frame-count",
             Self::DeleteSelection => "delete-selection",
+            Self::SelectAll(_) => "select-all",
             Self::RemoveSelectedTimelineFrames => "remove-selected-timeline-frames",
             Self::ConvertSelectionToQ0rg => "convert-selection-to-q0rg",
             Self::BreakApartSelection => "break-apart-selection",
@@ -1477,6 +1568,8 @@ impl Default for EditorApp {
                 revision: 0,
                 render_revision: 0,
                 library_revision: 0,
+                raw_graphics_revision: 0,
+                uses_3d_cache: std::cell::Cell::new(None),
             },
             session,
             history: History::new(),
@@ -1502,6 +1595,7 @@ impl Default for EditorApp {
             unsaved_action: None,
             pending_asset_delete: None,
             pending_q0rg_delete: None,
+            pending_library_items_delete: None,
             pending_layer_delete: None,
             pending_frame_truncate: None,
             pending_q0rg_replacement: None,
@@ -1545,6 +1639,45 @@ impl Default for EditorApp {
             stage_only_since: None,
         }
     }
+}
+
+/// Compute `(net_plain_graphics_delta, touches_named_or_filed)` when transitioning
+/// from the pre-undo/redo state recorded in `before_patch` to the restored `after`.
+fn raw_graphics_delta_from_patch(
+    before_patch: &crate::state::LayerPatch,
+    after: &ProjectV2,
+) -> (isize, bool) {
+    let mut delta: isize = 0;
+    let mut touches_named_or_filed = false;
+    for saved in &before_patch.assets {
+        let id = saved.asset_id;
+        let before_named_or_filed =
+            saved.folder.is_some() || !crate::graphics::plain_name(saved.name.as_deref());
+        let after_folder = after
+            .runtime
+            .library_item_folders
+            .get(&q0s_format::v2::LibraryItemReference::Asset(id));
+        let after_name = after.asset_names.get(&id).map(String::as_str);
+        let after_named_or_filed =
+            after_folder.is_some() || !crate::graphics::plain_name(after_name);
+        if before_named_or_filed || after_named_or_filed {
+            touches_named_or_filed = true;
+            continue;
+        }
+        let before_plain_vector = matches!(saved.asset, Some(Asset::Vector(_)));
+        let after_plain_vector = after
+            .assets
+            .iter()
+            .rev()
+            .find(|asset| asset.id() == id)
+            .is_some_and(|asset| matches!(asset, Asset::Vector(_)));
+        if after_plain_vector && !before_plain_vector {
+            delta += 1;
+        } else if before_plain_vector && !after_plain_vector {
+            delta -= 1;
+        }
+    }
+    (delta, touches_named_or_filed)
 }
 
 impl EditorApp {
@@ -2003,15 +2136,28 @@ impl EditorApp {
         }
     }
 
-    pub(crate) fn project_revision_for_tab(&self, tab_id: u64) -> Option<u64> {
+    pub(crate) fn project_raw_graphics_revision_for_tab(&self, tab_id: u64) -> Option<u64> {
         if self.active_document_tab == Some(tab_id) && self.project_active {
-            return Some(self.state.revision());
+            return Some(self.state.raw_graphics_revision());
         }
         let tab = self.document_tabs.iter().find(|tab| tab.id == tab_id)?;
         match &tab.kind {
             DocumentKind::Project { workspace } => workspace
                 .as_ref()
-                .map(|workspace| workspace.state.revision()),
+                .map(|workspace| workspace.state.raw_graphics_revision()),
+            DocumentKind::Q0lang(_) | DocumentKind::PluginStudio => None,
+        }
+    }
+
+    pub(crate) fn project_render_revision_for_tab(&self, tab_id: u64) -> Option<u64> {
+        if self.active_document_tab == Some(tab_id) && self.project_active {
+            return Some(self.state.render_revision());
+        }
+        let tab = self.document_tabs.iter().find(|tab| tab.id == tab_id)?;
+        match &tab.kind {
+            DocumentKind::Project { workspace } => workspace
+                .as_ref()
+                .map(|workspace| workspace.state.render_revision()),
             DocumentKind::Q0lang(_) | DocumentKind::PluginStudio => None,
         }
     }
@@ -2041,14 +2187,93 @@ impl EditorApp {
             .unwrap_or(0)
     }
 
+    pub(crate) fn mark_raw_drawing_changed(
+        &mut self,
+        q0rg_id: u16,
+        layer_id: u16,
+        changed_assets: &std::collections::HashSet<u16>,
+        removed_any_asset: bool,
+        net_plain_graphics_delta: isize,
+        touches_named_or_filed_asset: bool,
+    ) {
+        let tab_id = self.active_project_tab_id().unwrap_or(0);
+        let old_revision = (tab_id, self.state.render_revision());
+        if touches_named_or_filed_asset
+            || !self
+                .library_cache
+                .adjust_collapsed_graphics_count(tab_id, net_plain_graphics_delta)
+        {
+            self.state.mark_dirty();
+        } else {
+            self.state.mark_raw_graphics_dirty();
+        }
+        let new_revision = (tab_id, self.state.render_revision());
+        self.library_cache.invalidate_preview_bounds_for_q0rgs(
+            &self.state.project,
+            tab_id,
+            &[q0rg_id],
+        );
+        self.textures.raw_drawing_changed(
+            &self.state.project,
+            q0rg_id,
+            layer_id,
+            changed_assets,
+            removed_any_asset,
+            old_revision,
+            new_revision,
+        );
+    }
+
     pub(crate) fn mark_placement_transforms_changed(&mut self, locators: &[(u16, u16, usize)]) {
         self.state.mark_artwork_dirty();
-        let revision = (
-            self.active_project_tab_id().unwrap_or(0),
-            self.state.render_revision(),
+        let tab_id = self.active_project_tab_id().unwrap_or(0);
+        let revision = (tab_id, self.state.render_revision());
+        let mut edited_q0rgs: Vec<u16> = locators.iter().map(|(q, _, _)| *q).collect();
+        edited_q0rgs.sort_unstable();
+        edited_q0rgs.dedup();
+        self.library_cache.invalidate_preview_bounds_for_q0rgs(
+            &self.state.project,
+            tab_id,
+            &edited_q0rgs,
         );
         self.textures
             .placement_transforms_changed(&self.state.project, revision, locators);
+    }
+
+    pub(crate) fn mark_placement_fx_changed(&mut self, locators: &[(u16, u16, usize)]) {
+        self.state.mark_artwork_dirty();
+        let tab_id = self.active_project_tab_id().unwrap_or(0);
+        let mut edited_q0rgs: Vec<u16> = locators.iter().map(|(q, _, _)| *q).collect();
+        edited_q0rgs.sort_unstable();
+        edited_q0rgs.dedup();
+        self.library_cache.invalidate_preview_bounds_for_q0rgs(
+            &self.state.project,
+            tab_id,
+            &edited_q0rgs,
+        );
+        self.textures
+            .placement_fx_changed(&self.state.project, locators);
+    }
+
+    pub(crate) fn mark_layer_fx_changed(&mut self, q0rg_id: u16) {
+        self.state.mark_artwork_dirty();
+        let tab_id = self.active_project_tab_id().unwrap_or(0);
+        self.library_cache.invalidate_preview_bounds_for_q0rgs(
+            &self.state.project,
+            tab_id,
+            &[q0rg_id],
+        );
+        self.textures.layer_fx_changed(&self.state.project, q0rg_id);
+    }
+
+    pub(crate) fn mark_timeline_render_dirty(&mut self) {
+        let tab_id = self.active_project_tab_id().unwrap_or(0);
+        let old_revision = (tab_id, self.state.render_revision());
+        self.state.mark_render_dirty();
+        let new_revision = (tab_id, self.state.render_revision());
+        self.textures
+            .rekey_placement_bounds_cache(&self.state.project, old_revision, new_revision);
+        self.textures.invalidate_timeline_caches();
     }
 
     pub(crate) fn with_project_library_view_mut<R>(
@@ -2126,6 +2351,8 @@ impl EditorApp {
                 revision: 0,
                 render_revision: 0,
                 library_revision: 0,
+                raw_graphics_revision: 0,
+                uses_3d_cache: std::cell::Cell::new(None),
             },
             session,
             history: History::new(),
@@ -2133,6 +2360,7 @@ impl EditorApp {
             q0enc,
             pending_asset_delete: None,
             pending_q0rg_delete: None,
+            pending_library_items_delete: None,
             pending_layer_delete: None,
             pending_frame_truncate: None,
             media_import_job: None,
@@ -2159,6 +2387,7 @@ impl EditorApp {
             q0enc: std::mem::replace(&mut self.q0enc, blank.q0enc),
             pending_asset_delete: self.pending_asset_delete.take(),
             pending_q0rg_delete: self.pending_q0rg_delete.take(),
+            pending_library_items_delete: self.pending_library_items_delete.take(),
             pending_layer_delete: self.pending_layer_delete.take(),
             pending_frame_truncate: self.pending_frame_truncate.take(),
             media_import_job: self.media_import_job.take(),
@@ -2183,6 +2412,7 @@ impl EditorApp {
         self.q0enc = workspace.q0enc;
         self.pending_asset_delete = workspace.pending_asset_delete;
         self.pending_q0rg_delete = workspace.pending_q0rg_delete;
+        self.pending_library_items_delete = workspace.pending_library_items_delete;
         self.pending_layer_delete = workspace.pending_layer_delete;
         self.pending_frame_truncate = workspace.pending_frame_truncate;
         self.media_import_job = workspace.media_import_job;
@@ -3166,10 +3396,11 @@ impl EditorApp {
                     self.session.status = format!("dependency is missing: {}", path.display());
                     return;
                 }
-                let player = std::env::current_exe()
-                    .ok()
-                    .map(|exe| exe.with_file_name("q0player.exe"));
-                if let Some(player) = player.filter(|player| player.is_file()) {
+                #[cfg(not(target_os = "android"))]
+                let player = crate::fast_preview::player_path();
+                #[cfg(target_os = "android")]
+                let player: Option<std::path::PathBuf> = None;
+                if let Some(player) = player {
                     match std::process::Command::new(player).arg(&path).spawn() {
                         Ok(_) => self.session.status = format!("opened {}", path.display()),
                         Err(error) => {
@@ -3204,6 +3435,10 @@ impl EditorApp {
         project.meta.stage_width = spec.width;
         project.meta.stage_height = spec.height;
         project.meta.fps = spec.fps;
+        project.meta.background_color = q0s_format::v2::Rgba {
+            a: 255,
+            ..spec.background
+        };
         project.q0rgs[0].frame_count = spec.frame_count;
 
         let workspace = self.workspace_for_project(project, None);
@@ -3215,6 +3450,8 @@ impl EditorApp {
         self.settings.new_project_height = spec.height;
         self.settings.new_project_fps = spec.fps;
         self.settings.new_project_frame_count = spec.frame_count;
+        self.settings.new_project_background =
+            [spec.background.r, spec.background.g, spec.background.b];
         self.settings.save();
         self.new_project_dialog = None;
         self.session.status = format!(
@@ -3242,6 +3479,7 @@ impl EditorApp {
     }
 
     pub(crate) fn handle(&mut self, ctx: &Context, action: Action) {
+        crate::tools::settle_deselected_raw_edit(self);
         if matches!(
             &action,
             Action::SaveProject
@@ -3257,8 +3495,7 @@ impl EditorApp {
         if self.online.editing_tab(self.active_project_tab_id())
             && matches!(&action, Action::Undo | Action::Redo)
         {
-            self.online.request_history(matches!(&action, Action::Redo));
-            ctx.request_repaint();
+            crate::online::request_history(self, ctx, matches!(&action, Action::Redo));
             return;
         }
         let timeline_edit = matches!(
@@ -3376,11 +3613,13 @@ impl EditorApp {
         }
         match action {
             Action::NewProject => {
+                let [r, g, b] = self.settings.new_project_background;
                 self.new_project_dialog = Some(NewProjectSpec {
                     width: self.settings.new_project_width,
                     height: self.settings.new_project_height,
                     fps: self.settings.new_project_fps,
                     frame_count: self.settings.new_project_frame_count,
+                    background: q0s_format::v2::Rgba { r, g, b, a: 255 },
                     ..NewProjectSpec::default()
                 });
             }
@@ -3576,25 +3815,81 @@ impl EditorApp {
                 let pivot_state = self.history.undo_pivot_state();
                 let before = self.session.timeline_history_position();
                 let before_pivot = self.session.history_pivot_state();
+                let document = self.active_project_tab_id().unwrap_or(0);
                 let current = std::mem::replace(&mut self.state.project, default_project());
                 let session = &mut self.session;
-                match self.history.pop_undo(current, |from, to| {
-                    if let Some(position) = timeline_position {
-                        session.restore_timeline_history_position(position);
-                    }
-                    session.reconcile_after_history(from, to);
-                    session.restore_history_pivot(pivot_state, to);
-                }) {
+                let state = &mut self.state;
+                let textures = &mut self.textures;
+                let library_cache = &mut self.library_cache;
+                match self
+                    .history
+                    .pop_undo_with_transition(current, |transition| {
+                        if let Some(position) = timeline_position {
+                            session.restore_timeline_history_position(position);
+                        }
+                        match transition {
+                            crate::state::HistoryTransition::Full { from, to } => {
+                                session.reconcile_after_history(from, to);
+                                session.restore_history_pivot(pivot_state, to);
+                                if changes_project {
+                                    let previous_revision = (document, state.render_revision());
+                                    state.mark_dirty();
+                                    textures.restore_history(
+                                        from,
+                                        to,
+                                        previous_revision,
+                                        (document, state.render_revision()),
+                                    );
+                                }
+                            }
+                            crate::state::HistoryTransition::Layers { before_patch, to } => {
+                                session.reconcile_with(to);
+                                session.restore_history_pivot(pivot_state, to);
+                                if changes_project {
+                                    let previous_revision = (document, state.render_revision());
+                                    if before_patch.has_asset_changes() {
+                                        let (delta, touches_named_or_filed) =
+                                            raw_graphics_delta_from_patch(before_patch, to);
+                                        if touches_named_or_filed
+                                            || !library_cache
+                                                .adjust_collapsed_graphics_count(document, delta)
+                                        {
+                                            state.mark_dirty();
+                                        } else {
+                                            state.mark_raw_graphics_dirty();
+                                        }
+                                    } else {
+                                        state.mark_render_dirty();
+                                    }
+                                    let changed_timelines = before_patch.changed_timeline_ids();
+                                    let edited_q0rgs: Vec<u16> =
+                                        changed_timelines.iter().copied().collect();
+                                    library_cache.invalidate_preview_bounds_for_q0rgs(
+                                        to,
+                                        document,
+                                        &edited_q0rgs,
+                                    );
+                                    textures.restore_history_scoped(
+                                        to,
+                                        &before_patch.changed_asset_ids(),
+                                        &changed_timelines,
+                                        previous_revision,
+                                        (document, state.render_revision()),
+                                    );
+                                }
+                            }
+                            crate::state::HistoryTransition::SelectionOnly(to) => {
+                                session.reconcile_after_history(to, to);
+                                session.restore_history_pivot(pivot_state, to);
+                            }
+                        }
+                    }) {
                     Ok(prior) => {
                         self.history.set_redo_pivot_state(before_pivot);
                         if timeline_position.is_some() {
                             self.history.set_redo_timeline_position(before);
                         }
                         self.state.project = prior;
-                        if changes_project {
-                            self.textures.invalidate();
-                            self.state.mark_dirty();
-                        }
                         ctx.request_repaint();
                         self.session.status = "undo".to_string();
                     }
@@ -3615,25 +3910,81 @@ impl EditorApp {
                 let pivot_state = self.history.redo_pivot_state();
                 let before = self.session.timeline_history_position();
                 let before_pivot = self.session.history_pivot_state();
+                let document = self.active_project_tab_id().unwrap_or(0);
                 let current = std::mem::replace(&mut self.state.project, default_project());
                 let session = &mut self.session;
-                match self.history.pop_redo(current, |from, to| {
-                    if let Some(position) = timeline_position {
-                        session.restore_timeline_history_position(position);
-                    }
-                    session.reconcile_after_history(from, to);
-                    session.restore_history_pivot(pivot_state, to);
-                }) {
+                let state = &mut self.state;
+                let textures = &mut self.textures;
+                let library_cache = &mut self.library_cache;
+                match self
+                    .history
+                    .pop_redo_with_transition(current, |transition| {
+                        if let Some(position) = timeline_position {
+                            session.restore_timeline_history_position(position);
+                        }
+                        match transition {
+                            crate::state::HistoryTransition::Full { from, to } => {
+                                session.reconcile_after_history(from, to);
+                                session.restore_history_pivot(pivot_state, to);
+                                if changes_project {
+                                    let previous_revision = (document, state.render_revision());
+                                    state.mark_dirty();
+                                    textures.restore_history(
+                                        from,
+                                        to,
+                                        previous_revision,
+                                        (document, state.render_revision()),
+                                    );
+                                }
+                            }
+                            crate::state::HistoryTransition::Layers { before_patch, to } => {
+                                session.reconcile_with(to);
+                                session.restore_history_pivot(pivot_state, to);
+                                if changes_project {
+                                    let previous_revision = (document, state.render_revision());
+                                    if before_patch.has_asset_changes() {
+                                        let (delta, touches_named_or_filed) =
+                                            raw_graphics_delta_from_patch(before_patch, to);
+                                        if touches_named_or_filed
+                                            || !library_cache
+                                                .adjust_collapsed_graphics_count(document, delta)
+                                        {
+                                            state.mark_dirty();
+                                        } else {
+                                            state.mark_raw_graphics_dirty();
+                                        }
+                                    } else {
+                                        state.mark_render_dirty();
+                                    }
+                                    let changed_timelines = before_patch.changed_timeline_ids();
+                                    let edited_q0rgs: Vec<u16> =
+                                        changed_timelines.iter().copied().collect();
+                                    library_cache.invalidate_preview_bounds_for_q0rgs(
+                                        to,
+                                        document,
+                                        &edited_q0rgs,
+                                    );
+                                    textures.restore_history_scoped(
+                                        to,
+                                        &before_patch.changed_asset_ids(),
+                                        &changed_timelines,
+                                        previous_revision,
+                                        (document, state.render_revision()),
+                                    );
+                                }
+                            }
+                            crate::state::HistoryTransition::SelectionOnly(to) => {
+                                session.reconcile_after_history(to, to);
+                                session.restore_history_pivot(pivot_state, to);
+                            }
+                        }
+                    }) {
                     Ok(next) => {
                         self.history.set_undo_pivot_state(before_pivot);
                         if timeline_position.is_some() {
                             self.history.set_undo_timeline_position(before);
                         }
                         self.state.project = next;
-                        if changes_project {
-                            self.textures.invalidate();
-                            self.state.mark_dirty();
-                        }
                         ctx.request_repaint();
                         self.session.status = "redo".to_string();
                     }
@@ -3651,8 +4002,15 @@ impl EditorApp {
                 crate::fast_preview::start(self, ctx, current_scene_only);
             }
             Action::SelectTool(tool) => {
+                // On a raster layer the drawing tools mean their raster kin.
+                if let Some(raster) = crate::raster::raster_kin(self, tool) {
+                    crate::raster::pick_tool(self, raster);
+                    return;
+                }
                 self.plugins.active_tool = None;
                 self.session.tools3d.leave();
+                crate::raster::select::let_go(self);
+                self.session.raster.leave();
                 if !crate::text_tool::finish_edit(self) {
                     return;
                 }
@@ -3932,6 +4290,8 @@ impl EditorApp {
                             hidden: false,
                             locked: false,
                             mask_preview: false,
+                            raster: false,
+                            fx: Default::default(),
                         },
                     );
                 }
@@ -4014,6 +4374,8 @@ impl EditorApp {
                         hidden: false,
                         locked: false,
                         mask_preview: false,
+                        raster: false,
+                        fx: Default::default(),
                     },
                 );
                 self.session.current_layer_id = next_id;
@@ -4084,6 +4446,8 @@ impl EditorApp {
                         hidden: false,
                         locked: false,
                         mask_preview: false,
+                        raster: false,
+                        fx: Default::default(),
                     },
                 );
                 self.state.project.layer_metadata.insert(
@@ -4898,32 +5262,81 @@ impl EditorApp {
             }
             Action::DeleteLibraryItems(items) => {
                 let mut unique_items = Vec::new();
+                let mut skipped_stage = false;
                 for item in items {
-                    if !unique_items.contains(&item) {
-                        unique_items.push(item);
+                    if unique_items.contains(&item) {
+                        continue;
+                    }
+                    match item {
+                        LibraryItem::Q0rg(id) if id == self.state.project.meta.entry_q0rg_id => {
+                            skipped_stage = true;
+                        }
+                        LibraryItem::Q0rg(id)
+                            if self.state.project.q0rgs.iter().any(|q| q.q0rg_id == id) =>
+                        {
+                            unique_items.push(item);
+                        }
+                        LibraryItem::Asset(id)
+                            if self.state.project.assets.iter().any(|a| a.id() == id) =>
+                        {
+                            unique_items.push(item);
+                        }
+                        _ => {}
                     }
                 }
                 if unique_items.is_empty() {
-                    return;
-                }
-                if unique_items.iter().any(|item| match item {
-                    LibraryItem::Q0rg(id) => {
-                        *id == self.state.project.meta.entry_q0rg_id
-                            || self.q0rg_reference_count(*id) > 0
+                    if skipped_stage {
+                        self.session.status = "the stage symbol cannot be deleted".to_string();
                     }
-                    LibraryItem::Asset(id) => self.asset_reference_count(*id) > 0,
-                }) {
-                    self.session.status =
-                        "remove selected items one at a time when they are used by the project"
-                            .to_string();
                     return;
                 }
-                for item in unique_items.iter().copied() {
-                    self.request_library_item_delete(item);
+                if unique_items.len() == 1 {
+                    self.request_library_item_delete(unique_items[0]);
+                    return;
                 }
-                self.library_multi_selection.clear();
-                self.library_selection = None;
-                self.library_selection_anchor = None;
+                let delete_q0rgs: std::collections::HashSet<u16> = unique_items
+                    .iter()
+                    .filter_map(|item| match item {
+                        LibraryItem::Q0rg(id) => Some(*id),
+                        LibraryItem::Asset(_) => None,
+                    })
+                    .collect();
+                let delete_assets: std::collections::HashSet<u16> = unique_items
+                    .iter()
+                    .filter_map(|item| match item {
+                        LibraryItem::Asset(id) => Some(*id),
+                        LibraryItem::Q0rg(_) => None,
+                    })
+                    .collect();
+                let mut references = 0_usize;
+                for q0rg in &self.state.project.q0rgs {
+                    if delete_q0rgs.contains(&q0rg.q0rg_id) {
+                        continue;
+                    }
+                    for placement in q0rg.layers.iter().flat_map(|layer| &layer.placements) {
+                        match placement.target {
+                            Target::Q0rg(id) if delete_q0rgs.contains(&id) => references += 1,
+                            Target::Asset(id) if delete_assets.contains(&id) => references += 1,
+                            _ => {}
+                        }
+                    }
+                }
+                for clip in &self.state.project.audio_clips {
+                    if !delete_q0rgs.contains(&clip.q0rg_id)
+                        && delete_assets.contains(&clip.asset_id)
+                    {
+                        references += 1;
+                    }
+                }
+                if references > 0 {
+                    let count = unique_items.len();
+                    self.pending_library_items_delete = Some((unique_items, references));
+                    self.session.status = format!(
+                        "{count} selected item(s) are used {references} time(s); confirmation required"
+                    );
+                } else {
+                    self.apply_library_items_delete(&unique_items);
+                }
             }
             Action::CreateLibraryFolder(path) => {
                 let path = path.trim().replace('\\', "/");
@@ -5087,7 +5500,15 @@ impl EditorApp {
             Action::SetQ0rgFrameCount(q0rg_id, frame_count) => {
                 self.request_frame_count_change(q0rg_id, frame_count);
             }
+            Action::SelectAll(scope) => {
+                if !crate::raster::select::route_select_all(self) {
+                    crate::select_all::apply(self, scope);
+                }
+            }
             Action::DeleteSelection => {
+                if crate::raster::select::route_delete(self) {
+                    return;
+                }
                 if self.session.onion.edit_frames
                     && matches!(
                         self.session.selection,
@@ -5236,6 +5657,8 @@ impl EditorApp {
                         .map(|context| context.parent_frame)
                         .unwrap_or(0);
                     self.session.pending_timeline_frame = None;
+                    self.session.timeline_scroll_to_frame =
+                        Some((self.session.current_q0rg_id, self.session.current_frame));
                     self.session.timeline_selection = None;
                     self.session.timeline_cell_selection = None;
                     self.session.tool_state = crate::state::ToolState::Idle;
@@ -5387,6 +5810,9 @@ impl EditorApp {
                 ctx.request_repaint();
             }
             Action::CopySelection => {
+                if crate::raster::select::route_copy(self, false) {
+                    return;
+                }
                 if self.session.pending_timeline_frame.is_some()
                     && self.session.timeline_selection.is_some()
                 {
@@ -5442,6 +5868,9 @@ impl EditorApp {
                 }
             }
             Action::CutSelection => {
+                if crate::raster::select::route_copy(self, true) {
+                    return;
+                }
                 if self.session.pending_timeline_frame.is_some()
                     && (self.session.timeline_selection.is_some()
                         || self.session.timeline_cell_selection.is_some())
@@ -5545,6 +5974,9 @@ impl EditorApp {
                 }
             }
             paste_action @ (Action::Paste | Action::PasteInPlace) => {
+                if crate::raster::select::route_paste(self) {
+                    return;
+                }
                 let paste_in_place = matches!(paste_action, Action::PasteInPlace);
                 let Some(clipboard) = self.current_editor_clipboard() else {
                     self.session.status = "clipboard empty".to_string();
@@ -5593,26 +6025,6 @@ impl EditorApp {
                             target_frame,
                             &frames,
                         ) {
-                            let audio_conflict = candidate.audio_clips.iter().enumerate().any(
-                                |(clip_idx, clip)| {
-                                    crate::audio::audio_clip_ref(&candidate, clip_idx).is_some_and(
-                                        |resolved| {
-                                            crate::audio::visual_content_conflicts_with_audio_range(
-                                                &candidate,
-                                                clip.q0rg_id,
-                                                clip.layer_id,
-                                                resolved.start_frame,
-                                                resolved.end_frame_exclusive,
-                                            )
-                                        },
-                                    )
-                                },
-                            );
-                            if audio_conflict {
-                                self.session.status =
-                                    "cannot paste visual frames into an audio range".to_string();
-                                return;
-                            }
                             let pasted_cells = if sparse_clipboard {
                                 crate::timeline_edit::pasted_frame_cells(
                                     &candidate,
@@ -5680,17 +6092,6 @@ impl EditorApp {
                         }
                         if self.current_layer_is_folder() {
                             self.session.status = "folders cannot contain artwork".to_string();
-                            return;
-                        }
-                        if crate::audio::audio_clip_at_frame(
-                            &self.state.project,
-                            self.session.current_q0rg_id,
-                            self.session.current_layer_id,
-                            self.session.current_frame,
-                        )
-                        .is_some()
-                        {
-                            self.session.status = "audio frames cannot contain artwork".to_string();
                             return;
                         }
                         if payload.is_empty() {
@@ -5957,7 +6358,13 @@ impl EditorApp {
                     crate::tools::flip_selected_placements(self, false);
                 }
             }
-            Action::RemoveFrame => self.remove_frame(),
+            Action::RemoveFrame => {
+                if self.camera_track_is_selected() {
+                    self.remove_camera_frames();
+                } else {
+                    self.remove_frame();
+                }
+            }
             Action::ClearKeyframe => {
                 if self.camera_track_is_selected() {
                     self.delete_camera_keyframe_at_current();
@@ -6547,12 +6954,6 @@ impl EditorApp {
         };
         if last_frame >= new_frame_count {
             self.session.status = "not enough timeline space to create keyframes".into();
-            return;
-        }
-        if crate::audio::audio_clip_at_frame(&self.state.project, q0rg_id, layer_id, frame)
-            .is_some()
-        {
-            self.session.status = "audio clips cannot share a layer with visual keyframes".into();
             return;
         }
 
@@ -7190,6 +7591,225 @@ impl EditorApp {
             || format!("deleted symbol {q0rg_id}"),
             |name| format!("deleted scene {name}"),
         );
+    }
+
+    fn apply_library_items_delete(&mut self, items: &[LibraryItem]) {
+        let entry_id = self.state.project.meta.entry_q0rg_id;
+        let delete_q0rgs: std::collections::HashSet<u16> = items
+            .iter()
+            .filter_map(|item| match item {
+                LibraryItem::Q0rg(id)
+                    if *id != entry_id
+                        && self.state.project.q0rgs.iter().any(|q| q.q0rg_id == *id) =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .collect();
+        let delete_assets: std::collections::HashSet<u16> = items
+            .iter()
+            .filter_map(|item| match item {
+                LibraryItem::Asset(id)
+                    if self.state.project.assets.iter().any(|a| a.id() == *id) =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .collect();
+        let deleted_count = delete_q0rgs.len() + delete_assets.len();
+        if deleted_count == 0 {
+            return;
+        }
+        self.history
+            .snapshot_with_session(&self.state.project, &self.session);
+        let project = &mut self.state.project;
+        if !delete_assets.is_empty() {
+            crate::tools::remove_assets_and_metadata(project, delete_assets.iter().copied());
+            for &asset_id in &delete_assets {
+                project
+                    .runtime
+                    .library_item_folders
+                    .remove(&q0s_format::v2::LibraryItemReference::Asset(asset_id));
+            }
+            project
+                .audio_clips
+                .retain(|clip| !delete_assets.contains(&clip.asset_id));
+        }
+        if !delete_q0rgs.is_empty() {
+            project
+                .runtime
+                .scene_cameras
+                .retain(|id, _| !delete_q0rgs.contains(id));
+            project.q0rgs.retain(|q| !delete_q0rgs.contains(&q.q0rg_id));
+            for &q0rg_id in &delete_q0rgs {
+                project
+                    .runtime
+                    .library_item_folders
+                    .remove(&q0s_format::v2::LibraryItemReference::Q0rg(q0rg_id));
+            }
+            project
+                .runtime
+                .scenes
+                .retain(|scene| !delete_q0rgs.contains(&scene.q0rg_id));
+            project
+                .runtime
+                .frame_labels
+                .retain(|key, _| !delete_q0rgs.contains(&key.q0rg_id));
+            project
+                .runtime
+                .frame_scripts
+                .retain(|script| !delete_q0rgs.contains(&script.q0rg_id));
+            project
+                .audio_clips
+                .retain(|clip| !delete_q0rgs.contains(&clip.q0rg_id));
+            project
+                .layer_metadata
+                .retain(|key, _| !delete_q0rgs.contains(&key.q0rg_id));
+        }
+
+        let mut removed_instances = std::collections::HashSet::new();
+        let mut affected_timelines = std::collections::HashSet::new();
+        for q0rg in &mut project.q0rgs {
+            for layer in &mut q0rg.layers {
+                layer.placements.retain(|placement| {
+                    let removed = match placement.target {
+                        Target::Q0rg(id) => delete_q0rgs.contains(&id),
+                        Target::Asset(id) => delete_assets.contains(&id),
+                    };
+                    if removed {
+                        affected_timelines.insert(q0rg.q0rg_id);
+                        if placement.instance_id != 0 {
+                            removed_instances.insert((q0rg.q0rg_id, placement.instance_id));
+                        }
+                    }
+                    !removed
+                });
+            }
+        }
+        for q0rg in project
+            .q0rgs
+            .iter()
+            .filter(|q| affected_timelines.contains(&q.q0rg_id))
+        {
+            for placement in q0rg.layers.iter().flat_map(|layer| &layer.placements) {
+                removed_instances.remove(&(q0rg.q0rg_id, placement.instance_id));
+            }
+        }
+        let instance_lost = |owner, instance| removed_instances.contains(&(owner, instance));
+        let runtime = &mut project.runtime;
+        runtime.instance_names.retain(|key, _| {
+            !delete_q0rgs.contains(&key.q0rg_id) && !instance_lost(key.q0rg_id, key.instance_id)
+        });
+        runtime
+            .physics
+            .scenes
+            .retain(|scene| !delete_q0rgs.contains(&scene.q0rg_id));
+        runtime
+            .physics
+            .liquids
+            .retain(|liquid| !delete_q0rgs.contains(&liquid.q0rg_id));
+        runtime.physics.bodies.retain(|body| {
+            !delete_q0rgs.contains(&body.q0rg_id) && !instance_lost(body.q0rg_id, body.instance_id)
+        });
+        runtime.physics.links.retain(|link| {
+            !delete_q0rgs.contains(&link.q0rg_id)
+                && !instance_lost(link.q0rg_id, link.from)
+                && !instance_lost(link.q0rg_id, link.to)
+        });
+        runtime
+            .particles
+            .emitters
+            .retain(|emitter| !delete_q0rgs.contains(&emitter.q0rg_id));
+        for emitter in &mut runtime.particles.emitters {
+            if emitter
+                .follow
+                .is_some_and(|id| instance_lost(emitter.q0rg_id, id))
+            {
+                emitter.follow = None;
+            }
+        }
+        runtime
+            .lighting
+            .setups
+            .retain(|setup| !delete_q0rgs.contains(&setup.q0rg_id));
+        for setup in &mut runtime.lighting.setups {
+            for light in &mut setup.lights {
+                if light
+                    .follow
+                    .is_some_and(|id| instance_lost(setup.q0rg_id, id))
+                {
+                    light.follow = None;
+                }
+            }
+        }
+        runtime
+            .scene3d
+            .setups
+            .retain(|setup| !delete_q0rgs.contains(&setup.q0rg_id));
+        for setup in &mut runtime.scene3d.setups {
+            setup
+                .physics
+                .bodies
+                .retain(|body| !instance_lost(setup.q0rg_id, body.instance_id));
+            for light in &mut setup.lights {
+                if light
+                    .follow
+                    .is_some_and(|id| instance_lost(setup.q0rg_id, id))
+                {
+                    light.follow = None;
+                }
+            }
+        }
+        runtime.scene3d.poses.retain(|pose| {
+            !delete_q0rgs.contains(&pose.q0rg_id) && !instance_lost(pose.q0rg_id, pose.instance_id)
+        });
+
+        if delete_q0rgs.contains(&self.session.current_q0rg_id)
+            || self
+                .session
+                .breadcrumb
+                .iter()
+                .any(|id| delete_q0rgs.contains(id))
+        {
+            self.session.current_q0rg_id = entry_id;
+            self.session.current_frame = 0;
+            self.session.animation_preview_frame = 0;
+            self.session.edit_in_place.clear();
+            self.session.playing = false;
+        }
+        if affected_timelines.contains(&self.session.current_q0rg_id)
+            || matches!(self.session.selection, Selection::Asset(id) if delete_assets.contains(&id))
+            || matches!(self.session.selection, Selection::Q0rg(id) if delete_q0rgs.contains(&id))
+        {
+            self.session.selection = Selection::None;
+        }
+        if self
+            .session
+            .frame_script_editor
+            .as_ref()
+            .is_some_and(|editor| delete_q0rgs.contains(&editor.q0rg_id))
+        {
+            self.session.frame_script_editor = None;
+        }
+        self.session
+            .preview_loop_ranges
+            .retain(|id, _| !delete_q0rgs.contains(id));
+        self.session
+            .outline_layers
+            .retain(|(id, _)| !delete_q0rgs.contains(id));
+        self.session
+            .timeline_row_heights
+            .retain(|(id, _), _| !delete_q0rgs.contains(id));
+        self.library_multi_selection.clear();
+        self.library_selection = None;
+        self.library_selection_anchor = None;
+        self.session.reconcile_with(&self.state.project);
+        self.q0enc.reconcile_with_project(&self.state.project);
+        self.state.mark_dirty();
+        self.textures.invalidate();
+        self.session.status = format!("deleted {deleted_count} library item(s)");
     }
 
     fn request_layer_delete(&mut self, q0rg_id: u16, layer_id: u16) {
@@ -7864,12 +8484,7 @@ impl EditorApp {
             .project
             .audio_clips
             .iter()
-            .filter(|clip| clip.q0rg_id == q0rg_id)
-            .filter(|clip| {
-                clip.start_frame >= requested
-                    || q0s_format::v2::audio_clip_end_frame(&self.state.project, **clip)
-                        .is_some_and(|end| end > requested)
-            })
+            .filter(|clip| clip.q0rg_id == q0rg_id && clip.start_frame >= requested)
             .count();
         let removed_frame_scripts = self
             .state
@@ -7945,27 +8560,10 @@ impl EditorApp {
             .runtime
             .frame_labels
             .retain(|key, _| key.q0rg_id != q0rg_id || key.frame < frame_count);
-        let audio_to_remove: std::collections::HashSet<(u16, u16, u16, u16)> = self
-            .state
+        self.state
             .project
             .audio_clips
-            .iter()
-            .filter(|clip| clip.q0rg_id == q0rg_id)
-            .filter(|clip| {
-                clip.start_frame >= frame_count
-                    || q0s_format::v2::audio_clip_end_frame(&self.state.project, **clip)
-                        .is_some_and(|end| end > frame_count)
-            })
-            .map(|clip| (clip.q0rg_id, clip.layer_id, clip.start_frame, clip.asset_id))
-            .collect();
-        self.state.project.audio_clips.retain(|clip| {
-            !audio_to_remove.contains(&(
-                clip.q0rg_id,
-                clip.layer_id,
-                clip.start_frame,
-                clip.asset_id,
-            ))
-        });
+            .retain(|clip| clip.q0rg_id != q0rg_id || clip.start_frame < frame_count);
         self.state
             .project
             .runtime
@@ -8079,6 +8677,15 @@ impl EditorApp {
             return;
         };
         let frame = self.session.current_frame;
+        // The symbol's registration point goes at the art's top-left, as
+        // Animate puts it, and the instance sits there: its X and Y then say
+        // where the symbol is, rather than reading 0, 0 wherever it was.
+        // Whole pixels: moving the art by a whole number keeps every point
+        // exactly where it was once the instance puts it back, and keeps
+        // glows and edges on the same pixel grid.
+        let registration = crate::tools::selection_top_left(self)
+            .map(|(x, y)| (x.floor(), y.floor()))
+            .unwrap_or((0.0, 0.0));
         let area = match &self.session.selection {
             Selection::RawArea {
                 placements,
@@ -8295,10 +8902,19 @@ impl EditorApp {
                 instance_id: 0,
                 frame,
                 target: Target::Q0rg(new_q0rg_id),
-                transform: Transform2D::IDENTITY,
+                transform: Transform2D {
+                    tx: registration.0,
+                    ty: registration.1,
+                    ..Transform2D::IDENTITY
+                },
                 tween: Tween::None,
                 fx: Default::default(),
             },
+        );
+        crate::selection_edit::move_symbol_content(
+            &mut self.state.project,
+            new_q0rg_id,
+            q0s_format::v2::Vec2::new(-registration.0, -registration.1),
         );
         self.session.current_layer_id = anchor.layer_id;
         self.session.timeline_scroll_to_layer = Some((parent_q0rg_id, anchor.layer_id));
@@ -8325,115 +8941,21 @@ impl EditorApp {
     /// filled polygon by tracing each path's centerline at ±half stroke width.
     /// A new asset is created (the original is left intact in case other
     /// placements share it) and the placement is repointed at the new asset.
+    /// Convert Lines to Fills: the selected lines become fills of their
+    /// colour, so a gradient can paint them.
     fn convert_stroke_to_fill(&mut self) {
         if self.selection_touches_locked_layer() {
             self.session.status = "layer is locked".to_string();
             return;
         }
-        let Selection::Placement {
-            q0rg_id,
-            layer_id,
-            placement_idx,
-        } = self.session.selection.clone()
-        else {
-            self.session.status = "Stroke to Fill: select a stroke first".to_string();
-            return;
-        };
-        let asset_id = match self
-            .state
-            .project
-            .q0rgs
-            .iter()
-            .find(|q| q.q0rg_id == q0rg_id)
-            .and_then(|q| q.layers.iter().find(|l| l.layer_id == layer_id))
-            .and_then(|l| l.placements.get(placement_idx))
-            .map(|p| p.target)
-        {
-            Some(Target::Asset(id)) => id,
-            _ => {
-                self.session.status = "Stroke to Fill works on vector shapes".to_string();
-                return;
-            }
-        };
-        let (paths, stroke_color, stroke_width, stroke_cap) = match self
-            .state
-            .project
-            .assets
-            .iter()
-            .find(|a| a.id() == asset_id)
-        {
-            Some(Asset::Vector(v)) => match v.stroke {
-                Some(s) => (v.paths.clone(), s.color, s.width, s.cap),
-                None => {
-                    self.session.status = "asset has no stroke to convert".to_string();
-                    return;
-                }
-            },
-            _ => {
-                self.session.status = "asset is not a vector".to_string();
-                return;
-            }
-        };
-
-        let half_width = (stroke_width * 0.5).max(0.25);
-        let new_paths: Vec<VPath> = paths
-            .into_iter()
-            .filter_map(|p| {
-                let centerline = crate::render::flatten_path(&p);
-                if centerline.len() < 2 {
-                    return None;
-                }
-                let outline = q0s_format::geom::brush_outline_with_caps(
-                    &centerline,
-                    half_width,
-                    8,
-                    stroke_cap,
-                );
-                if outline.len() < 3 {
-                    return None;
-                }
-                Some(VPath {
-                    anchors: outline
-                        .into_iter()
-                        .map(|pt| Anchor {
-                            point: pt,
-                            in_handle: None,
-                            out_handle: None,
-                        })
-                        .collect(),
-                    closed: true,
-                })
-            })
-            .collect();
-        if new_paths.is_empty() {
-            self.session.status = "stroke too short to convert".to_string();
-            return;
-        }
-
         self.history
             .snapshot_with_session(&self.state.project, &self.session);
-        let new_asset_id = crate::tools::next_asset_id_pub(&self.state.project);
-        self.state.project.assets.push(Asset::Vector(VectorAsset {
-            asset_id: new_asset_id,
-            paths: new_paths,
-            fill: Some(stroke_color),
-            stroke: None,
-        }));
-        if let Some(q) = self
-            .state
-            .project
-            .q0rgs
-            .iter_mut()
-            .find(|q| q.q0rg_id == q0rg_id)
-        {
-            if let Some(layer) = q.layers.iter_mut().find(|l| l.layer_id == layer_id) {
-                if let Some(pl) = layer.placements.get_mut(placement_idx) {
-                    pl.target = Target::Asset(new_asset_id);
-                }
-            }
-        }
-        self.state.mark_dirty();
-        self.session.status = "stroke converted to fill".to_string();
+        let turned = crate::tools::convert_selected_lines_to_fills(self);
+        self.session.status = if turned > 0 {
+            format!("{turned} line(s) turned into fills: they can take a gradient now")
+        } else {
+            "Convert Lines to Fills: select lines first".to_string()
+        };
     }
 
     fn paste_bitmap_from_clipboard(&mut self, clipboard: crate::system_clipboard::ClipboardBitmap) {
@@ -8452,17 +8974,6 @@ impl EditorApp {
         }
         if self.current_layer_is_folder() {
             self.session.status = "folders cannot contain artwork".to_string();
-            return;
-        }
-        if crate::audio::audio_clip_at_frame(
-            &self.state.project,
-            self.session.current_q0rg_id,
-            self.session.current_layer_id,
-            self.session.current_frame,
-        )
-        .is_some()
-        {
-            self.session.status = "audio frames cannot contain artwork".to_string();
             return;
         }
         let Some(asset_id) = self
@@ -8841,70 +9352,103 @@ impl EditorApp {
             )
         };
     }
-    pub(crate) fn break_apart_fx_block_reason(&self) -> Option<&'static str> {
-        let Selection::Placement {
-            q0rg_id,
-            layer_id,
-            placement_idx,
-        } = self.session.selection
-        else {
-            return None;
+    fn selected_break_apart_placements(&self) -> Vec<PlacementRef> {
+        let raw: Vec<PlacementRef> = match &self.session.selection {
+            Selection::Placement {
+                q0rg_id,
+                layer_id,
+                placement_idx,
+            } => vec![PlacementRef {
+                q0rg_id: *q0rg_id,
+                layer_id: *layer_id,
+                placement_idx: *placement_idx,
+            }],
+            Selection::Multi(refs) => refs.clone(),
+            Selection::RawParts { objects, .. }
+            | Selection::RawArea { objects, .. }
+            | Selection::Mixed { objects, .. } => objects.clone(),
+            _ => Vec::new(),
         };
+        let mut unique = Vec::with_capacity(raw.len());
+        for item in raw {
+            if !unique.contains(&item) {
+                unique.push(item);
+            }
+        }
+        unique
+    }
+
+    fn placement_break_apart_fx_block_reason(
+        &self,
+        placement_ref: PlacementRef,
+    ) -> Option<&'static str> {
         let layer = self
             .state
             .project
             .q0rgs
             .iter()
-            .find(|q0rg| q0rg.q0rg_id == q0rg_id)?
+            .find(|q0rg| q0rg.q0rg_id == placement_ref.q0rg_id)?
             .layers
             .iter()
-            .find(|layer| layer.layer_id == layer_id)?;
-        let placement = layer.placements.get(placement_idx)?;
+            .find(|layer| layer.layer_id == placement_ref.layer_id)?;
+        let placement = layer.placements.get(placement_ref.placement_idx)?;
         let active_fx =
             q0s_format::raster::active_placement_states_at(layer, self.session.current_frame)
                 .into_iter()
-                .find(|active| active.index == placement_idx)
+                .find(|active| active.index == placement_ref.placement_idx)
                 .map(|active| active.fx)
                 .unwrap_or(placement.fx);
-        if !active_fx.is_identity() {
+        if !active_fx.is_identity() || active_fx.three.is_some() {
             return Some(
                 "Reset instance FX before Break Apart: group effects cannot be flattened losslessly.",
             );
         }
         if let Target::Q0rg(child_id) = placement.target {
-            if q0s_format::raster::q0rg_frame_has_placement_fx(
-                &self.state.project,
-                child_id,
-                self.session.current_frame,
-            ) {
+            let grouped_layers = self
+                .state
+                .project
+                .q0rgs
+                .iter()
+                .find(|q| q.q0rg_id == child_id)
+                .is_some_and(|child| {
+                    child.layers.iter().any(|layer| {
+                        self.state
+                            .project
+                            .layer_is_visible(child_id, layer.layer_id)
+                            && {
+                                let metadata =
+                                    self.state.project.layer_metadata(child_id, layer.layer_id);
+                                !metadata.fx.is_identity()
+                                    || !self
+                                        .state
+                                        .project
+                                        .layer_clipping_masks(child_id, layer.layer_id)
+                                        .is_empty()
+                            }
+                    })
+                });
+            if grouped_layers {
                 return Some(
-                    "Break Apart is disabled while the symbol contains active FX, so nested effects are never silently destroyed.",
+                    "Break Apart requires the symbol's layer masks and layer FX to stay grouped.",
                 );
             }
         }
         None
     }
 
-    pub fn can_break_apart_selection(&self) -> bool {
-        if self.break_apart_fx_block_reason().is_some() {
-            return false;
-        }
-        let Selection::Placement {
-            q0rg_id,
-            layer_id,
-            placement_idx,
-        } = self.session.selection
-        else {
-            return false;
-        };
+    fn placement_is_breakable_target(&self, placement_ref: PlacementRef) -> bool {
         let target = self
             .state
             .project
             .q0rgs
             .iter()
-            .find(|q0rg| q0rg.q0rg_id == q0rg_id)
-            .and_then(|q0rg| q0rg.layers.iter().find(|layer| layer.layer_id == layer_id))
-            .and_then(|layer| layer.placements.get(placement_idx))
+            .find(|q0rg| q0rg.q0rg_id == placement_ref.q0rg_id)
+            .and_then(|q0rg| {
+                q0rg.layers
+                    .iter()
+                    .find(|layer| layer.layer_id == placement_ref.layer_id)
+            })
+            .and_then(|layer| layer.placements.get(placement_ref.placement_idx))
             .map(|placement| placement.target);
         match target {
             Some(Target::Q0rg(_)) => true,
@@ -8920,74 +9464,545 @@ impl EditorApp {
         }
     }
 
+    pub(crate) fn break_apart_fx_block_reason(&self) -> Option<&'static str> {
+        let selected = self.selected_break_apart_placements();
+        if selected.is_empty() {
+            return None;
+        }
+        let mut first_reason = None;
+        for placement_ref in selected {
+            if let Some(reason) = self.placement_break_apart_fx_block_reason(placement_ref) {
+                if first_reason.is_none() {
+                    first_reason = Some(reason);
+                }
+            } else if self.placement_is_breakable_target(placement_ref) {
+                return None;
+            }
+        }
+        first_reason
+    }
+
+    pub fn can_break_apart_selection(&self) -> bool {
+        self.selected_break_apart_placements()
+            .into_iter()
+            .any(|placement_ref| {
+                self.placement_is_breakable_target(placement_ref)
+                    && self
+                        .placement_break_apart_fx_block_reason(placement_ref)
+                        .is_none()
+            })
+    }
+
     fn break_apart_selection(&mut self) {
         if self.selection_touches_locked_layer() {
             self.session.status = "layer is locked".to_string();
             return;
         }
-        if let Some(reason) = self.break_apart_fx_block_reason() {
-            self.session.status = reason.to_string();
-            return;
-        }
-        let Selection::Placement {
+        // Single-placement fast path keeps exact existing status messages and selection.
+        if let Selection::Placement {
             q0rg_id,
             layer_id,
             placement_idx,
         } = self.session.selection
-        else {
+        {
+            if let Some(reason) = self.break_apart_fx_block_reason() {
+                self.session.status = reason.to_string();
+                return;
+            }
+            let Some((target, active_transform)) = self
+                .state
+                .project
+                .q0rgs
+                .iter()
+                .find(|q0rg| q0rg.q0rg_id == q0rg_id)
+                .and_then(|q0rg| q0rg.layers.iter().find(|layer| layer.layer_id == layer_id))
+                .and_then(|layer| {
+                    let placement = layer.placements.get(placement_idx)?;
+                    let transform = crate::render::active_transform_for_placement(
+                        layer,
+                        placement_idx,
+                        self.session.current_frame,
+                    )?;
+                    Some((placement.target, transform))
+                })
+            else {
+                self.session.status = "Selected object is no longer available".to_string();
+                return;
+            };
+            match target {
+                Target::Asset(asset_id) => {
+                    if matches!(
+                        self.state
+                            .project
+                            .assets
+                            .iter()
+                            .find(|asset| asset.id() == asset_id),
+                        Some(Asset::Vector(_))
+                    ) {
+                        self.break_apart_vector_placement(
+                            q0rg_id,
+                            layer_id,
+                            placement_idx,
+                            asset_id,
+                            active_transform,
+                        );
+                    } else {
+                        self.session.status = "Bitmap objects cannot be broken apart".to_string();
+                    }
+                }
+                Target::Q0rg(child_id) => self.break_apart_q0rg_placement(
+                    q0rg_id,
+                    layer_id,
+                    placement_idx,
+                    child_id,
+                    active_transform,
+                ),
+            }
+            return;
+        }
+
+        let selected = self.selected_break_apart_placements();
+        if selected.is_empty() {
             self.session.status = "Break Apart requires a symbol or vector object".to_string();
             return;
-        };
-        let Some((target, active_transform)) = self
-            .state
-            .project
-            .q0rgs
-            .iter()
-            .find(|q0rg| q0rg.q0rg_id == q0rg_id)
-            .and_then(|q0rg| q0rg.layers.iter().find(|layer| layer.layer_id == layer_id))
-            .and_then(|layer| {
-                let placement = layer.placements.get(placement_idx)?;
-                let transform = crate::render::active_transform_for_placement(
-                    layer,
-                    placement_idx,
-                    self.session.current_frame,
-                )?;
-                Some((placement.target, transform))
-            })
-        else {
-            self.session.status = "Selected object is no longer available".to_string();
+        }
+        let mut breakable = Vec::new();
+        let mut untouched_objects = Vec::new();
+        let mut skipped_fx = 0_usize;
+        for placement_ref in selected {
+            if let Some(_reason) = self.placement_break_apart_fx_block_reason(placement_ref) {
+                skipped_fx += 1;
+                untouched_objects.push(placement_ref);
+            } else if self.placement_is_breakable_target(placement_ref) {
+                breakable.push(placement_ref);
+            } else {
+                untouched_objects.push(placement_ref);
+            }
+        }
+        if breakable.is_empty() {
+            if let Some(reason) = self.break_apart_fx_block_reason() {
+                self.session.status = reason.to_string();
+            } else {
+                self.session.status = "Bitmap objects cannot be broken apart".to_string();
+            }
             return;
-        };
+        }
+        self.break_apart_multiple_placements(breakable, untouched_objects, skipped_fx);
+    }
 
-        match target {
-            Target::Asset(asset_id) => {
-                if matches!(
-                    self.state
+    fn break_apart_multiple_placements(
+        &mut self,
+        breakable: Vec<PlacementRef>,
+        untouched_objects: Vec<PlacementRef>,
+        skipped_fx: usize,
+    ) {
+        let frame = self.session.current_frame;
+        let mut next_asset_id = crate::tools::next_asset_id_pub(&self.state.project);
+        let mut pending_assets: Vec<Asset> = Vec::new();
+        #[cfg(feature = "appearance-mask-eraser")]
+        let mut pending_appearances: Vec<(u16, q0s_format::v2::VectorAppearance)> = Vec::new();
+        type BreakApartPlan =
+            std::collections::BTreeMap<(u16, u16), Vec<(usize, Vec<BreakApartPiece>)>>;
+        let mut planned: BreakApartPlan = std::collections::BTreeMap::new();
+
+        for placement_ref in &breakable {
+            let Some((target, active_transform, active_fx, playback_start_frame)) = self
+                .state
+                .project
+                .q0rgs
+                .iter()
+                .find(|q| q.q0rg_id == placement_ref.q0rg_id)
+                .and_then(|q| {
+                    q.layers
+                        .iter()
+                        .find(|l| l.layer_id == placement_ref.layer_id)
+                })
+                .and_then(|layer| {
+                    let placement = layer.placements.get(placement_ref.placement_idx)?;
+                    let state = q0s_format::raster::active_placement_states_at(layer, frame)
+                        .into_iter()
+                        .find(|active| active.index == placement_ref.placement_idx)?;
+                    Some((
+                        placement.target,
+                        state.transform,
+                        state.fx,
+                        state.playback_start_frame,
+                    ))
+                })
+            else {
+                continue;
+            };
+            let outer = Affine::from_transform(active_transform);
+            let mut pieces = Vec::new();
+            match target {
+                Target::Asset(asset_id) => {
+                    let Some(Asset::Vector(source)) = self
+                        .state
                         .project
                         .assets
                         .iter()
-                        .find(|asset| asset.id() == asset_id),
-                    Some(Asset::Vector(_))
-                ) {
-                    self.break_apart_vector_placement(
-                        q0rg_id,
-                        layer_id,
-                        placement_idx,
-                        asset_id,
-                        active_transform,
+                        .find(|asset| asset.id() == asset_id)
+                    else {
+                        continue;
+                    };
+                    let Some(incremented) = next_asset_id.checked_add(1) else {
+                        self.session.status = "Break Apart ran out of asset ids".to_string();
+                        return;
+                    };
+                    #[cfg(feature = "appearance-mask-eraser")]
+                    if let Some(appearance) =
+                        baked_vector_appearance(&self.state.project, source, outer)
+                    {
+                        pending_appearances.push((next_asset_id, appearance));
+                    }
+                    let baked = bake_vector_asset(source, next_asset_id, outer);
+                    let path_count = baked.paths.len();
+                    pending_assets.push(Asset::Vector(baked));
+                    pieces.push(BreakApartPiece {
+                        placement: Placement {
+                            pivot: None,
+                            instance_id: 0,
+                            frame,
+                            target: Target::Asset(next_asset_id),
+                            transform: Transform2D::IDENTITY,
+                            tween: Tween::None,
+                            fx: Default::default(),
+                        },
+                        raw_path_count: path_count,
+                    });
+                    next_asset_id = incremented;
+                }
+                Target::Q0rg(child_id) => {
+                    let Some(child) = self
+                        .state
+                        .project
+                        .q0rgs
+                        .iter()
+                        .find(|q| q.q0rg_id == child_id)
+                    else {
+                        continue;
+                    };
+                    let local_frame = active_fx.q0rg_playback.resolve(
+                        frame,
+                        playback_start_frame,
+                        child.frame_count,
                     );
-                } else {
-                    self.session.status = "Bitmap objects cannot be broken apart".to_string();
+                    for child_layer in &child.layers {
+                        if !self
+                            .state
+                            .project
+                            .layer_is_visible(child_id, child_layer.layer_id)
+                        {
+                            continue;
+                        }
+                        if self
+                            .state
+                            .project
+                            .layer_metadata(child_id, child_layer.layer_id)
+                            .kind
+                            == LayerKind::Mask
+                        {
+                            continue;
+                        }
+                        for active in
+                            q0s_format::raster::active_placement_states_at(child_layer, local_frame)
+                        {
+                            let Some(child_placement) = child_layer.placements.get(active.index)
+                            else {
+                                continue;
+                            };
+                            let composed =
+                                Affine::compose(outer, Affine::from_transform(active.transform));
+                            let vector = match child_placement.target {
+                                Target::Asset(id) => match self
+                                    .state
+                                    .project
+                                    .assets
+                                    .iter()
+                                    .find(|asset| asset.id() == id)
+                                {
+                                    Some(Asset::Vector(vector))
+                                        if active.fx == Default::default() =>
+                                    {
+                                        Some(vector)
+                                    }
+                                    Some(_) => None,
+                                    None => continue,
+                                },
+                                Target::Q0rg(_) => None,
+                            };
+                            if let Some(vector) = vector {
+                                let Some(incremented) = next_asset_id.checked_add(1) else {
+                                    self.session.status =
+                                        "Break Apart ran out of asset ids".to_string();
+                                    return;
+                                };
+                                #[cfg(feature = "appearance-mask-eraser")]
+                                if let Some(appearance) =
+                                    baked_vector_appearance(&self.state.project, vector, composed)
+                                {
+                                    pending_appearances.push((next_asset_id, appearance));
+                                }
+                                let baked = bake_vector_asset(vector, next_asset_id, composed);
+                                let path_count = baked.paths.len();
+                                pending_assets.push(Asset::Vector(baked));
+                                pieces.push(BreakApartPiece {
+                                    placement: Placement {
+                                        pivot: None,
+                                        instance_id: 0,
+                                        frame,
+                                        target: Target::Asset(next_asset_id),
+                                        transform: Transform2D::IDENTITY,
+                                        tween: Tween::None,
+                                        fx: Default::default(),
+                                    },
+                                    raw_path_count: path_count,
+                                });
+                                next_asset_id = incremented;
+                            } else {
+                                let Some(transform) = affine_to_transform(composed) else {
+                                    self.session.status =
+                                        "Break Apart cannot represent a singular object transform"
+                                            .to_string();
+                                    return;
+                                };
+                                pieces.push(BreakApartPiece {
+                                    placement: Placement {
+                                        frame,
+                                        instance_id: 0,
+                                        transform,
+                                        tween: Tween::None,
+                                        fx: active.fx,
+                                        ..child_placement.clone()
+                                    },
+                                    raw_path_count: 0,
+                                });
+                            }
+                        }
+                    }
                 }
             }
-            Target::Q0rg(child_id) => self.break_apart_q0rg_placement(
+            planned
+                .entry((placement_ref.q0rg_id, placement_ref.layer_id))
+                .or_default()
+                .push((placement_ref.placement_idx, pieces));
+        }
+
+        if planned.is_empty() {
+            self.session.status = "Selected objects are no longer available".to_string();
+            return;
+        }
+
+        // Preserve any raw paths already in a mixed selection so they stay selected.
+        let preserved_raw_paths: Vec<PathRef> = match &self.session.selection {
+            Selection::RawParts { fills, strokes, .. } => {
+                fills.iter().chain(strokes.iter()).copied().collect()
+            }
+            Selection::Mixed { paths, .. } => paths.clone(),
+            Selection::RawArea { placements, .. } => placements
+                .iter()
+                .flat_map(|placement_ref| {
+                    let count = self
+                        .state
+                        .project
+                        .q0rgs
+                        .iter()
+                        .find(|q| q.q0rg_id == placement_ref.q0rg_id)
+                        .and_then(|q| {
+                            q.layers
+                                .iter()
+                                .find(|l| l.layer_id == placement_ref.layer_id)
+                        })
+                        .and_then(|l| l.placements.get(placement_ref.placement_idx))
+                        .and_then(|pl| match pl.target {
+                            Target::Asset(aid) => self.state.project.assets.iter().find_map(|a| {
+                                matches!(a, Asset::Vector(v) if v.asset_id == aid).then(
+                                    || match a {
+                                        Asset::Vector(v) => v.paths.len(),
+                                        _ => 0,
+                                    },
+                                )
+                            }),
+                            Target::Q0rg(_) => None,
+                        })
+                        .unwrap_or(0);
+                    (0..count).map(move |path_idx| PathRef {
+                        q0rg_id: placement_ref.q0rg_id,
+                        layer_id: placement_ref.layer_id,
+                        placement_idx: placement_ref.placement_idx,
+                        path_idx,
+                    })
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+
+        self.history
+            .snapshot_with_session(&self.state.project, &self.session);
+        self.state.project.assets.extend(pending_assets);
+        #[cfg(feature = "appearance-mask-eraser")]
+        self.state
+            .project
+            .asset_appearances
+            .extend(pending_appearances);
+
+        let mut layer_maps: std::collections::BTreeMap<
+            (u16, u16),
+            std::collections::BTreeMap<usize, usize>,
+        > = std::collections::BTreeMap::new();
+        let mut layer_splices: std::collections::BTreeMap<(u16, u16), Vec<(usize, usize)>> =
+            std::collections::BTreeMap::new();
+        let mut result_paths: Vec<PathRef> = Vec::new();
+        let mut result_objects: Vec<PlacementRef> = Vec::new();
+        let mut broken_count = 0_usize;
+        let mut total_pieces = 0_usize;
+
+        for ((q0rg_id, layer_id), items) in planned {
+            let Some(index_map) = crate::tools::materialize_layer_keyframe_for_edit(
+                &mut self.state.project,
                 q0rg_id,
                 layer_id,
-                placement_idx,
-                child_id,
-                active_transform,
-            ),
+                frame,
+            ) else {
+                continue;
+            };
+            let mut mapped_items: Vec<(usize, Vec<BreakApartPiece>)> = items
+                .into_iter()
+                .filter_map(|(orig_idx, pieces)| {
+                    index_map
+                        .get(&orig_idx)
+                        .copied()
+                        .map(|mapped| (mapped, pieces))
+                })
+                .collect();
+            mapped_items.sort_by_key(|(mapped, _)| *mapped);
+            layer_maps.insert((q0rg_id, layer_id), index_map);
+
+            let Some(layer) = self
+                .state
+                .project
+                .q0rgs
+                .iter_mut()
+                .find(|q| q.q0rg_id == q0rg_id)
+                .and_then(|q| q.layers.iter_mut().find(|l| l.layer_id == layer_id))
+            else {
+                continue;
+            };
+
+            let mut splices = Vec::with_capacity(mapped_items.len());
+            let mut delta: isize = 0;
+            for (orig_mapped_idx, pieces) in mapped_items {
+                let current_idx = (orig_mapped_idx as isize + delta) as usize;
+                if current_idx >= layer.placements.len() {
+                    continue;
+                }
+                let piece_count = pieces.len();
+                layer.placements.remove(current_idx);
+                layer.placements.splice(
+                    current_idx..current_idx,
+                    pieces.iter().map(|p| p.placement.clone()),
+                );
+                for (offset, piece) in pieces.iter().enumerate() {
+                    let placement_idx = current_idx + offset;
+                    if piece.raw_path_count > 0 {
+                        result_paths.extend((0..piece.raw_path_count).map(|path_idx| PathRef {
+                            q0rg_id,
+                            layer_id,
+                            placement_idx,
+                            path_idx,
+                        }));
+                    } else {
+                        result_objects.push(PlacementRef {
+                            q0rg_id,
+                            layer_id,
+                            placement_idx,
+                        });
+                    }
+                }
+                splices.push((orig_mapped_idx, piece_count));
+                delta += piece_count as isize - 1;
+                broken_count += 1;
+                total_pieces += piece_count;
+            }
+            layer_splices.insert((q0rg_id, layer_id), splices);
         }
+
+        let remap_index = |q0rg_id: u16, layer_id: u16, orig_idx: usize| -> usize {
+            let mapped = layer_maps
+                .get(&(q0rg_id, layer_id))
+                .and_then(|map| map.get(&orig_idx).copied())
+                .unwrap_or(orig_idx);
+            let mut shift: isize = 0;
+            if let Some(splices) = layer_splices.get(&(q0rg_id, layer_id)) {
+                for &(splice_at, piece_count) in splices {
+                    if splice_at < mapped {
+                        shift += piece_count as isize - 1;
+                    }
+                }
+            }
+            (mapped as isize + shift).max(0) as usize
+        };
+
+        for path_ref in preserved_raw_paths {
+            let remapped = PathRef {
+                placement_idx: remap_index(
+                    path_ref.q0rg_id,
+                    path_ref.layer_id,
+                    path_ref.placement_idx,
+                ),
+                ..path_ref
+            };
+            if !result_paths.contains(&remapped) {
+                result_paths.push(remapped);
+            }
+        }
+        for obj_ref in untouched_objects {
+            let remapped = PlacementRef {
+                placement_idx: remap_index(
+                    obj_ref.q0rg_id,
+                    obj_ref.layer_id,
+                    obj_ref.placement_idx,
+                ),
+                ..obj_ref
+            };
+            if !result_objects.contains(&remapped) {
+                result_objects.push(remapped);
+            }
+        }
+
+        self.session.selection = match (result_paths.is_empty(), result_objects.is_empty()) {
+            (true, true) => Selection::None,
+            (false, true) => match result_paths.as_slice() {
+                [only] => Selection::Path {
+                    q0rg_id: only.q0rg_id,
+                    layer_id: only.layer_id,
+                    placement_idx: only.placement_idx,
+                    path_idx: only.path_idx,
+                },
+                _ => Selection::Paths(result_paths),
+            },
+            (true, false) => match result_objects.as_slice() {
+                [only] => Selection::Placement {
+                    q0rg_id: only.q0rg_id,
+                    layer_id: only.layer_id,
+                    placement_idx: only.placement_idx,
+                },
+                _ => Selection::Multi(result_objects),
+            },
+            (false, false) => Selection::Mixed {
+                paths: result_paths,
+                objects: result_objects,
+            },
+        };
+        self.session.status = if skipped_fx > 0 {
+            format!(
+                "Broke apart {broken_count} object(s) into {total_pieces} item(s) ({skipped_fx} skipped due to FX)"
+            )
+        } else {
+            format!("Broke apart {broken_count} object(s) into {total_pieces} item(s)")
+        };
+        self.state.mark_dirty();
+        self.textures.invalidate();
     }
 
     /// The selected stage object, when it shows a bitmap: its timeline,
@@ -9250,11 +10265,30 @@ impl EditorApp {
             self.session.status = "Symbol source is missing".to_string();
             return;
         };
-        let local_frame = if child.frame_count > 0 {
-            self.session.current_frame % child.frame_count
-        } else {
-            0
+        let Some(outer_state) = self
+            .state
+            .project
+            .q0rgs
+            .iter()
+            .find(|q| q.q0rg_id == parent_q0rg_id)
+            .and_then(|q| {
+                q.layers
+                    .iter()
+                    .find(|layer| layer.layer_id == parent_layer_id)
+            })
+            .and_then(|layer| {
+                q0s_format::raster::active_placement_states_at(layer, self.session.current_frame)
+                    .into_iter()
+                    .find(|active| active.index == placement_idx)
+            })
+        else {
+            return;
         };
+        let local_frame = outer_state.fx.q0rg_playback.resolve(
+            self.session.current_frame,
+            outer_state.playback_start_frame,
+            child.frame_count,
+        );
         let outer = Affine::from_transform(outer_transform);
         let mut next_asset_id = crate::tools::next_asset_id_pub(&self.state.project);
         let mut pending_assets = Vec::new();
@@ -9263,97 +10297,87 @@ impl EditorApp {
         let mut pieces: Vec<BreakApartPiece> = Vec::new();
 
         for child_layer in &child.layers {
-            for (child_idx, child_transform) in
-                crate::render::active_placements_at(child_layer, local_frame)
+            if !self
+                .state
+                .project
+                .layer_is_visible(child_q0rg_id, child_layer.layer_id)
             {
-                let Some(child_placement) = child_layer.placements.get(child_idx) else {
+                continue;
+            }
+            if self
+                .state
+                .project
+                .layer_metadata(child_q0rg_id, child_layer.layer_id)
+                .kind
+                == LayerKind::Mask
+            {
+                continue;
+            }
+            for active in q0s_format::raster::active_placement_states_at(child_layer, local_frame) {
+                let Some(child_placement) = child_layer.placements.get(active.index) else {
                     continue;
                 };
-                let composed = Affine::compose(outer, Affine::from_transform(child_transform));
-                match child_placement.target {
-                    Target::Asset(asset_id) => {
-                        let Some(asset) = self
-                            .state
-                            .project
-                            .assets
-                            .iter()
-                            .find(|asset| asset.id() == asset_id)
-                            .cloned()
-                        else {
-                            continue;
-                        };
-                        match asset {
-                            Asset::Vector(vector) => {
-                                #[cfg(feature = "appearance-mask-eraser")]
-                                if let Some(appearance) =
-                                    baked_vector_appearance(&self.state.project, &vector, composed)
-                                {
-                                    pending_appearances.push((next_asset_id, appearance));
-                                }
-                                let baked = bake_vector_asset(&vector, next_asset_id, composed);
-                                let path_count = baked.paths.len();
-                                pending_assets.push(Asset::Vector(baked));
-                                pieces.push(BreakApartPiece {
-                                    placement: Placement {
-                                        pivot: None,
-                                        instance_id: 0,
-                                        frame: self.session.current_frame,
-                                        target: Target::Asset(next_asset_id),
-                                        transform: Transform2D::IDENTITY,
-                                        tween: Tween::None,
-                                        fx: Default::default(),
-                                    },
-                                    raw_path_count: path_count,
-                                });
-                                let Some(incremented) = next_asset_id.checked_add(1) else {
-                                    self.session.status =
-                                        "Break Apart ran out of asset ids".to_string();
-                                    return;
-                                };
-                                next_asset_id = incremented;
-                            }
-                            Asset::Bitmap(_) | Asset::Q0v(_) | Asset::Rig(_) | Asset::Model(_) => {
-                                let Some(transform) = affine_to_transform(composed) else {
-                                    self.session.status =
-                                        "Break Apart cannot represent a singular bitmap transform"
-                                            .to_string();
-                                    return;
-                                };
-                                pieces.push(BreakApartPiece {
-                                    placement: Placement {
-                                        pivot: None,
-                                        instance_id: 0,
-                                        frame: self.session.current_frame,
-                                        target: Target::Asset(asset_id),
-                                        transform,
-                                        tween: Tween::None,
-                                        fx: Default::default(),
-                                    },
-                                    raw_path_count: 0,
-                                });
-                            }
+                let composed = Affine::compose(outer, Affine::from_transform(active.transform));
+                let vector = match child_placement.target {
+                    Target::Asset(id) => match self
+                        .state
+                        .project
+                        .assets
+                        .iter()
+                        .find(|asset| asset.id() == id)
+                    {
+                        Some(Asset::Vector(vector)) if active.fx == Default::default() => {
+                            Some(vector)
                         }
+                        Some(_) => None,
+                        None => continue,
+                    },
+                    Target::Q0rg(_) => None,
+                };
+                if let Some(vector) = vector {
+                    let Some(incremented) = next_asset_id.checked_add(1) else {
+                        self.session.status = "Break Apart ran out of asset ids".to_string();
+                        return;
+                    };
+                    #[cfg(feature = "appearance-mask-eraser")]
+                    if let Some(appearance) =
+                        baked_vector_appearance(&self.state.project, vector, composed)
+                    {
+                        pending_appearances.push((next_asset_id, appearance));
                     }
-                    Target::Q0rg(nested_id) => {
-                        let Some(transform) = affine_to_transform(composed) else {
-                            self.session.status =
-                                "Break Apart cannot represent a singular nested transform"
-                                    .to_string();
-                            return;
-                        };
-                        pieces.push(BreakApartPiece {
-                            placement: Placement {
-                                pivot: None,
-                                instance_id: 0,
-                                frame: self.session.current_frame,
-                                target: Target::Q0rg(nested_id),
-                                transform,
-                                tween: Tween::None,
-                                fx: Default::default(),
-                            },
-                            raw_path_count: 0,
-                        });
-                    }
+                    let baked = bake_vector_asset(vector, next_asset_id, composed);
+                    let path_count = baked.paths.len();
+                    pending_assets.push(Asset::Vector(baked));
+                    pieces.push(BreakApartPiece {
+                        placement: Placement {
+                            pivot: None,
+                            instance_id: 0,
+                            frame: self.session.current_frame,
+                            target: Target::Asset(next_asset_id),
+                            transform: Transform2D::IDENTITY,
+                            tween: Tween::None,
+                            fx: Default::default(),
+                        },
+                        raw_path_count: path_count,
+                    });
+                    next_asset_id = incremented;
+                } else {
+                    let Some(transform) = affine_to_transform(composed) else {
+                        self.session.status =
+                            "Break Apart cannot represent a singular object transform".to_string();
+                        return;
+                    };
+                    pieces.push(BreakApartPiece {
+                        placement: Placement {
+                            frame: self.session.current_frame,
+                            instance_id: 0,
+                            transform,
+                            tween: Tween::None,
+                            fx: active.fx,
+                            ..child_placement.clone()
+                        },
+                        raw_path_count: 0,
+                    });
                 }
             }
         }
@@ -9532,7 +10556,7 @@ impl EditorApp {
             LibraryItem::Q0rg(_) => None,
         };
 
-        let Some((asset_id, media_spec, audio_samples_per_channel)) = q0v else {
+        let Some((asset_id, media_spec, _audio_samples_per_channel)) = q0v else {
             self.session.current_layer_id = target_layer_id;
             self.session.current_frame = frame;
             let center = Vec2::new(
@@ -9545,63 +10569,25 @@ impl EditorApp {
 
         let project_fps = u32::from(self.state.project.meta.fps.max(1));
         let audio_only = media_spec.audio && !media_spec.video;
-        let duration_frames = if audio_only {
-            audio_samples_per_channel
-                .saturating_mul(u64::from(project_fps))
-                .div_ceil(u64::from(media_spec.audio_sample_rate.max(1)))
-                .max(1)
-        } else {
-            u64::from(media_spec.timeline_frames)
-                .saturating_mul(u64::from(project_fps))
-                .div_ceil(u64::from(media_spec.fps.max(1)))
-                .max(1)
-        };
-        let end_exclusive = u64::from(frame).saturating_add(duration_frames);
-        if end_exclusive > u64::from(u16::MAX) {
-            self.session.status = if audio_only {
-                "audio is too long for this timeline".to_string()
-            } else {
-                "video is too long for this timeline".to_string()
-            };
-            return;
-        }
-        let end_exclusive = end_exclusive as u16;
-        let old_frame_count = self.state.project.q0rgs[q0rg_index].frame_count;
-        let new_frame_count = old_frame_count.max(end_exclusive);
         if audio_only {
-            // A sound plays out in full. Where the layer has no room for
-            // all of it, it gets a layer of its own just above instead of
-            // being cut short or refused.
+            // Animate-style sound placement: place directly on the target layer
+            // alongside artwork or other sounds without stretching the timeline.
+            // The clip plays as far as the layer's timeline runs, and extending
+            // the timeline later reveals more of the sound automatically.
             let usable = !self.state.project.layer_is_folder(q0rg_id, target_layer_id)
                 && !self.state.project.layer_is_locked(q0rg_id, target_layer_id)
                 && self
                     .state
                     .project
                     .layer_is_visible(q0rg_id, target_layer_id);
-            let fits = usable
-                && !crate::audio::audio_range_intersects(
-                    &self.state.project,
-                    q0rg_id,
-                    target_layer_id,
-                    frame,
-                    end_exclusive,
-                )
-                && !crate::audio::visual_content_conflicts_with_audio_range(
-                    &self.state.project,
-                    q0rg_id,
-                    target_layer_id,
-                    frame,
-                    end_exclusive,
-                );
             self.history
                 .snapshot_with_session(&self.state.project, &self.session);
-            let layer_id = if fits {
+            let layer_id = if usable {
                 target_layer_id
             } else {
                 self.insert_sound_layer(q0rg_id, target_layer_id, asset_id)
             };
             let q0rg = &mut self.state.project.q0rgs[q0rg_index];
-            q0rg.frame_count = new_frame_count;
             let Some(layer) = q0rg
                 .layers
                 .iter_mut()
@@ -9609,8 +10595,15 @@ impl EditorApp {
             else {
                 return;
             };
-            layer.ensure_explicit_keyframe(frame);
-            layer.extend_timeline_through(end_exclusive.saturating_sub(1));
+            if layer
+                .timeline_frame_count
+                .is_some_and(|count| count <= frame)
+            {
+                layer.extend_timeline_through(frame);
+            }
+            if q0s_format::raster::active_placement_states_at(layer, frame).is_empty() {
+                layer.ensure_explicit_keyframe(frame);
+            }
             self.state.project.audio_clips.push(AudioClip {
                 q0rg_id,
                 layer_id,
@@ -9620,6 +10613,12 @@ impl EditorApp {
                 muted: false,
                 ..Default::default()
             });
+            let playable_frames = q0s_format::v2::audio_clip_end_frame(
+                &self.state.project,
+                *self.state.project.audio_clips.last().unwrap(),
+            )
+            .map(|end| end.saturating_sub(frame))
+            .unwrap_or(0);
             self.session.current_layer_id = layer_id;
             self.session.current_frame = frame;
             self.session.timeline_selection =
@@ -9627,13 +10626,28 @@ impl EditorApp {
             self.session.selection = Selection::None;
             self.state.mark_dirty();
             self.session.status = format!(
-                "placed sound {}at frame {} ({} frames). Drag it on the timeline to move it, or its ends to trim it",
-                if fits { "" } else { "on its own layer " },
+                "placed sound {}at frame {} ({} frames on timeline). Extend the layer to hear more, or drag ends to trim",
+                if usable { "" } else { "on its own layer " },
                 frame + 1,
-                end_exclusive - frame
+                playable_frames
             );
+            if self.session.playing {
+                let _ = self.refresh_audio_playback();
+            }
             return;
         }
+        let duration_frames = u64::from(media_spec.timeline_frames)
+            .saturating_mul(u64::from(project_fps))
+            .div_ceil(u64::from(media_spec.fps.max(1)))
+            .max(1);
+        let end_exclusive = u64::from(frame).saturating_add(duration_frames);
+        if end_exclusive > u64::from(u16::MAX) {
+            self.session.status = "video is too long for this timeline".to_string();
+            return;
+        }
+        let end_exclusive = end_exclusive as u16;
+        let old_frame_count = self.state.project.q0rgs[q0rg_index].frame_count;
+        let new_frame_count = old_frame_count.max(end_exclusive);
         let target_index = self.state.project.q0rgs[q0rg_index]
             .layers
             .iter()
@@ -9713,6 +10727,8 @@ impl EditorApp {
                     hidden: false,
                     locked: false,
                     mask_preview: false,
+                    raster: false,
+                    fx: Default::default(),
                 },
             );
         }
@@ -9750,7 +10766,8 @@ impl EditorApp {
 
     /// Move sound clip `clip_idx` to `layer_id` from `start` to `end`
     /// (exclusive), or trim it there: a new length keeps the sound where it
-    /// was on the timeline and plays less or more of it.
+    /// was on the timeline and plays less or more of it without forcing the
+    /// timeline to grow.
     pub(crate) fn edit_audio_clip(&mut self, clip_idx: usize, layer_id: u16, start: u16, end: u16) {
         let Some(clip) = self.state.project.audio_clips.get(clip_idx).copied() else {
             return;
@@ -9769,6 +10786,20 @@ impl EditorApp {
             self.session.status = "that sound can't move there".to_string();
             return;
         }
+        let Some(q0rg_index) = self
+            .state
+            .project
+            .q0rgs
+            .iter()
+            .position(|q0rg| q0rg.q0rg_id == q0rg_id)
+        else {
+            return;
+        };
+        let q0rg_frame_count = self.state.project.q0rgs[q0rg_index].frame_count;
+        if start >= q0rg_frame_count {
+            self.session.status = "that sound can't move past the end of the timeline".to_string();
+            return;
+        }
         let project = &self.state.project;
         let fps = u64::from(project.meta.fps.max(1));
         let rate = u64::from(crate::audio::EDITOR_AUDIO_SAMPLE_RATE);
@@ -9776,7 +10807,8 @@ impl EditorApp {
         let mut edited = clip;
         edited.layer_id = layer_id;
         edited.start_frame = start;
-        if end - start != old_end - clip.start_frame || start == clip.start_frame {
+        let is_trim = end - start != old_end.saturating_sub(clip.start_frame);
+        if is_trim {
             // A trim: what plays at each moment on the timeline stays put.
             let shift = i128::from(samples(start)) - i128::from(samples(clip.start_frame));
             let offset = i128::from(clip.source_offset_samples) + shift;
@@ -9793,56 +10825,30 @@ impl EditorApp {
                 },
             )
             .unwrap_or(end);
-            let end = end.min(natural);
-            if end <= start {
+            let clamped_end = end.min(natural).min(q0rg_frame_count);
+            if clamped_end <= start {
                 return;
             }
-            edited.duration_frames = Some(end - start);
+            edited.duration_frames = Some(clamped_end - start);
         }
         let Some(new_end) = q0s_format::v2::audio_clip_end_frame(project, edited) else {
-            return;
-        };
-        let overlaps = project
-            .audio_clips
-            .iter()
-            .enumerate()
-            .any(|(index, other)| {
-                index != clip_idx
-                    && other.q0rg_id == q0rg_id
-                    && other.layer_id == layer_id
-                    && q0s_format::v2::audio_clip_end_frame(project, *other)
-                        .is_some_and(|other_end| start < other_end && other.start_frame < new_end)
-            });
-        if overlaps {
-            self.session.status = "another sound is already there on that layer".to_string();
-            return;
-        }
-        if crate::audio::visual_content_conflicts_with_audio_range(
-            project, q0rg_id, layer_id, start, new_end,
-        ) {
-            self.session.status =
-                "that layer has artwork there; sounds go on layers of their own".to_string();
-            return;
-        }
-        let Some(q0rg_index) = project
-            .q0rgs
-            .iter()
-            .position(|q0rg| q0rg.q0rg_id == q0rg_id)
-        else {
             return;
         };
         self.history
             .snapshot_with_session(&self.state.project, &self.session);
         self.state.project.audio_clips[clip_idx] = edited;
         let q0rg = &mut self.state.project.q0rgs[q0rg_index];
-        q0rg.frame_count = q0rg.frame_count.max(new_end);
         if let Some(layer) = q0rg
             .layers
             .iter_mut()
             .find(|layer| layer.layer_id == layer_id)
         {
-            layer.ensure_explicit_keyframe(start);
-            layer.extend_timeline_through(new_end.saturating_sub(1));
+            if layer
+                .timeline_frame_count
+                .is_some_and(|count| count <= start)
+            {
+                layer.extend_timeline_through(start);
+            }
         }
         self.session.current_layer_id = layer_id;
         self.state.mark_dirty();
@@ -9919,6 +10925,8 @@ impl EditorApp {
                     hidden: false,
                     locked: false,
                     mask_preview: false,
+                    raster: false,
+                    fx: Default::default(),
                 },
             );
         }
@@ -9948,17 +10956,6 @@ impl EditorApp {
         }
         if self.current_layer_is_folder() {
             self.session.status = "folders cannot contain artwork".to_string();
-            return;
-        }
-        if crate::audio::audio_clip_at_frame(
-            &self.state.project,
-            self.session.current_q0rg_id,
-            self.session.current_layer_id,
-            self.session.current_frame,
-        )
-        .is_some()
-        {
-            self.session.status = "audio frames cannot contain artwork".to_string();
             return;
         }
         let parent_q0rg_id = self.session.current_q0rg_id;
@@ -10079,13 +11076,21 @@ impl EditorApp {
     }
 
     fn enter_q0rg(&mut self, child_id: u16) {
-        self.enter_q0rg_with_context(child_id, None);
+        self.enter_q0rg_with_context(child_id, None, 0);
     }
 
     fn enter_q0rg_in_place(&mut self, child_id: u16, layer_id: u16, placement_idx: usize) {
         let parent_q0rg_id = self.session.current_q0rg_id;
         let parent_frame = self.session.current_frame;
-        let Some((instance_id, fallback_transform)) = self
+        let child_frame_count = self
+            .state
+            .project
+            .q0rgs
+            .iter()
+            .find(|q0rg| q0rg.q0rg_id == child_id)
+            .map(|q0rg| q0rg.frame_count)
+            .unwrap_or(1);
+        let Some((instance_id, fallback_transform, child_frame)) = self
             .state
             .project
             .q0rgs
@@ -10103,9 +11108,15 @@ impl EditorApp {
                 let active = q0s_format::raster::active_placement_states_at(layer, parent_frame)
                     .into_iter()
                     .find(|active| active.index == placement_idx)?;
+                let resolved_child_frame = active.fx.q0rg_playback.resolve(
+                    parent_frame,
+                    active.playback_start_frame,
+                    child_frame_count,
+                );
                 Some((
                     placement.instance_id,
                     Affine::from_transform(active.transform),
+                    resolved_child_frame,
                 ))
             })
         else {
@@ -10136,22 +11147,29 @@ impl EditorApp {
                 parent_to_stage,
                 child_to_stage,
             }),
+            child_frame,
         );
     }
 
-    fn enter_q0rg_with_context(&mut self, child_id: u16, context: Option<EditInPlaceContext>) {
+    fn enter_q0rg_with_context(
+        &mut self,
+        child_id: u16,
+        context: Option<EditInPlaceContext>,
+        initial_frame: u16,
+    ) {
         if child_id == self.session.current_q0rg_id {
             return;
         }
-        if !self
+        let Some(frame_count) = self
             .state
             .project
             .q0rgs
             .iter()
-            .any(|q| q.q0rg_id == child_id)
-        {
+            .find(|q| q.q0rg_id == child_id)
+            .map(|q| q.frame_count)
+        else {
             return;
-        }
+        };
         if self.session.breadcrumb.last().copied() == Some(self.session.current_q0rg_id) {
             // already pushed
         } else {
@@ -10162,9 +11180,12 @@ impl EditorApp {
         } else {
             self.session.edit_in_place.clear();
         }
+        let clamped_frame = initial_frame.min(frame_count.saturating_sub(1));
         self.session.current_q0rg_id = child_id;
         self.refresh_layer_for_current_q0rg();
-        self.session.current_frame = 0;
+        self.session.current_frame = clamped_frame;
+        self.session.pending_timeline_frame = None;
+        self.session.timeline_scroll_to_frame = Some((child_id, clamped_frame));
         self.session.timeline_selection = None;
         self.session.timeline_cell_selection = None;
         self.session.selection = Selection::None;
@@ -10194,6 +11215,8 @@ impl EditorApp {
         self.session.current_q0rg_id = new_current;
         self.refresh_layer_for_current_q0rg();
         self.session.pending_timeline_frame = None;
+        self.session.timeline_scroll_to_frame =
+            Some((self.session.current_q0rg_id, self.session.current_frame));
         self.session.timeline_selection = None;
         self.session.timeline_cell_selection = None;
         self.session.timeline_layer_selection = None;
@@ -10467,7 +11490,11 @@ impl EditorApp {
     }
 
     fn remove_selected_timeline_frames(&mut self) {
-        if self.camera_track_is_selected() || self.session.timeline_rig_key_selection.is_some() {
+        if self.camera_track_is_selected() {
+            self.remove_camera_frames();
+            return;
+        }
+        if self.session.timeline_rig_key_selection.is_some() {
             self.session.status = "select artwork frame cells to remove".to_string();
             return;
         }
@@ -10787,12 +11814,8 @@ impl EditorApp {
                 }
                 changed
             }
+            Selection::SubselectPoints { .. } => crate::tools::delete_subselect_points(self),
             Selection::PathPoints {
-                path,
-                mut anchor_indices,
-                ..
-            }
-            | Selection::SubselectPoints {
                 path,
                 mut anchor_indices,
                 ..
@@ -10828,7 +11851,11 @@ impl EditorApp {
                     })
                     .and_then(|asset| match asset {
                         Asset::Vector(vector) => vector.paths.get(path.path_idx),
-                        Asset::Bitmap(_) | Asset::Q0v(_) | Asset::Rig(_) | Asset::Model(_) => None,
+                        Asset::Bitmap(_)
+                        | Asset::Q0v(_)
+                        | Asset::Rig(_)
+                        | Asset::Model(_)
+                        | Asset::Raster(_) => None,
                     })
                     .cloned();
                 let Some(source_path) = source_path else {
@@ -10885,7 +11912,11 @@ impl EditorApp {
                     .find(|asset| asset.id() == asset_id)
                     .and_then(|asset| match asset {
                         Asset::Vector(vector) => vector.paths.get_mut(path.path_idx),
-                        Asset::Bitmap(_) | Asset::Q0v(_) | Asset::Rig(_) | Asset::Model(_) => None,
+                        Asset::Bitmap(_)
+                        | Asset::Q0v(_)
+                        | Asset::Rig(_)
+                        | Asset::Model(_)
+                        | Asset::Raster(_) => None,
                     })
                     .is_some_and(|raw_path| {
                         crate::tools::delete_path_anchors_safely(raw_path, &anchor_indices)
@@ -11082,7 +12113,11 @@ impl EditorApp {
                 self.history.snapshot_with_session(&before, &self.session);
                 self.state.mark_dirty();
                 self.session.selection = Selection::None;
-                self.textures.invalidate();
+                self.textures.invalidate_assets(
+                    self.state.project.assets[before.assets.len()..]
+                        .iter()
+                        .map(Asset::id),
+                );
                 self.session.status = format!("inserted {created} selected keyframe(s)");
             }
             Some(_) => {
@@ -11175,12 +12210,13 @@ impl EditorApp {
         let last = selection.last_frame();
         let width = last.saturating_sub(first).saturating_add(1);
         let target_last = target_frame.saturating_add(width.saturating_sub(1));
+        let scene = self.session.current_q0rg_id;
         let frame_count = self
             .state
             .project
             .q0rgs
             .iter()
-            .find(|q0rg| q0rg.q0rg_id == self.state.project.meta.entry_q0rg_id)
+            .find(|q0rg| q0rg.q0rg_id == scene)
             .map(|q0rg| q0rg.frame_count)
             .unwrap_or(1);
         if target_last >= frame_count {
@@ -11211,17 +12247,12 @@ impl EditorApp {
             .iter()
             .filter_map(|frame| remap(*frame))
             .collect::<std::collections::BTreeSet<_>>();
-        if self
-            .camera()
-            .keys
-            .iter()
-            .any(|key| !selected_old.contains(&key.frame) && moved_frames.contains(&key.frame))
-        {
-            self.session.status = "camera keyframes cannot overwrite existing keys".to_string();
-            return;
-        }
-
+        // Keys already where the moved ones land give way to them, as a
+        // layer's frames do.
         let before = self.state.project.clone();
+        self.camera_mut()
+            .keys
+            .retain(|key| selected_old.contains(&key.frame) || !moved_frames.contains(&key.frame));
         for key in &mut self.camera_mut().keys {
             if selected_old.contains(&key.frame) {
                 key.frame = remap(key.frame).expect("validated camera frame remap");
@@ -11236,6 +12267,12 @@ impl EditorApp {
             }
         }
         self.camera_mut().keys.sort_by_key(|key| key.frame);
+        // Moved past where the camera ended: it runs on to them now.
+        let camera = self.camera_mut();
+        if camera.frame_count.is_some_and(|count| target_last >= count) {
+            camera.frame_count =
+                Some(target_last.saturating_add(1)).filter(|count| *count < frame_count);
+        }
         if q0s_format::v2::validate(&self.state.project).is_err() {
             self.state.project = before;
             self.session.status = "could not move camera frames".to_string();
@@ -11298,6 +12335,44 @@ impl EditorApp {
             .find(|q| q.q0rg_id == entry_id)
             .map(|q| q.frame_count)
             .unwrap_or(0);
+        // A camera that ends before its scene grows by itself, up to the
+        // scene's end; the layers keep their frames.
+        if let Some(length) = self
+            .camera()
+            .frame_count
+            .filter(|length| *length < old_count)
+        {
+            let grown = if frame < length {
+                length + 1
+            } else {
+                frame.saturating_add(1)
+            };
+            if grown <= old_count {
+                let before = self.state.project.clone();
+                let camera = self.camera_mut();
+                if frame < length {
+                    for key in &mut camera.keys {
+                        if key.frame >= frame {
+                            key.frame = key.frame.saturating_add(1);
+                        }
+                        if let Some(to_frame) = key.tween.to_frame() {
+                            if to_frame >= frame {
+                                key.tween = key.tween.with_to_frame(to_frame.saturating_add(1));
+                            }
+                        }
+                    }
+                    camera.keys.retain(|key| key.frame < grown);
+                    camera.keys.sort_by_key(|key| key.frame);
+                }
+                camera.frame_count = Some(grown).filter(|count| *count < old_count);
+                self.history.snapshot_with_session(&before, &self.session);
+                self.state.mark_dirty();
+                self.session.current_frame = frame;
+                self.session.pending_timeline_frame = None;
+                self.session.status = format!("the camera runs through frame {grown} now");
+                return;
+            }
+        }
         let Some(new_count) = (if frame >= old_count {
             frame.checked_add(1)
         } else {
@@ -11308,6 +12383,8 @@ impl EditorApp {
         };
 
         let before = self.state.project.clone();
+        // Grown past the scene's end, the camera runs with the scene again.
+        self.camera_mut().frame_count = None;
         if frame < old_count {
             for key in &mut self.camera_mut().keys {
                 if key.frame >= frame {
@@ -11371,7 +12448,16 @@ impl EditorApp {
             return;
         }
 
-        let state = self.state.project.camera_state_in(entry_id, target);
+        // Past the camera's end, the new key starts from where it last was.
+        let reach = self
+            .state
+            .project
+            .camera_frame_count(entry_id)
+            .saturating_sub(1);
+        let state = self
+            .state
+            .project
+            .camera_state_in(entry_id, target.min(reach));
         let before = self.state.project.clone();
         let old_count = self
             .state
@@ -11382,6 +12468,10 @@ impl EditorApp {
             .map(|q| q.frame_count)
             .unwrap_or(0);
         self.camera_mut().insert_key(target, state);
+        let camera = self.camera_mut();
+        if camera.frame_count.is_some_and(|count| target >= count) {
+            camera.frame_count = Some(new_count).filter(|count| *count < old_count);
+        }
         if target >= old_count {
             if let Some(entry) = self
                 .state
@@ -11402,6 +12492,107 @@ impl EditorApp {
         self.session.timeline_layer_selection = None;
         self.session.selection = Selection::None;
         self.session.status = format!("inserted camera keyframe at frame {}", target + 1);
+    }
+
+    /// Shift+F5 on the camera: takes the selected frames out of the camera
+    /// alone. Later keys move up, and the camera ends that much sooner; the
+    /// scene and its layers keep their frames and go on without it.
+    fn remove_camera_frames(&mut self) {
+        let scene = self.session.current_q0rg_id;
+        if !self.state.project.is_scene_root(scene) {
+            return;
+        }
+        let length = self.state.project.camera_frame_count(scene);
+        let selection = self
+            .session
+            .camera_timeline_selection
+            .unwrap_or_else(|| CameraTimelineSelection::single(self.session.current_frame));
+        let first = selection.first_frame();
+        if first >= length {
+            self.session.status = "the camera has already ended here".to_string();
+            return;
+        }
+        let last = selection.last_frame().min(length - 1);
+        let width = last - first + 1;
+        let before = self.state.project.clone();
+        let camera = self.camera_mut();
+        camera
+            .keys
+            .retain(|key| !(first..=last).contains(&key.frame));
+        for key in &mut camera.keys {
+            if key.frame > last {
+                key.frame -= width;
+            }
+            if let Some(to_frame) = key.tween.to_frame() {
+                key.tween = if (first..=last).contains(&to_frame) {
+                    Tween::None
+                } else if to_frame > last {
+                    key.tween.with_to_frame(to_frame - width)
+                } else {
+                    key.tween
+                };
+            }
+        }
+        camera.keys.sort_by_key(|key| key.frame);
+        let left = length - width;
+        camera.frame_count = Some(left);
+        self.history.snapshot_with_session(&before, &self.session);
+        self.state.mark_dirty();
+        self.session.camera_timeline_selection = Some(CameraTimelineSelection::single(
+            first.min(left.saturating_sub(1)),
+        ));
+        self.session.current_frame = first;
+        self.session.pending_timeline_frame = None;
+        self.session.status = if left == 0 {
+            "removed the camera's frames; the scene shows without it".to_string()
+        } else {
+            format!(
+                "removed {width} camera frame{}; the camera ends after frame {left}",
+                if width == 1 { "" } else { "s" }
+            )
+        };
+    }
+
+    /// Ends the camera after `length` frames, so the scene goes on without
+    /// it from there (keys past the end go), or with None lets it run to the
+    /// end of its scene again.
+    pub(crate) fn set_camera_length(&mut self, length: Option<u16>) {
+        let scene = self.session.current_q0rg_id;
+        if !self.state.project.is_scene_root(scene) {
+            return;
+        }
+        let timeline = self
+            .state
+            .project
+            .q0rgs
+            .iter()
+            .find(|q0rg| q0rg.q0rg_id == scene)
+            .map_or(0, |q0rg| q0rg.frame_count);
+        let length = length.filter(|length| *length < timeline);
+        if self.camera().frame_count == length {
+            return;
+        }
+        let before = self.state.project.clone();
+        let camera = self.camera_mut();
+        camera.frame_count = length;
+        if let Some(length) = length {
+            camera.keys.retain(|key| key.frame < length);
+            for key in &mut camera.keys {
+                if key
+                    .tween
+                    .to_frame()
+                    .is_some_and(|to_frame| to_frame >= length)
+                {
+                    key.tween = Tween::None;
+                }
+            }
+        }
+        self.history.snapshot_with_session(&before, &self.session);
+        self.state.mark_dirty();
+        self.session.status = match length {
+            Some(length) => format!("the camera ends after frame {length}"),
+            None => "the camera runs to the end of the scene".to_string(),
+        };
     }
 
     fn delete_camera_keyframe_at_current(&mut self) {
@@ -11620,13 +12811,6 @@ impl EditorApp {
             self.session.status = ROOM_READ_ONLY.to_string();
             return;
         }
-        if selected_cells.iter().any(|(layer_id, frame)| {
-            crate::audio::audio_clip_at_frame(&self.state.project, q0rg_id, *layer_id, *frame)
-                .is_some()
-        }) {
-            self.session.status = "audio frames cannot contain hold frames".to_string();
-            return;
-        }
 
         let before = self.state.project.clone();
         match crate::timeline_edit::insert_hold_frames_after_selected_cells(
@@ -11670,32 +12854,32 @@ impl EditorApp {
             }
         }
     }
-    pub(crate) fn audio_keyframe_at(
+    pub(crate) fn audio_keyframe_clip_at(
         &mut self,
-        q0rg_id: u16,
-        layer_id: u16,
+        clip_idx: usize,
         frame: u16,
         continue_audio: bool,
     ) -> bool {
-        if self.layer_refuses_timeline_edits(q0rg_id, layer_id) {
+        let Some(clip) = self.state.project.audio_clips.get(clip_idx).copied() else {
+            return false;
+        };
+        if self.layer_refuses_timeline_edits(clip.q0rg_id, clip.layer_id) {
             return false;
         }
         self.history
             .snapshot_with_session(&self.state.project, &self.session);
-        let changed = crate::audio::keyframe_audio(
+        let changed = crate::audio::keyframe_audio_clip(
             &mut self.state.project,
-            q0rg_id,
-            layer_id,
+            clip_idx,
             frame,
             continue_audio,
         );
         if changed {
             self.state.mark_dirty();
-            self.session.selection = Selection::None;
             self.session.status = if continue_audio {
                 "audio split; source continues in the new clip"
             } else {
-                "audio stops at the blank key"
+                "audio stopped at this frame"
             }
             .into();
             if self.session.playing {
@@ -11703,6 +12887,39 @@ impl EditorApp {
             }
         }
         changed
+    }
+
+    pub(crate) fn remove_audio_clip(&mut self, clip_idx: usize) -> bool {
+        let Some(clip) = self.state.project.audio_clips.get(clip_idx).copied() else {
+            return false;
+        };
+        if self.layer_refuses_timeline_edits(clip.q0rg_id, clip.layer_id) {
+            return false;
+        }
+        self.history
+            .snapshot_with_session(&self.state.project, &self.session);
+        self.state.project.audio_clips.remove(clip_idx);
+        self.state.mark_dirty();
+        self.session.status = "removed audio clip".to_string();
+        if self.session.playing {
+            let _ = self.refresh_audio_playback();
+        }
+        true
+    }
+
+    pub(crate) fn audio_keyframe_at(
+        &mut self,
+        q0rg_id: u16,
+        layer_id: u16,
+        frame: u16,
+        continue_audio: bool,
+    ) -> bool {
+        let Some(reference) =
+            crate::audio::audio_clip_at_frame(&self.state.project, q0rg_id, layer_id, frame)
+        else {
+            return false;
+        };
+        self.audio_keyframe_clip_at(reference.clip_idx, frame, continue_audio)
     }
 
     pub(crate) fn scrub_audio_at(&mut self, frame: u16) {
@@ -11854,6 +13071,11 @@ impl EditorApp {
                     self.history.snapshot_with_session(&before, &self.session);
                 }
                 self.state.mark_dirty();
+                self.textures.invalidate_assets(
+                    self.state.project.assets[before.assets.len()..]
+                        .iter()
+                        .map(Asset::id),
+                );
                 let frames = cells.into_iter().collect();
                 remap_selection_after_keyframes(
                     &before,
@@ -11879,7 +13101,8 @@ impl EditorApp {
                 }
                 self.session.current_frame = target;
                 self.session.pending_timeline_frame = None;
-                self.textures.invalidate();
+                // The render revision refreshes the timeline. Frozen artwork
+                // above gets new asset ids, so existing meshes stay valid.
                 self.session.status = format!("keyed frame {}", u32::from(target) + 1);
             }
             _ => {
@@ -11967,6 +13190,11 @@ impl EditorApp {
                 Some(created) if created > 0 => {
                     self.history.snapshot_with_session(&before, &self.session);
                     self.state.mark_dirty();
+                    self.textures.invalidate_assets(
+                        self.state.project.assets[before.assets.len()..]
+                            .iter()
+                            .map(Asset::id),
+                    );
                     let previous_frame = self.session.current_frame;
                     let focused_cell = self
                         .session
@@ -12016,7 +13244,6 @@ impl EditorApp {
                         self.session.current_frame = frame;
                     }
                     self.session.pending_timeline_frame = None;
-                    self.textures.invalidate();
                     self.session.status = format!("inserted {created} selected keyframe(s)");
                 }
                 Some(_) => {
@@ -12057,7 +13284,15 @@ impl EditorApp {
                     .iter()
                     .find(|layer| layer.layer_id == self.session.current_layer_id)
             })
-            .map(|layer| layer.has_keyframe(current))
+            .map(|layer| {
+                layer.has_keyframe(current)
+                    || (q0s_format::raster::active_placement_states_at(layer, current).is_empty()
+                        && self.state.project.audio_clips.iter().any(|clip| {
+                            clip.q0rg_id == self.session.current_q0rg_id
+                                && clip.layer_id == self.session.current_layer_id
+                                && clip.start_frame == current
+                        }))
+            })
             .unwrap_or(false);
         let target = if has_exact_key {
             current.saturating_add(1)
@@ -12108,7 +13343,15 @@ impl EditorApp {
                     .iter()
                     .find(|layer| layer.layer_id == self.session.current_layer_id)
             })
-            .map(|layer| layer.has_keyframe(current))
+            .map(|layer| {
+                layer.has_keyframe(current)
+                    || (q0s_format::raster::active_placement_states_at(layer, current).is_empty()
+                        && self.state.project.audio_clips.iter().any(|clip| {
+                            clip.q0rg_id == self.session.current_q0rg_id
+                                && clip.layer_id == self.session.current_layer_id
+                                && clip.start_frame == current
+                        }))
+            })
             .unwrap_or(false);
         let target = if has_exact_key {
             current.saturating_add(1)
@@ -12136,8 +13379,19 @@ impl EditorApp {
             self.session.status = ROOM_READ_ONLY.to_string();
             return false;
         }
-        if crate::audio::audio_clip_at_frame(&self.state.project, q0rg_id, layer_id, frame)
-            .is_some()
+        let has_visual_at_frame = self
+            .state
+            .project
+            .q0rgs
+            .iter()
+            .find(|q| q.q0rg_id == q0rg_id)
+            .and_then(|q| q.layers.iter().find(|layer| layer.layer_id == layer_id))
+            .is_some_and(|layer| {
+                !q0s_format::raster::active_placement_states_at(layer, frame).is_empty()
+            });
+        if !has_visual_at_frame
+            && crate::audio::audio_clip_at_frame(&self.state.project, q0rg_id, layer_id, frame)
+                .is_some()
         {
             return self.audio_keyframe_at(q0rg_id, layer_id, frame, false);
         }
@@ -12231,8 +13485,19 @@ impl EditorApp {
             self.session.status = ROOM_READ_ONLY.to_string();
             return 0;
         }
-        if crate::audio::audio_clip_at_frame(&self.state.project, q0rg_id, layer_id, frame)
-            .is_some()
+        let has_visual_at_frame = self
+            .state
+            .project
+            .q0rgs
+            .iter()
+            .find(|q| q.q0rg_id == q0rg_id)
+            .and_then(|q| q.layers.iter().find(|layer| layer.layer_id == layer_id))
+            .is_some_and(|layer| {
+                !q0s_format::raster::active_placement_states_at(layer, frame).is_empty()
+            });
+        if !has_visual_at_frame
+            && crate::audio::audio_clip_at_frame(&self.state.project, q0rg_id, layer_id, frame)
+                .is_some()
         {
             return usize::from(self.audio_keyframe_at(q0rg_id, layer_id, frame, true));
         }
@@ -12545,7 +13810,8 @@ impl EditorApp {
                     .id_source("q0editor_credits_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        let mark = q0credits::show(
+                        let look = crate::sweeper::mark_look(&self.sweeper.knock, Instant::now());
+                        let mark = q0credits::show_with(
                             ui,
                             &q0credits::Palette {
                                 accent: self.settings.theme.accent.to_color32(),
@@ -12556,6 +13822,7 @@ impl EditorApp {
                                 text_dim: self.settings.theme.text_dim.to_color32(),
                             },
                             self.session.credits_opened_at.elapsed().as_secs_f32(),
+                            look,
                         );
                         if crate::sweeper::knock_on_mark(&mut self.sweeper.knock, ui, mark) {
                             let first_time = !self.settings.sweeper.unlocked;
@@ -12881,7 +14148,8 @@ impl EditorApp {
         let Some(file) = dropped.first() else { return };
         let Some(path) = file.path.as_ref() else {
             self.session.status =
-                "drop a .q1s, .fla, .xfl, .q0l or .q0lang document from Explorer".to_string();
+                "drop a .q1s, .fla, .xfl, .q0l or .q0lang document from your file manager"
+                    .to_string();
             return;
         };
         let is_project = path
@@ -12987,129 +14255,20 @@ impl EditorApp {
         let Some(mut draft) = self.new_project_dialog.clone() else {
             return;
         };
-
-        let mut open = true;
-        let mut create = false;
-        let mut cancel = false;
-        crate::dialog::Dialog::new("Create project")
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(510.0)
-            .max_height((ctx.screen_rect().height() - 110.0).max(320.0))
-            .vscroll(true)
-            .fit_to_screen(ctx)
-            .show(ctx, |ui| {
-                ui.label(
-                    egui::RichText::new("Every story starts with a stage.")
-                        .strong()
-                        .size(24.0),
-                );
-                ui.label(
-                    egui::RichText::new(
-                        "Choose the stage, timing and initial timeline before the project is created.",
-                    )
-                    .color(self.settings.theme.text_dim.to_color32()),
-                );
-                ui.add_space(10.0);
-
-                ui.horizontal(|ui| {
-                    ui.label("Name");
-                    ui.add_sized(
-                        [410.0, 32.0],
-                        egui::TextEdit::singleline(&mut draft.name).hint_text("untitled"),
-                    );
-                });
-
-                ui.add_space(8.0);
-                crate::theme::section_heading(ui, "Stage preset", "Pick a format, then fine-tune the dimensions below.");
-                ui.horizontal_wrapped(|ui| {
-                    for (name, width, height) in [
-                        ("Classic", 640, 480), ("HD", 1280, 720),
-                        ("Full HD", 1920, 1080), ("Portrait", 1080, 1920),
-                    ] {
-                        let selected = draft.width == width && draft.height == height;
-                        if ui.add_sized([117.0, 54.0], egui::Button::new(
-                            format!("{name}\n{width} × {height}")).selected(selected).rounding(6.0)).clicked() {
-                            draft.width = width;
-                            draft.height = height;
-                        }
-                    }
-                });
-                ui.add_space(12.0);
-                ui.add_space(6.0);
-                egui::Grid::new("new_project_settings_grid")
-                    .num_columns(4)
-                    .spacing([18.0, 8.0])
-                    .show(ui, |ui| {
-                        ui.label("Width");
-                        ui.add(
-                            egui::DragValue::new(&mut draft.width)
-                                .clamp_range(1..=8192)
-                                .suffix(" px"),
-                        );
-
-                        ui.label("Height");
-                        ui.add(
-                            egui::DragValue::new(&mut draft.height)
-                                .clamp_range(1..=8192)
-                                .suffix(" px"),
-                        );
-                        ui.end_row();
-
-                        ui.label("Frame rate");
-                        ui.add(
-                            egui::DragValue::new(&mut draft.fps)
-                                .clamp_range(1..=240)
-                                .suffix(" fps"),
-                        );
-
-                        ui.label("Initial timeline");
-                        ui.add(
-                            egui::DragValue::new(&mut draft.frame_count)
-                                .clamp_range(1..=u16::MAX)
-                                .suffix(" frames"),
-                        );
-                        ui.end_row();
-                    });
-
-                let duration = f32::from(draft.frame_count) / f32::from(draft.fps.max(1));
-                ui.label(
-                    egui::RichText::new(format!(
-                        "{}x{} stage - {:.2} seconds",
-                        draft.width, draft.height, duration
-                    ))
-                    .color(self.settings.theme.text_dim.to_color32())
-                    .small(),
-                );
-                crate::dialog::footer(ui, |ui| {
-                    if crate::dialog::button(ui, "Create project", crate::dialog::Kind::Primary)
-                        .clicked()
-                    {
-                        create = true;
-                    }
-                    if crate::dialog::button(ui, "Cancel", crate::dialog::Kind::Secondary).clicked()
-                    {
-                        cancel = true;
-                    }
-                });
-                if ui.input(|input| input.key_pressed(egui::Key::Escape))
-                    && !ui.ctx().wants_keyboard_input()
-                {
-                    cancel = true;
-                }
-            });
-
-        if create {
-            self.new_project_dialog = None;
-            self.queue(Action::CreateProject(draft));
-        } else if cancel || !open {
-            self.new_project_dialog = None;
-        } else {
-            self.new_project_dialog = Some(draft);
+        let colors = crate::new_project::Colors {
+            accent: self.settings.theme.accent.to_color32(),
+            dim: self.settings.theme.text_dim.to_color32(),
+        };
+        match crate::new_project::show(ctx, &mut draft, &colors) {
+            crate::new_project::Outcome::Create => {
+                self.new_project_dialog = None;
+                self.queue(Action::CreateProject(draft));
+            }
+            crate::new_project::Outcome::Cancel => self.new_project_dialog = None,
+            crate::new_project::Outcome::Keep => self.new_project_dialog = Some(draft),
         }
     }
+
     fn render_unsaved_changes_dialog(&mut self, ctx: &Context) {
         let Some(action) = self.unsaved_action.as_ref() else {
             return;
@@ -13777,6 +14936,7 @@ impl EditorApp {
                                                 &ui.painter_at(preview_rect), project, candidate.id, 0, preview_rect,
                                                 textures, ui.ctx(), render_revision, preview_light, preview_dark,
                                             );
+                                            crate::ui::preview_card_overlay(ui, &response, rect, selected);
                                             if response.clicked() && !selected {
                                                 picked = Some(candidate.id);
                                             }
@@ -13838,6 +14998,30 @@ impl EditorApp {
             } else if cancel {
                 self.pending_asset_delete = None;
                 self.session.status = "asset deletion cancelled".to_string();
+            }
+        }
+
+        if let Some((items, references)) = self.pending_library_items_delete.clone() {
+            let count = items.len();
+            let title = format!("Delete {count} library items?");
+            let answer = crate::dialog::Confirm::new(
+                &title,
+                crate::dialog::Tone::Danger,
+                format!("{count} selected library items are used by {references} placement(s)."),
+            )
+            .id(egui::Id::new("delete_library_items_confirmation"))
+            .detail("Deleting them also removes every placement that uses them.")
+            .action("Delete items and placements", crate::dialog::Kind::Danger)
+            .cancel("Cancel")
+            .show(ctx);
+            let confirm = answer == Some(0);
+            let cancel = answer == Some(1);
+            if confirm {
+                self.pending_library_items_delete = None;
+                self.apply_library_items_delete(&items);
+            } else if cancel {
+                self.pending_library_items_delete = None;
+                self.session.status = "library deletion cancelled".to_string();
             }
         }
 
@@ -14219,6 +15403,18 @@ impl App for EditorApp {
 
     fn raw_input_hook(&mut self, ctx: &Context, raw_input: &mut egui::RawInput) {
         self.cursor.rewrite_input(raw_input);
+        // The interface size from Appearance: everything scales together, as
+        // if the screen had fewer pixels. Set when it changes, so the size
+        // egui's own Ctrl+plus and minus give stays until the next change.
+        #[cfg(not(target_os = "android"))]
+        {
+            let applied = egui::Id::new("q0editor.ui_scale_applied");
+            let scale = self.settings.ui_scale.clamp(0.5, 3.0);
+            if ctx.data(|data| data.get_temp::<f32>(applied)) != Some(scale) {
+                ctx.data_mut(|data| data.insert_temp(applied, scale));
+                ctx.set_zoom_factor(scale);
+            }
+        }
         // Sized from the whole screen, before a soft keyboard takes its share.
         #[cfg(target_os = "android")]
         crate::ui::apply_compact_zoom(ctx, raw_input.screen_rect);
@@ -14274,8 +15470,12 @@ impl App for EditorApp {
     }
 
     fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
+        crate::panels::library::set_shown_backgrounds(self.settings.library_backgrounds);
+        crate::tools::set_drawing_prefs(self.settings.drawing);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let started = std::time::Instant::now();
             self.update_frame(ctx, frame);
+            crate::fps::record(ctx, started.elapsed());
             // Every window of this frame has been shown: fade out the ones
             // that were closed.
             crate::dialog::fade_closed(ctx);
@@ -14386,8 +15586,9 @@ impl EditorApp {
                 self.session.status =
                     "an import is active; wait for it to finish before closing q0editor"
                         .to_string();
-            } else if self.q0enc.has_active_job() {
+            } else if self.q0enc.has_active_job() && !self.q0enc.is_cancelling() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.q0enc.open = true;
                 self.session.status =
                     "q0enc export is active; cancel it before closing q0editor".to_string();
             } else if self.has_dirty_documents() {
@@ -14432,7 +15633,16 @@ impl EditorApp {
         let menu_started = Instant::now();
         // F9 leaves the stage alone on screen, menus and tabs too.
         // New drawings on parented layers need ids to follow their parent,
-        // and links to layers that are gone are dropped.
+        // and links to layers that are gone are dropped. They were put where
+        // they show on the stage: first into their parent's space, so taking
+        // the id leaves them there.
+        if place_new_objects_under_parents(
+            &mut self.state.project,
+            self.session.current_q0rg_id,
+            self.session.current_frame,
+        ) {
+            self.state.mark_render_dirty();
+        }
         if q0s_format::parenting::tidy(&mut self.state.project) {
             self.state.mark_dirty();
         }
@@ -14562,6 +15772,7 @@ impl EditorApp {
             self.session
                 .clear_inactive_frame_selection(&self.state.project);
         }
+        crate::tools::settle_deselected_raw_edit(self);
         let selection_after_frame = self.session.history_pivot_state();
         let project_or_history_changed = self.history.snapshot_revision()
             != selection_history_revision
@@ -15379,6 +16590,7 @@ mod tests {
                 height: 1920,
                 fps: 30,
                 frame_count: 90,
+                ..NewProjectSpec::default()
             }),
         );
 
@@ -16309,6 +17521,30 @@ mod tests {
     #[test]
     fn f6_materializes_every_cell_in_a_multi_frame_selection() {
         let mut app = app_with_one_timeline_object(8);
+        app.state
+            .project
+            .assets
+            .push(Asset::Vector(q0s_format::v2::VectorAsset {
+                asset_id: 77,
+                paths: vec![q0s_format::v2::Path {
+                    closed: true,
+                    anchors: [(10.0, 10.0), (40.0, 10.0), (10.0, 40.0)]
+                        .into_iter()
+                        .map(|(x, y)| q0s_format::v2::Anchor {
+                            point: Vec2::new(x, y),
+                            in_handle: None,
+                            out_handle: None,
+                        })
+                        .collect(),
+                }],
+                fill: Some(q0s_format::v2::Rgba {
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                    a: 255,
+                }),
+                stroke: None,
+            }));
         let layer_id = app.session.current_layer_id;
         app.session.current_frame = 3;
         app.session.timeline_selection = Some(TimelineSelection {
@@ -16318,11 +17554,60 @@ mod tests {
             focus_frame: 3,
         });
 
-        app.handle(&Context::default(), Action::InsertKeyframe);
+        let ctx = Context::default();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(128.0, 128.0));
+        let render = |app: &mut EditorApp| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let painter = ctx
+                        .layer_painter(egui::LayerId::background())
+                        .with_clip_rect(rect);
+                    let view = crate::render::StageView {
+                        origin: rect.min,
+                        stage_rect: rect,
+                        scale: 1.0,
+                        edit_transform: Affine::IDENTITY,
+                    };
+                    crate::render::render_stage_with_revision(
+                        &painter,
+                        &app.state.project,
+                        app.session.current_q0rg_id,
+                        app.session.current_frame,
+                        &view,
+                        &mut app.textures,
+                        ctx,
+                        (0, app.state.render_revision()),
+                    );
+                },
+            );
+        };
+        render(&mut app);
+        let built = app.textures.vector_render_geometry_build_count();
+        assert!(built > 0);
+        app.handle(&ctx, Action::InsertKeyframe);
+        render(&mut app);
+        assert_eq!(app.textures.vector_render_geometry_build_count(), built);
 
         let layer = &app.state.project.q0rgs[0].layers[0];
         assert!(layer.has_keyframe(2));
         assert!(layer.has_keyframe(3));
+
+        app.session.tool_state = crate::state::ToolState::DraggingPlacement {
+            q0rg_id: app.session.current_q0rg_id,
+            layer_id,
+            placement_idx: 2,
+            start_cursor: Vec2::new(0.0, 0.0),
+            cursor_offset: Vec2::new(0.0, 0.0),
+            pivot_cursor_offset: None,
+        };
+        app.handle(&ctx, Action::InsertKeyframe);
+        assert!(app.state.project.q0rgs[0].layers[0].has_keyframe(4));
+        render(&mut app);
+        assert_eq!(app.textures.vector_render_geometry_build_count(), built);
     }
 
     #[test]
@@ -17308,7 +18593,7 @@ mod tests {
     }
 
     #[test]
-    fn break_apart_refuses_when_child_symbol_contains_active_fx() {
+    fn break_apart_preserves_fx_on_lifted_child_placements() {
         let mut app = EditorApp::default();
         app.state.project.assets.push(Asset::Vector(VectorAsset {
             asset_id: 77,
@@ -17365,14 +18650,21 @@ mod tests {
             layer_id: 1,
             placement_idx: 0,
         };
-        let before = app.state.project.clone();
-
-        assert!(!app.can_break_apart_selection());
+        let fx = app
+            .state
+            .project
+            .q0rgs
+            .iter()
+            .find(|q| q.q0rg_id == 2)
+            .unwrap()
+            .layers[0]
+            .placements[0]
+            .fx;
+        assert!(app.can_break_apart_selection());
         app.handle(&Context::default(), Action::BreakApartSelection);
-
-        assert_eq!(app.state.project, before);
-        assert!(app.session.status.contains("active FX"));
-        assert!(app.session.status.contains("never silently destroyed"));
+        let lifted = &app.state.project.q0rgs[0].layers[0].placements[0];
+        assert_eq!(lifted.target, Target::Asset(77));
+        assert_eq!(lifted.fx, fx);
     }
 
     #[test]
@@ -18003,6 +19295,8 @@ mod tests {
                     hidden: false,
                     locked: false,
                     mask_preview: false,
+                    raster: false,
+                    fx: Default::default(),
                 },
             );
         }
@@ -18017,6 +19311,8 @@ mod tests {
                     hidden: false,
                     locked: false,
                     mask_preview: false,
+                    raster: false,
+                    fx: Default::default(),
                 },
             );
         }
@@ -18492,8 +19788,20 @@ mod tests {
             app.session.timeline_selection,
             Some(crate::state::TimelineSelection::single(1, 2))
         );
-        assert_eq!(app.state.project.q0rgs[0].frame_count, 26);
+        // Animate-style: dropping a long sound never stretches the timeline;
+        // it plays as far as the timeline currently reaches and expands automatically
+        // when the timeline grows.
+        assert_eq!(app.state.project.q0rgs[0].frame_count, 4);
+        assert_eq!(
+            q0s_format::v2::audio_clip_end_frame(&app.state.project, clip),
+            Some(4)
+        );
         q0s_format::v2::validate(&app.state.project).expect("audio timeline project");
+        app.state.project.q0rgs[0].frame_count = 30;
+        assert_eq!(
+            q0s_format::v2::audio_clip_end_frame(&app.state.project, clip),
+            Some(26)
+        );
     }
 
     #[test]
@@ -18519,10 +19827,9 @@ mod tests {
         app.handle(&Context::default(), Action::InsertKeyframe);
         app.handle(&Context::default(), Action::InsertBlankKeyframe);
 
-        // The keyframe splits the clip at frame 8 and keeps the source
-        // position; the blank keyframe that follows it stops the sound.
+        // F6 splits the pure-audio clip at frame 8 preserving source position;
+        // F7 on the next frame stops the second clip cleanly.
         let layer = &app.state.project.q0rgs[0].layers[0];
-        assert_eq!(layer.explicit_keyframes, vec![2, 8, 9]);
         assert!(layer.placements.is_empty(), "audio keys hold no artwork");
         let clips = &app.state.project.audio_clips;
         assert_eq!(clips.len(), 2);
@@ -18535,12 +19842,12 @@ mod tests {
             (8, Some(1))
         );
         assert_eq!(clips[1].source_offset_samples, 12_000);
-        assert!(app.session.status.contains("audio stops at the blank key"));
+        assert!(app.session.status.contains("audio stopped"));
         q0s_format::v2::validate(&app.state.project).expect("audio keyframe project");
     }
 
     #[test]
-    fn frame_clipboard_paste_ends_audio_at_its_key_but_cannot_replace_the_clip_start() {
+    fn frame_clipboard_paste_coexists_with_audio_on_the_same_layer() {
         let mut app = app_with_one_timeline_object(30);
         app.state.project.q0rgs[0].layers.push(Layer {
             layer_id: 2,
@@ -18574,8 +19881,8 @@ mod tests {
         app.session.timeline_selection = Some(TimelineSelection::single(2, 8));
         app.handle(&Context::default(), Action::Paste);
 
-        // A pasted key ends the clip like any other key on its layer, so the
-        // artwork starts where the sound stops.
+        // Pasting visual keyframes onto a layer with audio keeps the sound playing
+        // uninterrupted alongside the artwork.
         let audio_layer = app.state.project.q0rgs[0]
             .layers
             .iter()
@@ -18585,16 +19892,21 @@ mod tests {
         assert_eq!(audio_layer.placements[0].frame, 8);
         assert_eq!(app.state.project.audio_clips.len(), 1);
         let clip = crate::audio::audio_clip_ref(&app.state.project, 0).expect("audio clip");
-        assert_eq!((clip.start_frame, clip.end_frame_exclusive), (2, 8));
+        assert_eq!((clip.start_frame, clip.end_frame_exclusive), (2, 26));
         q0s_format::v2::validate(&app.state.project).expect("audio clipboard project");
 
-        // Artwork can never share a frame with the sound itself.
-        let before = app.state.project.clone();
+        // Artwork can also be pasted directly onto the sound's start frame.
         app.session.current_frame = 2;
         app.session.timeline_selection = Some(TimelineSelection::single(2, 2));
         app.handle(&Context::default(), Action::Paste);
-        assert!(app.session.status.contains("audio range"));
-        assert_eq!(app.state.project, before);
+        let audio_layer = app.state.project.q0rgs[0]
+            .layers
+            .iter()
+            .find(|layer| layer.layer_id == 2)
+            .expect("audio layer");
+        assert!(audio_layer.placements.iter().any(|p| p.frame == 2));
+        q0s_format::v2::validate(&app.state.project)
+            .expect("audio and artwork share frame cleanly");
     }
 
     #[test]
@@ -18949,6 +20261,64 @@ mod tests {
         app.handle(&ctx, Action::Undo);
         assert!(app.state.project.runtime.camera.has_keyframe(10));
         assert_eq!(app.state.project.q0rgs, artwork_before);
+    }
+
+    #[test]
+    fn camera_frames_overwrite_come_out_alone_and_the_camera_can_end_early() {
+        let mut app = EditorApp::default();
+        let ctx = Context::default();
+        app.state.project.q0rgs[0].frame_count = 12;
+        let artwork_before = app.state.project.q0rgs.clone();
+        let rest = app.state.project.default_camera_state();
+        let key = |frame: u16, x: f32| q0s_format::v2::CameraKey {
+            frame,
+            state: q0s_format::v2::CameraState {
+                center_x: x,
+                ..rest
+            },
+            tween: Tween::None,
+        };
+        app.state.project.runtime.camera.enabled = true;
+        app.state.project.runtime.camera.keys = vec![key(0, 10.0), key(4, 20.0), key(8, 30.0)];
+        app.session.camera_track_selected = true;
+        let frames = |app: &EditorApp| {
+            app.state
+                .project
+                .runtime
+                .camera
+                .keys
+                .iter()
+                .map(|key| key.frame)
+                .collect::<Vec<_>>()
+        };
+
+        // A moved key replaces the one where it lands.
+        let selection = CameraTimelineSelection::single(4);
+        app.session.camera_timeline_selection = Some(selection);
+        app.handle(&ctx, Action::MoveCameraFrames(selection, 8));
+        assert_eq!(frames(&app), vec![0, 8]);
+        assert_eq!(
+            app.state.project.runtime.camera.keys[1].state.center_x,
+            20.0
+        );
+
+        // Shift+F5 takes frames out of the camera only.
+        app.session.camera_timeline_selection = Some(CameraTimelineSelection {
+            anchor_frame: 2,
+            focus_frame: 3,
+        });
+        app.handle(&ctx, Action::RemoveFrame);
+        assert_eq!(frames(&app), vec![0, 6]);
+        assert_eq!(app.state.project.runtime.camera.frame_count, Some(10));
+        assert_eq!(app.state.project.q0rgs, artwork_before);
+        assert_eq!(app.state.project.camera_state_at(10), rest);
+
+        app.set_camera_length(Some(5));
+        assert_eq!(frames(&app), vec![0]);
+        app.set_camera_length(None);
+        assert_eq!(app.state.project.camera_frame_count(1), 12);
+        app.handle(&ctx, Action::Undo);
+        assert_eq!(app.state.project.runtime.camera.frame_count, Some(5));
     }
 
     #[test]
@@ -19611,35 +20981,47 @@ mod tests {
     }
 
     #[test]
-    fn a_sound_is_not_dropped_onto_another() {
+    fn sounds_can_overlap_on_the_same_layer_and_pack_into_visual_lanes() {
         let mut app = app_with_a_sound();
+        let layers_before = app.state.project.q0rgs[0].layers.len();
         app.handle(
             &Context::default(),
-            Action::PlaceLibraryItemOnTimeline(LibraryItem::Asset(77), 1, 30),
+            Action::PlaceLibraryItemOnTimeline(LibraryItem::Asset(77), 1, 10),
         );
-        let second = app
-            .state
-            .project
-            .audio_clips
-            .iter()
-            .position(|clip| clip.start_frame == 30)
-            .expect("second sound");
-        let layer = app.state.project.audio_clips[second].layer_id;
-        app.handle(
-            &Context::default(),
-            Action::EditAudioClip(second, layer, 5, 29),
-        );
-        if layer == 1 {
-            assert_eq!(app.state.project.audio_clips[second].start_frame, 30);
-            assert!(app.session.status.contains("another sound"));
-        }
+        // Overlapping sounds stay on the target layer without creating extra layers.
+        assert_eq!(app.state.project.q0rgs[0].layers.len(), layers_before);
+        assert_eq!(app.state.project.audio_clips.len(), 2);
+        assert_eq!(app.state.project.audio_clips[1].layer_id, 1);
+        assert_eq!(app.state.project.audio_clips[1].start_frame, 10);
+        q0s_format::v2::validate(&app.state.project).expect("overlapping clips on one layer");
+
+        // Dragging one clip further onto another is allowed and mixes cleanly.
+        app.handle(&Context::default(), Action::EditAudioClip(1, 1, 5, 29));
+        assert_eq!(app.state.project.audio_clips[1].start_frame, 5);
+        let (lanes, lane_count) =
+            crate::audio::audio_clip_lanes_for_layer(&app.state.project, 1, 1, 40);
+        assert_eq!(lane_count, 2);
+        assert_eq!(lanes.len(), 2);
+        assert_ne!(lanes[0].1, lanes[1].1);
+
+        // Undo reverts the move and then the placement cleanly.
+        app.handle(&Context::default(), Action::Undo);
+        assert_eq!(app.state.project.audio_clips[1].start_frame, 10);
+        app.handle(&Context::default(), Action::Undo);
+        assert_eq!(app.state.project.audio_clips.len(), 1);
     }
 
     #[test]
-    fn a_sound_that_does_not_fit_gets_a_layer_of_its_own() {
+    fn a_sound_dropped_on_a_locked_layer_gets_a_layer_of_its_own() {
         let mut app = app_with_a_sound();
+        app.state.project.layer_metadata.insert(
+            LayerKey::new(1, 1),
+            LayerMetadata {
+                locked: true,
+                ..Default::default()
+            },
+        );
         let layers_before = app.state.project.q0rgs[0].layers.len();
-        // Frame 10 is inside the first sound.
         app.handle(
             &Context::default(),
             Action::PlaceLibraryItemOnTimeline(LibraryItem::Asset(77), 1, 10),
@@ -19652,6 +21034,37 @@ mod tests {
         app.handle(&Context::default(), Action::Undo);
         assert_eq!(app.state.project.q0rgs[0].layers.len(), layers_before);
         assert_eq!(app.state.project.audio_clips.len(), 1);
+    }
+
+    #[test]
+    fn fx_change_keeps_render_revision_and_bounds_cache_warm() {
+        let mut app = app_with_one_timeline_object(10);
+        let tab_id = app.active_project_tab_id().unwrap_or(0);
+        let rev_before = app.state.render_revision();
+        let bounds = app
+            .textures
+            .take_placement_bounds_cache(&app.state.project, (tab_id, rev_before));
+        app.textures
+            .store_placement_bounds_cache(bounds, (tab_id, rev_before));
+
+        app.state.project.q0rgs[0].layers[0].placements[0]
+            .fx
+            .opacity = 0.4;
+        app.mark_placement_fx_changed(&[(1, 1, 0)]);
+
+        assert_eq!(
+            app.state.render_revision(),
+            rev_before,
+            "live FX edits must not bump render_revision or nuke vector/bounds caches"
+        );
+        let active = app.textures.scoped_active_placement_states_at(
+            &app.state.project,
+            (tab_id, rev_before),
+            1,
+            &app.state.project.q0rgs[0].layers[0],
+            0,
+        );
+        assert!((active[0].fx.opacity - 0.4).abs() < 1.0e-5);
     }
 
     #[test]
@@ -19734,6 +21147,7 @@ mod tests {
         let mut track = q0s_format::v2::CameraTrack {
             enabled: true,
             keys: Vec::new(),
+            frame_count: None,
         };
         let at = |x: f32| q0s_format::v2::CameraState {
             center_x: x,
@@ -19755,5 +21169,305 @@ mod tests {
         assert_eq!(track.keys[0].tween, Tween::Linear { to_frame: 4 });
         assert_eq!(track.keys[1].frame, 4);
         assert_eq!(track.keys[1].tween, Tween::Linear { to_frame: 10 });
+    }
+
+    #[test]
+    fn break_apart_works_for_multi_and_mixed_selections_in_one_undo_step() {
+        let mut app = EditorApp::default();
+        let make_rect = |asset_id: u16, x: f32| {
+            Asset::Vector(VectorAsset {
+                asset_id,
+                paths: vec![VPath {
+                    anchors: [(x, 0.0), (x + 20.0, 0.0), (x + 20.0, 20.0), (x, 20.0)]
+                        .into_iter()
+                        .map(|(px, py)| Anchor {
+                            point: Vec2::new(px, py),
+                            in_handle: None,
+                            out_handle: None,
+                        })
+                        .collect(),
+                    closed: true,
+                }],
+                fill: Some(q0s_format::v2::Rgba {
+                    r: 200,
+                    g: 50,
+                    b: 50,
+                    a: 255,
+                }),
+                stroke: None,
+            })
+        };
+        app.state.project.assets.push(make_rect(10, 0.0));
+        app.state.project.assets.push(make_rect(11, 0.0));
+        app.state.project.assets.push(make_rect(12, 100.0));
+        app.state.project.q0rgs.push(Q0rg {
+            q0rg_id: 2,
+            name: "SymA".into(),
+            frame_count: 1,
+            script: String::new(),
+            layers: vec![Layer {
+                layer_id: 1,
+                name: "L".into(),
+                placements: vec![Placement {
+                    pivot: None,
+                    instance_id: 1,
+                    frame: 0,
+                    target: Target::Asset(10),
+                    transform: Transform2D::IDENTITY,
+                    tween: Tween::None,
+                    fx: q0s_format::v2::PlacementFx::default(),
+                }],
+                timeline_frame_count: Some(1),
+                explicit_keyframes: vec![0],
+            }],
+        });
+        app.state.project.q0rgs.push(Q0rg {
+            q0rg_id: 3,
+            name: "SymB".into(),
+            frame_count: 1,
+            script: String::new(),
+            layers: vec![Layer {
+                layer_id: 1,
+                name: "L".into(),
+                placements: vec![Placement {
+                    pivot: None,
+                    instance_id: 2,
+                    frame: 0,
+                    target: Target::Asset(11),
+                    transform: Transform2D::IDENTITY,
+                    tween: Tween::None,
+                    fx: q0s_format::v2::PlacementFx::default(),
+                }],
+                timeline_frame_count: Some(1),
+                explicit_keyframes: vec![0],
+            }],
+        });
+        let root_layer = &mut app.state.project.q0rgs[0].layers[0];
+        root_layer.push_placement(Placement {
+            pivot: None,
+            instance_id: 10,
+            frame: 0,
+            target: Target::Q0rg(2),
+            transform: Transform2D {
+                tx: 10.0,
+                ty: 0.0,
+                ..Transform2D::IDENTITY
+            },
+            tween: Tween::None,
+            fx: q0s_format::v2::PlacementFx::default(),
+        });
+        root_layer.push_placement(Placement {
+            pivot: None,
+            instance_id: 11,
+            frame: 0,
+            target: Target::Q0rg(3),
+            transform: Transform2D {
+                tx: 50.0,
+                ty: 0.0,
+                ..Transform2D::IDENTITY
+            },
+            tween: Tween::None,
+            fx: q0s_format::v2::PlacementFx::default(),
+        });
+        root_layer.push_placement(Placement {
+            pivot: None,
+            instance_id: 12,
+            frame: 0,
+            target: Target::Asset(12),
+            transform: Transform2D::IDENTITY,
+            tween: Tween::None,
+            fx: q0s_format::v2::PlacementFx::default(),
+        });
+
+        let before = app.state.project.clone();
+        // Mixed selection: raw fill (idx 2) + two symbols (idx 0, idx 1).
+        app.session.selection = Selection::RawParts {
+            fills: vec![PathRef {
+                q0rg_id: 1,
+                layer_id: 1,
+                placement_idx: 2,
+                path_idx: 0,
+            }],
+            strokes: Vec::new(),
+            stroke_segments: Vec::new(),
+            objects: vec![
+                PlacementRef {
+                    q0rg_id: 1,
+                    layer_id: 1,
+                    placement_idx: 0,
+                },
+                PlacementRef {
+                    q0rg_id: 1,
+                    layer_id: 1,
+                    placement_idx: 1,
+                },
+            ],
+        };
+        assert!(app.can_break_apart_selection());
+        app.handle(&Context::default(), Action::BreakApartSelection);
+
+        let placements = &app.state.project.q0rgs[0].layers[0].placements;
+        assert_eq!(placements.len(), 3);
+        assert!(
+            placements
+                .iter()
+                .all(|pl| matches!(pl.target, Target::Asset(_))
+                    && pl.transform == Transform2D::IDENTITY),
+            "all selected symbols must break apart into identity raw vector assets"
+        );
+        assert!(
+            matches!(&app.session.selection, Selection::Paths(paths) if paths.len() == 3),
+            "selection must keep the existing raw fill plus both newly broken-apart raw paths, got {:?}",
+            app.session.selection
+        );
+
+        // Single undo restores both symbols cleanly.
+        app.handle(&Context::default(), Action::Undo);
+        assert_eq!(app.state.project, before);
+    }
+
+    #[test]
+    fn delete_multiple_used_library_items_prompts_once_and_deletes_atomically() {
+        let mut app = EditorApp::default();
+        app.state.project.assets.push(Asset::Vector(VectorAsset {
+            asset_id: 50,
+            paths: Vec::new(),
+            fill: None,
+            stroke: None,
+        }));
+        app.state.project.q0rgs.push(Q0rg {
+            q0rg_id: 2,
+            name: "UsedSym".into(),
+            frame_count: 1,
+            script: String::new(),
+            layers: vec![Layer {
+                layer_id: 1,
+                name: "L".into(),
+                placements: Vec::new(),
+                timeline_frame_count: Some(1),
+                explicit_keyframes: vec![0],
+            }],
+        });
+        let root_layer = &mut app.state.project.q0rgs[0].layers[0];
+        root_layer.push_placement(Placement {
+            pivot: None,
+            instance_id: 1,
+            frame: 0,
+            target: Target::Q0rg(2),
+            transform: Transform2D::IDENTITY,
+            tween: Tween::None,
+            fx: q0s_format::v2::PlacementFx::default(),
+        });
+        root_layer.push_placement(Placement {
+            pivot: None,
+            instance_id: 2,
+            frame: 0,
+            target: Target::Asset(50),
+            transform: Transform2D::IDENTITY,
+            tween: Tween::None,
+            fx: q0s_format::v2::PlacementFx::default(),
+        });
+        let before = app.state.project.clone();
+
+        app.handle(
+            &Context::default(),
+            Action::DeleteLibraryItems(vec![LibraryItem::Q0rg(2), LibraryItem::Asset(50)]),
+        );
+        let (pending_items, refs) = app
+            .pending_library_items_delete
+            .take()
+            .expect("used multi-selection must ask for one batch confirmation instead of refusing");
+        assert_eq!(pending_items.len(), 2);
+        assert_eq!(refs, 2);
+
+        app.apply_library_items_delete(&pending_items);
+        assert!(!app.state.project.q0rgs.iter().any(|q| q.q0rg_id == 2));
+        assert!(!app.state.project.assets.iter().any(|a| a.id() == 50));
+        assert!(app.state.project.q0rgs[0].layers[0].placements.is_empty());
+
+        // Single undo restores both deleted library items and their stage placements.
+        app.handle(&Context::default(), Action::Undo);
+        assert_eq!(app.state.project, before);
+    }
+
+    #[test]
+    fn enter_q0rg_in_place_jumps_and_scrolls_to_symbol_current_frame() {
+        let mut app = EditorApp::default();
+        let stage_id = app.state.project.meta.entry_q0rg_id;
+        app.state.project.q0rgs[0].frame_count = 100;
+
+        let mut child = app.state.project.q0rgs[0].clone();
+        child.q0rg_id = 2;
+        child.name = "LoopSymbol".to_string();
+        child.frame_count = 10;
+        child.layers[0].layer_id = 10;
+        child.layers[0].placements.clear();
+        app.state.project.q0rgs.push(child);
+
+        let fx = q0s_format::v2::PlacementFx {
+            q0rg_playback: q0s_format::v2::Q0rgPlayback {
+                mode: q0s_format::v2::Q0rgPlaybackMode::SingleFrame,
+                single_frame: 7,
+                ..q0s_format::v2::Q0rgPlayback::default()
+            },
+            ..q0s_format::v2::PlacementFx::default()
+        };
+        let layer_id = app.state.project.q0rgs[0].layers[0].layer_id;
+        app.state.project.q0rgs[0].layers[0].placements.clear();
+        app.state.project.q0rgs[0].layers[0].push_placement(Placement {
+            pivot: None,
+            instance_id: 1,
+            frame: 0,
+            target: Target::Q0rg(2),
+            transform: Transform2D::IDENTITY,
+            tween: Tween::None,
+            fx,
+        });
+        // Also place a looping instance at index 1.
+        app.state.project.q0rgs[0].layers[0].push_placement(Placement {
+            pivot: None,
+            instance_id: 2,
+            frame: 0,
+            target: Target::Q0rg(2),
+            transform: Transform2D::IDENTITY,
+            tween: Tween::None,
+            fx: q0s_format::v2::PlacementFx::default(),
+        });
+
+        let ctx = Context::default();
+        app.session.current_q0rg_id = stage_id;
+        app.session.current_frame = 43;
+
+        // 1. SingleFrame(7): entering in place must land on frame 7 and scroll timeline there.
+        app.handle(
+            &ctx,
+            Action::EnterQ0rgInPlace {
+                q0rg_id: 2,
+                layer_id,
+                placement_idx: 0,
+            },
+        );
+        assert_eq!(app.session.current_q0rg_id, 2);
+        assert_eq!(app.session.current_frame, 7);
+        assert_eq!(app.session.timeline_scroll_to_frame, Some((2, 7)));
+
+        // Exiting returns to parent frame 43 and scrolls timeline back to 43.
+        app.handle(&ctx, Action::ExitQ0rg);
+        assert_eq!(app.session.current_q0rg_id, stage_id);
+        assert_eq!(app.session.current_frame, 43);
+        assert_eq!(app.session.timeline_scroll_to_frame, Some((stage_id, 43)));
+
+        // 2. Default looping 10-frame symbol at parent frame 43 -> local frame 43 % 10 = 3.
+        app.handle(
+            &ctx,
+            Action::EnterQ0rgInPlace {
+                q0rg_id: 2,
+                layer_id,
+                placement_idx: 1,
+            },
+        );
+        assert_eq!(app.session.current_q0rg_id, 2);
+        assert_eq!(app.session.current_frame, 3);
+        assert_eq!(app.session.timeline_scroll_to_frame, Some((2, 3)));
     }
 }

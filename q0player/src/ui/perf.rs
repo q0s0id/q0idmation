@@ -265,15 +265,23 @@ impl PerfLog {
         }
     }
 
+    #[cfg(feature = "native-ui")]
     pub fn captured(&self) -> usize {
         self.history.len()
     }
 
     /// The log, under `header`: what the app knows about the movie, window
     /// and caches.
+    #[cfg(feature = "native-ui")]
     pub fn report(&self, header: &str) -> String {
+        self.report_titled("q0player performance log", header)
+    }
+
+    /// The log under a custom `title` and `header`.
+    pub fn report_titled(&self, title: &str, header: &str) -> String {
         let mut out = String::with_capacity(32 * 1024);
-        out.push_str("q0player performance log\n");
+        out.push_str(title);
+        out.push('\n');
         out.push_str(&format!(
             "version={} build={} os={} arch={}\n",
             env!("CARGO_PKG_VERSION"),

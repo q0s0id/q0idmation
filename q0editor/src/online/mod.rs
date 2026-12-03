@@ -3,6 +3,7 @@
 mod chat;
 #[cfg(test)]
 mod freeze;
+mod history;
 mod keep;
 mod presence;
 #[cfg(test)]
@@ -15,11 +16,12 @@ use crate::state::{History, ToolState};
 pub(crate) use chat::CANVAS_RECT;
 use egui::Context;
 pub(crate) use presence::{paint_stage_edits, paint_timeline_markers, timeline_people};
+use q0online::delta::WireEvent;
 use q0online::{Member, OperationRequest, Presence, ProjectPatch, Rank, RoomEvent, RoomPolicy};
 use q0s_format::v2::ProjectV2;
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use transport::{Command, FriendAction, Reply, Transport};
 
@@ -54,7 +56,7 @@ pub struct RoomSnapshot {
 #[derive(Deserialize)]
 pub struct EventBatch {
     #[serde(default)]
-    pub events: Vec<RoomEvent>,
+    pub events: Vec<WireEvent>,
     pub revision: u64,
     #[serde(default, deserialize_with = "member_list")]
     pub members: Vec<Member>,
@@ -234,10 +236,11 @@ pub struct RoomSession {
     presence: Vec<PresenceRow>,
     invites: Vec<RoomInviteRow>,
     pending: Option<Pending>,
-    events: BTreeMap<u64, RoomEvent>,
+    events: BTreeMap<u64, WireEvent>,
     local_revision: u64,
     changed_at: Option<Instant>,
-    history: Option<bool>,
+    history: history::PersonalHistory,
+    history_requests: VecDeque<bool>,
     last_presence: Instant,
     sent_presence: Option<(u16, u16, u16)>,
     sync_job: Option<sync::Job>,
@@ -475,17 +478,59 @@ impl Online {
         self.rejected_drafts.push(project);
         self.view.recovery_hidden = false;
     }
-    pub fn request_history(&mut self, redo: bool) {
+    fn request_history(&mut self, app: &mut EditorApp, ctx: &Context, redo: bool) {
+        let allowed = self
+            .my_member()
+            .is_some_and(|member| !member.banned && member.rank != Rank::Viewer);
+        if !allowed {
+            return;
+        }
         if let Some(room) = &mut self.room {
-            room.history = Some(redo);
-            self.say(
-                if redo {
-                    "redoing your latest undone edit"
-                } else {
-                    "undoing your latest edit"
-                },
-                Tone::Info,
-            );
+            if room.history_requests.len() < crate::state::HISTORY_CAP {
+                room.history_requests.push_back(redo);
+            }
+        }
+        if self.editing_tab(app.active_project_tab_id()) && editor_idle(app, ctx) {
+            self.apply_history_requests(app);
+        }
+        ctx.request_repaint();
+    }
+    fn apply_history_requests(&mut self, app: &mut EditorApp) {
+        let allowed = self
+            .my_member()
+            .is_some_and(|member| !member.banned && member.rank != Rank::Viewer);
+        let Some(room) = &mut self.room else { return };
+        room.history.record(&mut app.history, &app.state.project);
+        if !allowed {
+            room.history_requests.clear();
+            return;
+        }
+        let mut notice = None;
+        for redo in room.history_requests.drain(..) {
+            match room.history.apply(&app.state.project, redo) {
+                Ok(Some(project)) => {
+                    replace_project(app, project);
+                    room.local_revision = app.state.revision();
+                    room.changed_at = Some(Instant::now() - SYNC_DEBOUNCE);
+                    app.session.status = if redo { "redo" } else { "undo" }.into();
+                    notice = None;
+                }
+                Ok(None) => {
+                    app.session.status = if redo {
+                        "nothing to redo"
+                    } else {
+                        "nothing to undo"
+                    }
+                    .into()
+                }
+                Err(message) => {
+                    app.session.status = message.clone();
+                    notice = Some(message);
+                }
+            }
+        }
+        if let Some(message) = notice {
+            self.say(message, Tone::Warning);
         }
     }
     fn actor(&self) -> Option<i64> {
@@ -780,8 +825,17 @@ impl Online {
             }
             Reply::Event { room, event } => {
                 if let Some(session) = self.room.as_mut().filter(|r| r.id == room) {
-                    if event.revision > session.revision {
-                        session.events.insert(event.revision, event);
+                    if event.revision > session.revision
+                        && (!event.patch.is_compact()
+                            || self
+                                .transport
+                                .as_ref()
+                                .is_none_or(Transport::accepts_delta_events))
+                    {
+                        session.events.entry(event.revision).or_insert(event);
+                        if let Some(transport) = &self.transport {
+                            transport.seen(session.received_revision());
+                        }
                     }
                 }
             }
@@ -789,9 +843,6 @@ impl Online {
                 self.learn(batch.people.values().cloned());
                 let chat = std::mem::take(&mut batch.chat);
                 self.room_chat_arrived(&room, chat);
-                if self.room.as_ref().is_some_and(|session| session.id == room) {
-                    self.note_remote_edits(&batch.events);
-                }
                 if let Some(session) = self.room.as_mut().filter(|r| r.id == room) {
                     session.members = batch.members;
                     session.invites.retain(|invite| {
@@ -807,8 +858,14 @@ impl Online {
                         .filter_map(|row| serde_json::from_value(row).ok())
                         .collect();
                     for event in batch.events {
-                        if event.revision > session.revision {
-                            session.events.insert(event.revision, event);
+                        if event.revision > session.revision
+                            && (!event.patch.is_compact()
+                                || self
+                                    .transport
+                                    .as_ref()
+                                    .is_none_or(Transport::accepts_delta_events))
+                        {
+                            session.events.entry(event.revision).or_insert(event);
                         }
                     }
                     if let Some(transport) = &self.transport {
@@ -966,7 +1023,8 @@ impl Online {
                     events: BTreeMap::new(),
                     local_revision: app.state.revision(),
                     changed_at: None,
-                    history: None,
+                    history: Default::default(),
+                    history_requests: Default::default(),
                     last_presence: Instant::now() - Duration::from_secs(60),
                     sent_presence: None,
                     sync_job: None,
@@ -1069,6 +1127,20 @@ fn validate_server(server: &str) -> Result<String, &'static str> {
 const LIST_REFRESH: Duration = Duration::from_secs(60);
 const PRESENCE_HEARTBEAT: Duration = Duration::from_secs(20);
 
+const SYNC_DEBOUNCE: Duration = Duration::from_millis(180);
+
+fn editor_idle(app: &EditorApp, ctx: &Context) -> bool {
+    !ctx.input(|input| input.pointer.any_down())
+        && matches!(app.session.tool_state, ToolState::Idle)
+}
+
+/// Both the editor shortcut and the Online panel use the room's local history.
+pub(crate) fn request_history(app: &mut EditorApp, ctx: &Context, redo: bool) {
+    let mut online = std::mem::take(&mut app.online);
+    online.request_history(app, ctx, redo);
+    app.online = online;
+}
+
 /// Runs after normal editor actions, with every network operation on a worker.
 pub fn tick(app: &mut EditorApp, ctx: &Context) {
     // A sign-in kept from last time signs back in at start, Online open or
@@ -1112,8 +1184,7 @@ pub fn tick(app: &mut EditorApp, ctx: &Context) {
         online.lists_at = Some(Instant::now());
         online.refresh();
     }
-    let idle = !ctx.input(|input| input.pointer.any_down())
-        && matches!(app.session.tool_state, ToolState::Idle);
+    let idle = editor_idle(app, ctx);
     if idle && online.pending_join.is_some() && online.room.is_none() && !online.view.hold_join {
         online.open_pending_join(app);
     }
@@ -1131,6 +1202,7 @@ pub fn tick(app: &mut EditorApp, ctx: &Context) {
     let mut notice = None;
     let mut resync = None;
     let mut outgoing = Vec::new();
+    let mut applied_events = Vec::new();
     if idle && active {
         online.follow_step(app);
         if let Some(snapshot) = online.pending_resync.take() {
@@ -1144,6 +1216,9 @@ pub fn tick(app: &mut EditorApp, ctx: &Context) {
                 room.members = snapshot.members;
                 room.policy = snapshot.policy;
                 room.events.clear();
+                room.history = Default::default();
+                room.history_requests.clear();
+                app.history = History::new();
                 room.pending = None;
                 room.sync_job = None;
                 room.rejection = None;
@@ -1155,6 +1230,7 @@ pub fn tick(app: &mut EditorApp, ctx: &Context) {
                 }
             }
         }
+        online.apply_history_requests(app);
         let actor = online.actor();
         let operation_id = online.next_id();
         if let Some(room) = &mut online.room {
@@ -1165,7 +1241,9 @@ pub fn tick(app: &mut EditorApp, ctx: &Context) {
                     replace_project(app, room.confirmed.clone());
                     room.local_revision = app.state.revision();
                     room.changed_at = None;
-                    room.history = None;
+                    room.history = Default::default();
+                    room.history_requests.clear();
+                    app.history = History::new();
                     notice = Some((format!("{message}. your unshared change is saved; open a local copy when you need it"), Tone::Warning));
                 }
             }
@@ -1181,7 +1259,7 @@ pub fn tick(app: &mut EditorApp, ctx: &Context) {
                     Err(TryRecvError::Disconnected) => Some((
                         job.local_revision,
                         job.room_revision,
-                        Err("the sync worker stopped".into()),
+                        Err(sync::SyncError::Other("the sync worker stopped".into())),
                     )),
                 }
             });
@@ -1192,19 +1270,22 @@ pub fn tick(app: &mut EditorApp, ctx: &Context) {
                 if local_revision == app.state.revision() && room_revision == room.revision {
                     match result {
                         Ok(result) => {
+                            let own = room.pending.as_ref().map(|p| p.id.as_str());
+                            for (event, remaps) in result.events.iter().zip(&result.remaps) {
+                                room.history.observe(event, remaps, own);
+                            }
+                            applied_events = result.events;
                             room.confirmed = result.confirmed;
                             room.revision = result.revision;
                             room.pending = result.pending;
                             room.events.retain(|revision, _| *revision > room.revision);
                             if let Some(rejected) = result.rejected {
+                                room.history = Default::default();
                                 drafts.push(rejected);
                                 notice = Some(("the same resource changed remotely. your unshared version is saved and can be opened as a local copy".into(),Tone::Warning));
                             }
                             replace_project(app, result.project);
                             room.local_revision = app.state.revision();
-                            if result.acknowledged {
-                                app.history = History::new();
-                            }
                             let newer_events = room.events.contains_key(&(room.revision + 1));
                             if let Some(patch) = result.patch.filter(|_| !newer_events) {
                                 room.changed_at = None;
@@ -1231,21 +1312,25 @@ pub fn tick(app: &mut EditorApp, ctx: &Context) {
                                         drafts.push(app.state.project.clone());
                                         replace_project(app, room.confirmed.clone());
                                         room.local_revision = app.state.revision();
-                                        room.history = None;
+                                        room.history = Default::default();
+                                        room.history_requests.clear();
+                                        app.history = History::new();
                                         notice = Some(("you can only watch this room. your unshared change is saved and can be opened as a local copy".into(),Tone::Warning));
                                     }
-                                } else if let Some(redo) = room.history.take() {
-                                    outgoing.push(Command::History {
-                                        room: room.id.clone(),
-                                        operation_id: operation_id.clone(),
-                                        redo,
-                                    });
                                 }
                             }
                             if app.state.project != room.confirmed && room.pending.is_none() {
                                 room.changed_at
-                                    .get_or_insert(Instant::now() - Duration::from_millis(180));
+                                    .get_or_insert(Instant::now() - SYNC_DEBOUNCE);
                             }
+                        }
+                        Err(sync::SyncError::Delta(_)) if online.transport.is_some() => {
+                            room.events.clear();
+                            online
+                                .transport
+                                .as_ref()
+                                .unwrap()
+                                .request_plain_events(room.revision);
                         }
                         Err(error) => {
                             room.changed_at = None;
@@ -1259,10 +1344,9 @@ pub fn tick(app: &mut EditorApp, ctx: &Context) {
                 }
             }
             let prepare = room.pending.is_none()
-                && (room
+                && room
                     .changed_at
-                    .is_some_and(|at| at.elapsed() >= Duration::from_millis(180))
-                    || room.history.is_some());
+                    .is_some_and(|at| at.elapsed() >= SYNC_DEBOUNCE);
             if room.sync_job.is_none()
                 && (prepare || room.events.contains_key(&(room.revision + 1)))
                 && resync.is_none()
@@ -1303,6 +1387,7 @@ pub fn tick(app: &mut EditorApp, ctx: &Context) {
             });
         }
     }
+    online.note_remote_edits(&applied_events);
     for project in drafts {
         online.remember_rejected(app, project);
     }
@@ -1437,6 +1522,225 @@ mod tests {
         next
     }
 
+    fn room_history_shortcut(app: &mut EditorApp, redo: bool) {
+        let ctx = Context::default();
+        let modifiers = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            shift: redo,
+            ..Default::default()
+        };
+        let _ = ctx.run(
+            egui::RawInput {
+                modifiers,
+                events: [true, false]
+                    .map(|pressed| egui::Event::Key {
+                        key: egui::Key::Z,
+                        physical_key: Some(egui::Key::Z),
+                        pressed,
+                        repeat: false,
+                        modifiers,
+                    })
+                    .into(),
+                ..Default::default()
+            },
+            |ctx| crate::panels::menu::handle_global_shortcuts(app, ctx),
+        );
+        app.flush_pending_actions();
+    }
+
+    #[test]
+    fn local_undo_keeps_identity_when_concurrent_strokes_allocate_the_same_id() {
+        let mut app = regression_room_app();
+        let base = app.state.project.clone();
+        let mine = with_stroke(&base, 9.);
+        let theirs = with_stroke(&base, 7.);
+        app.history.snapshot(&base);
+        app.state.project = mine;
+        app.state.mark_dirty();
+
+        let mut server = q0online::RoomState::new(1, base.clone()).unwrap();
+        server
+            .set_member(
+                1,
+                Member {
+                    user_id: 2,
+                    rank: Rank::Editor,
+                    grants: Vec::new(),
+                    banned: false,
+                },
+            )
+            .unwrap();
+        let event = server
+            .submit(
+                2,
+                OperationRequest {
+                    operation_id: "colliding-stroke".into(),
+                    base_revision: 0,
+                    patch: ProjectPatch::between(&base, &theirs).unwrap(),
+                },
+            )
+            .unwrap();
+        app.online
+            .room
+            .as_mut()
+            .unwrap()
+            .events
+            .insert(1, event.into());
+        for _ in 0..100 {
+            regression_tick(&mut app);
+            if app.online.room.as_ref().unwrap().revision == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(app.state.project.assets.len(), base.assets.len() + 2);
+        let merged = app.state.project.clone();
+        room_history_shortcut(&mut app, false);
+        assert_eq!(app.state.project, theirs);
+        room_history_shortcut(&mut app, true);
+        assert_eq!(app.state.project, merged);
+    }
+
+    #[test]
+    fn local_undo_splits_a_sent_batch_and_keeps_a_foreign_stroke() {
+        let mut app = regression_room_app();
+        let base = app.state.project.clone();
+        let first = with_stroke(&base, 5.);
+        let second = with_stroke(&first, 9.);
+        app.history.snapshot(&base);
+        app.history.snapshot(&first);
+        app.state.project = second.clone();
+        app.state.mark_dirty();
+
+        let mut server = q0online::RoomState::new(1, base.clone()).unwrap();
+        server
+            .set_member(
+                1,
+                Member {
+                    user_id: 2,
+                    rank: Rank::Editor,
+                    grants: Vec::new(),
+                    banned: false,
+                },
+            )
+            .unwrap();
+        let accepted = server
+            .submit(
+                1,
+                OperationRequest {
+                    operation_id: "one-batch-two-strokes".into(),
+                    base_revision: 0,
+                    patch: ProjectPatch::between(&base, &second).unwrap(),
+                },
+            )
+            .unwrap();
+        let third = with_stroke(&second, 12.);
+        let foreign = server
+            .submit(
+                2,
+                OperationRequest {
+                    operation_id: "foreign-stroke".into(),
+                    base_revision: 1,
+                    patch: ProjectPatch::between(&second, &third).unwrap(),
+                },
+            )
+            .unwrap();
+        let session = app.online.room.as_mut().unwrap();
+        session.pending = Some(Pending {
+            id: accepted.operation_id.clone(),
+            sent_project: second,
+        });
+        session.events.insert(1, accepted.into());
+        session.events.insert(2, foreign.into());
+        for _ in 0..100 {
+            regression_tick(&mut app);
+            if app.online.room.as_ref().unwrap().revision == 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(app.state.project, third);
+
+        room_history_shortcut(&mut app, false);
+        let ids = |project: &ProjectV2| project.assets.iter().map(|a| a.id()).collect::<Vec<_>>();
+        let all = ids(&third);
+        let base_ids = ids(&base);
+        assert_eq!(
+            ids(&app.state.project),
+            [
+                base_ids.clone(),
+                vec![all[base_ids.len()], all[base_ids.len() + 2]]
+            ]
+            .concat()
+        );
+        room_history_shortcut(&mut app, false);
+        assert_eq!(
+            ids(&app.state.project),
+            [base_ids, vec![*all.last().unwrap()]].concat()
+        );
+        room_history_shortcut(&mut app, true);
+        room_history_shortcut(&mut app, true);
+        assert_eq!(app.state.project, third);
+        assert_eq!(
+            app.online.room.as_ref().unwrap().revision,
+            2,
+            "local history did not wait for the server"
+        );
+    }
+
+    #[test]
+    fn local_undo_of_an_unacknowledged_edit_appears_immediately() {
+        let mut app = regression_room_app();
+        let before = app.state.project.clone();
+        let after = with_stroke(&before, 5.);
+        app.history.snapshot(&before);
+        app.state.project = after.clone();
+        app.state.mark_dirty();
+        app.online.room.as_mut().unwrap().pending = Some(Pending {
+            id: "unacknowledged".into(),
+            sent_project: after.clone(),
+        });
+        room_history_shortcut(&mut app, false);
+        assert_eq!(app.state.project, before);
+        assert!(app.online.room.as_ref().unwrap().pending.is_some());
+        let mut server = q0online::RoomState::new(1, before.clone()).unwrap();
+        let ack = server
+            .submit(
+                1,
+                OperationRequest {
+                    operation_id: "unacknowledged".into(),
+                    base_revision: 0,
+                    patch: ProjectPatch::between(&before, &after).unwrap(),
+                },
+            )
+            .unwrap();
+        let session = app.online.room.as_ref().unwrap();
+        let result = sync::calculate(
+            session.confirmed.clone(),
+            app.state.project.clone(),
+            0,
+            session.pending.clone(),
+            vec![ack.into()],
+            true,
+        )
+        .unwrap();
+        assert_eq!(result.project, before);
+        let patch = result.patch.unwrap();
+        assert!(!patch.is_empty());
+        server
+            .submit(
+                1,
+                OperationRequest {
+                    operation_id: "shared-inverse".into(),
+                    base_revision: 1,
+                    patch,
+                },
+            )
+            .unwrap();
+        assert_eq!(server.project, before);
+    }
+
     #[test]
     fn strokes_drawn_at_once_on_one_layer_merge_instead_of_being_set_aside() {
         let base = crate::state::default_project();
@@ -1468,7 +1772,11 @@ mod tests {
             mine,
             0,
             None,
-            room.events_since(0).unwrap(),
+            room.events_since(0)
+                .unwrap()
+                .into_iter()
+                .map(Into::into)
+                .collect(),
             true,
         )
         .unwrap();
@@ -1624,7 +1932,12 @@ mod tests {
                 },
             )
             .unwrap();
-        app.online.room.as_mut().unwrap().events.insert(1, event);
+        app.online
+            .room
+            .as_mut()
+            .unwrap()
+            .events
+            .insert(1, event.into());
         app.session.playing = true;
         for _ in 0..200 {
             regression_tick(&mut app);
@@ -1798,7 +2111,7 @@ mod tests {
                 id: "op".into(),
                 sent_project: sent.clone(),
             }),
-            vec![event],
+            vec![event.into()],
             false,
         )
         .unwrap();
@@ -1830,10 +2143,10 @@ mod tests {
                     .unwrap(),
             );
         }
-        room.events.insert(3, events[2].clone());
-        room.events.insert(1, events[0].clone());
+        room.events.insert(3, events[2].clone().into());
+        room.events.insert(1, events[0].clone().into());
         assert_eq!(room.received_revision(), 1);
-        room.events.insert(2, events[1].clone());
+        room.events.insert(2, events[1].clone().into());
         assert_eq!(room.received_revision(), 3);
     }
 

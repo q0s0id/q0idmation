@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 
 use flate2::read::ZlibDecoder;
@@ -1002,6 +1002,7 @@ fn camera_track_from_timeline(timeline: &RawTimeline, warnings: &mut Vec<String>
     let mut track = CameraTrack {
         enabled: !keyed_frames.is_empty(),
         keys: Vec::with_capacity(keyed_frames.len()),
+        frame_count: None,
     };
     for (position, (frame, state)) in keyed_frames.iter().enumerate() {
         let next_frame = keyed_frames.get(position + 1).map(|(next, _)| next.index);
@@ -1281,37 +1282,8 @@ fn build_q0rg(
         if raw_layer.kind != LayerKind::Folder
             && raw_layer.frames.iter().any(|frame| frame.sound.is_some())
         {
-            // Native sound clips occupy their own layer when Animate mixes
-            // sound and visual elements on the same layer.
-            let audio_layer = if layers
-                .last()
-                .is_some_and(|layer| !layer.placements.is_empty())
-            {
-                let audio_id = u16::try_from(
-                    timeline.layers.len()
-                        + layers
-                            .iter()
-                            .filter(|layer| usize::from(layer.layer_id) > timeline.layers.len())
-                            .count()
-                        + 1,
-                )
-                .map_err(|_| ImportError::Invalid("too many audio layers in fla".into()))?;
-                layers.push(Layer {
-                    layer_id: audio_id,
-                    timeline_frame_count: Some(timeline.frame_count),
-                    name: format!("{} audio", raw_layer.name),
-                    explicit_keyframes: raw_layer
-                        .frames
-                        .iter()
-                        .filter(|frame| frame.sound.is_some())
-                        .map(|frame| frame.index)
-                        .collect(),
-                    placements: Vec::new(),
-                });
-                audio_id
-            } else {
-                layer_id
-            };
+            // Sounds coexist directly with artwork and overlap freely on the
+            // same layer, matching Animate's timeline semantics.
             for frame in &raw_layer.frames {
                 if let Some(sound) = &frame.sound {
                     crate::audio::append_clip(
@@ -1319,7 +1291,7 @@ fn build_q0rg(
                         sound_assets,
                         project,
                         q0rg_id,
-                        audio_layer,
+                        layer_id,
                         frame.index,
                         frame.duration,
                         timeline.frame_count,
@@ -1329,8 +1301,8 @@ fn build_q0rg(
             }
         }
 
-        // A masked layer points at its mask; it sits in the folder its mask
-        // sits in.
+        // A masked or guided layer points at its mask or guide; it sits in
+        // the folder that sits in.
         let folder_of = |index: usize| {
             timeline
                 .layers
@@ -1340,7 +1312,7 @@ fn build_q0rg(
         };
         let parent_folder_id = raw_layer.parent_index.and_then(|parent_index| {
             match timeline.layers.get(parent_index) {
-                Some(parent) if parent.kind == LayerKind::Mask => {
+                Some(parent) if parent.kind != LayerKind::Folder => {
                     parent.parent_index.and_then(folder_of)
                 }
                 _ => folder_of(parent_index),
@@ -1364,6 +1336,8 @@ fn build_q0rg(
             locked: raw_layer.locked,
             // Animate shows a locked mask's clipping; open it the same way.
             mask_preview: raw_layer.kind == LayerKind::Mask && raw_layer.locked,
+            raster: false,
+            fx: Default::default(),
         };
         if layer_metadata != LayerMetadata::default() {
             metadata.insert(LayerKey::new(q0rg_id, layer_id), layer_metadata);
@@ -1487,8 +1461,8 @@ pub(crate) fn shape_assets(
     next_asset_id: &mut u16,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<u16>, ImportError> {
-    let mut fill_segments = HashMap::<u16, Vec<Segment>>::new();
-    let mut stroke_segments = HashMap::<u16, Vec<Segment>>::new();
+    let mut fill_segments = BTreeMap::<u16, Vec<Segment>>::new();
+    let mut stroke_segments = BTreeMap::<u16, Vec<Segment>>::new();
     for edge in &shape.edges {
         if edge.fill0 != edge.fill1 {
             if let Some(fill0) = edge.fill0.filter(|style| *style != 0) {
@@ -1520,15 +1494,12 @@ pub(crate) fn shape_assets(
             ));
             continue;
         };
-        let paths = stitch_segments(
-            segments
-                .into_iter()
-                .map(|segment| segment.transformed(shape.affine))
-                .collect(),
-            true,
-        );
+        let mut paths = stitch_fill_segments(segments, style, &shape.edges);
         if paths.is_empty() {
             continue;
+        }
+        for path in &mut paths {
+            transform_vector_path(path, shape.affine);
         }
         let (fallback, gradient) = match fill_style {
             RawFillStyle::Solid(color) => (color, None),
@@ -1990,6 +1961,8 @@ pub(crate) fn shape_targets(
             LayerKey::new(id, 2),
             LayerMetadata {
                 kind: LayerKind::Mask,
+                locked: true,
+                mask_preview: true,
                 ..Default::default()
             },
         );
@@ -2420,6 +2393,12 @@ fn parse_timeline_index(
                     &mut current_frame,
                     &mut instance,
                 )?;
+                // A layer with nothing in it is all one tag, the way Animate
+                // writes a folder. Skipped, it took the folder away and moved
+                // every later layer's parent index onto the wrong layer.
+                if timeline_depth.is_some() && name == b"DOMLayer" && current_layer.is_none() {
+                    layers.push(raw_layer(&reader, &element, layers.len())?);
+                }
                 if current_layer.is_some() && name == b"DOMFrame" && current_frame.is_none() {
                     let frame = raw_frame(&reader, &element)?;
                     if current_layer
@@ -3825,7 +3804,7 @@ fn skip_ws(bytes: &[u8], cursor: &mut usize) {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct PointKey(i64, i64);
 
 fn point_key(point: Vec2) -> PointKey {
@@ -3864,7 +3843,366 @@ fn take_unique_index(
     }
 }
 
+fn transform_vector_path(path: &mut VectorPath, affine: Affine) {
+    if affine == Affine::IDENTITY {
+        return;
+    }
+    for anchor in &mut path.anchors {
+        anchor.point = affine.apply(anchor.point);
+        if let Some(handle) = &mut anchor.in_handle {
+            *handle = affine.apply(*handle);
+        }
+        if let Some(handle) = &mut anchor.out_handle {
+            *handle = affine.apply(*handle);
+        }
+    }
+}
+
+fn segment_approx_len(segment: Segment) -> f64 {
+    let chord = f64::from(segment.end.x - segment.start.x)
+        .hypot(f64::from(segment.end.y - segment.start.y));
+    match segment.control {
+        Some(control) => {
+            let a = f64::from(control.x - segment.start.x)
+                .hypot(f64::from(control.y - segment.start.y));
+            let b =
+                f64::from(segment.end.x - control.x).hypot(f64::from(segment.end.y - control.y));
+            0.5 * (chord + a + b)
+        }
+        None => chord,
+    }
+}
+
+fn segments_are_exact_reverse(a: Segment, b: Segment) -> bool {
+    points_near(a.start, b.end)
+        && points_near(a.end, b.start)
+        && match (a.control, b.control) {
+            (None, None) => true,
+            (Some(ca), Some(cb)) => points_near(ca, cb),
+            _ => false,
+        }
+}
+
+fn curve_sagitta(segment: Segment) -> f32 {
+    let Some(control) = segment.control else {
+        return 0.0;
+    };
+    let dx = segment.end.x - segment.start.x;
+    let dy = segment.end.y - segment.start.y;
+    let len = dx.hypot(dy);
+    if len <= 1.0e-5 {
+        return (control.x - segment.start.x).hypot(control.y - segment.start.y);
+    }
+    ((control.x - segment.start.x) * dy - (control.y - segment.start.y) * dx).abs() / len
+}
+
+fn split_quadratic_midpoint(segment: Segment) -> (Segment, Segment) {
+    let control = segment.control.unwrap_or_else(|| {
+        Vec2::new(
+            (segment.start.x + segment.end.x) * 0.5,
+            (segment.start.y + segment.end.y) * 0.5,
+        )
+    });
+    let c0 = Vec2::new(
+        (segment.start.x + control.x) * 0.5,
+        (segment.start.y + control.y) * 0.5,
+    );
+    let c1 = Vec2::new(
+        (control.x + segment.end.x) * 0.5,
+        (control.y + segment.end.y) * 0.5,
+    );
+    let mid = Vec2::new((c0.x + c1.x) * 0.5, (c0.y + c1.y) * 0.5);
+    (
+        Segment {
+            start: segment.start,
+            end: mid,
+            control: Some(c0),
+        },
+        Segment {
+            start: mid,
+            end: segment.end,
+            control: Some(c1),
+        },
+    )
+}
+
+#[derive(Clone, Copy)]
+struct BridgeStep {
+    to: PointKey,
+    segment: Segment,
+    cost: f64,
+}
+
+fn find_bridge_path(
+    start: PointKey,
+    targets: &HashMap<PointKey, Vec<usize>>,
+    adj: &HashMap<PointKey, Vec<BridgeStep>>,
+    forbidden_first: Option<Segment>,
+) -> Option<(usize, f64, Vec<Segment>)> {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    const MAX_BRIDGE_HOPS: usize = 12;
+    const MAX_BRIDGE_COST: f64 = 64.0;
+
+    let mut heap = BinaryHeap::<(Reverse<u64>, usize, PointKey)>::new();
+    let mut best_cost = HashMap::<PointKey, f64>::new();
+    let mut prev = HashMap::<PointKey, (PointKey, Segment)>::new();
+
+    best_cost.insert(start, 0.0);
+    heap.push((Reverse(0.0_f64.to_bits()), 0, start));
+
+    while let Some((Reverse(cost_bits), hops, node)) = heap.pop() {
+        let cost = f64::from_bits(cost_bits);
+        if cost > best_cost.get(&node).copied().unwrap_or(f64::INFINITY) {
+            continue;
+        }
+        if hops > 0 {
+            if let Some(target_chains) = targets.get(&node) {
+                if let Some(&target_idx) = target_chains.first() {
+                    let mut path = Vec::with_capacity(hops);
+                    let mut cur = node;
+                    while cur != start {
+                        let &(parent, seg) = prev.get(&cur)?;
+                        path.push(seg);
+                        cur = parent;
+                    }
+                    path.reverse();
+                    return Some((target_idx, cost, path));
+                }
+            }
+        }
+        if hops >= MAX_BRIDGE_HOPS {
+            continue;
+        }
+        let Some(steps) = adj.get(&node) else {
+            continue;
+        };
+        for &step in steps {
+            if hops == 0
+                && forbidden_first
+                    .is_some_and(|first| segments_are_exact_reverse(first, step.segment))
+            {
+                continue;
+            }
+            let next_cost = cost + step.cost;
+            if !next_cost.is_finite() || next_cost > MAX_BRIDGE_COST {
+                continue;
+            }
+            if next_cost < best_cost.get(&step.to).copied().unwrap_or(f64::INFINITY) {
+                best_cost.insert(step.to, next_cost);
+                prev.insert(step.to, (node, step.segment));
+                heap.push((Reverse(next_cost.to_bits()), hops + 1, step.to));
+            }
+        }
+    }
+    None
+}
+
+/// Peels any complete closed sub-loops out of an open chain (for example, a
+/// 206-segment closed fill with a 1-segment dangling whisker attached at one
+/// vertex), returning any remaining unclosed whisker segments.
+fn peel_closed_subloops(
+    chain: std::collections::VecDeque<Segment>,
+    closed_chains: &mut Vec<Vec<Segment>>,
+) -> std::collections::VecDeque<Segment> {
+    use std::collections::VecDeque;
+
+    let mut stack: Vec<Segment> = Vec::with_capacity(chain.len());
+    let mut start_index: HashMap<PointKey, usize> = HashMap::with_capacity(chain.len());
+    for seg in chain {
+        let s_key = point_key(seg.start);
+        let e_key = point_key(seg.end);
+        start_index.entry(s_key).or_insert(stack.len());
+        stack.push(seg);
+        if let Some(&loop_start) = start_index.get(&e_key) {
+            let subloop: Vec<Segment> = stack.drain(loop_start..).collect();
+            // Rebuild index map for the remaining prefix only if needed.
+            start_index.retain(|_, idx| *idx < loop_start);
+            if !subloop.is_empty() {
+                closed_chains.push(subloop);
+            }
+        }
+    }
+    VecDeque::from(stack)
+}
+
+fn stitch_fill_segments(
+    segments: Vec<Segment>,
+    fill_style: u16,
+    bridge_edges: &[RawEdge],
+) -> Vec<VectorPath> {
+    use std::collections::VecDeque;
+
+    let mut slots = segments
+        .into_iter()
+        .filter(|segment| !points_near(segment.start, segment.end) || segment.control.is_some())
+        .map(Some)
+        .collect::<Vec<_>>();
+    let mut starts = HashMap::<PointKey, Vec<usize>>::new();
+    let mut ends = HashMap::<PointKey, Vec<usize>>::new();
+    for (index, segment) in slots.iter().enumerate() {
+        let segment = segment.expect("new segment slot");
+        starts
+            .entry(point_key(segment.start))
+            .or_default()
+            .push(index);
+        ends.entry(point_key(segment.end)).or_default().push(index);
+    }
+
+    let mut closed_chains: Vec<Vec<Segment>> = Vec::new();
+    let mut open_chains: Vec<VecDeque<Segment>> = Vec::new();
+
+    for seed in 0..slots.len() {
+        let Some(first) = slots[seed].take() else {
+            continue;
+        };
+        let mut chain = VecDeque::with_capacity(8);
+        chain.push_back(first);
+
+        // Extend forward from the tail.
+        loop {
+            let start = chain.front().expect("non-empty chain").start;
+            let end = chain.back().expect("non-empty chain").end;
+            if points_near(end, start) {
+                break;
+            }
+            let Some(index) = take_index(&mut starts, point_key(end), &slots) else {
+                break;
+            };
+            let segment = slots[index].take().expect("live lookup segment");
+            chain.push_back(segment);
+        }
+
+        // If still open, extend backward from the head (without reversing segments)
+        // so a single tiny gap never shatters a contour into 1-segment fragments.
+        loop {
+            let start = chain.front().expect("non-empty chain").start;
+            let end = chain.back().expect("non-empty chain").end;
+            if points_near(end, start) {
+                break;
+            }
+            let Some(index) = take_index(&mut ends, point_key(start), &slots) else {
+                break;
+            };
+            let segment = slots[index].take().expect("live lookup segment");
+            chain.push_front(segment);
+        }
+
+        let start = chain.front().expect("non-empty chain").start;
+        let end = chain.back().expect("non-empty chain").end;
+        if points_near(end, start) {
+            closed_chains.push(chain.into_iter().collect());
+        } else {
+            let remainder = peel_closed_subloops(chain, &mut closed_chains);
+            if !remainder.is_empty() {
+                open_chains.push(remainder);
+            }
+        }
+    }
+
+    // Legacy Flash CS3-CS6 `.fla` shapes often drop `fill0`/`fill1` on tiny
+    // stroke-only sliver edges at T-junctions. Bridge any remaining open fill
+    // chains strictly along real edges from the same shape (preserving curves
+    // and never fabricating synthetic chords across empty space).
+    if !open_chains.is_empty() && !bridge_edges.is_empty() {
+        let mut adj = HashMap::<PointKey, Vec<BridgeStep>>::new();
+        for edge in bridge_edges {
+            let unfilled_or_same =
+                (edge.fill0.is_none() && edge.fill1.is_none()) || edge.fill0 == edge.fill1;
+            let same_style = fill_style != 0
+                && (edge.fill0 == Some(fill_style) || edge.fill1 == Some(fill_style));
+            for &seg in &edge.segments {
+                if points_near(seg.start, seg.end) && seg.control.is_none() {
+                    continue;
+                }
+                let a = point_key(seg.start);
+                let b = point_key(seg.end);
+                if a == b {
+                    continue;
+                }
+                let len = segment_approx_len(seg).max(1.0e-4);
+                let cost = if unfilled_or_same {
+                    len
+                } else if !same_style {
+                    len * 2.0 + 0.05
+                } else {
+                    len * 4.0 + 0.25
+                };
+                adj.entry(a).or_default().push(BridgeStep {
+                    to: b,
+                    segment: seg,
+                    cost,
+                });
+                adj.entry(b).or_default().push(BridgeStep {
+                    to: a,
+                    segment: seg.reversed(),
+                    cost,
+                });
+            }
+        }
+
+        while !open_chains.is_empty() {
+            let mut heads = HashMap::<PointKey, Vec<usize>>::new();
+            for (index, chain) in open_chains.iter().enumerate() {
+                heads
+                    .entry(point_key(chain.front().expect("non-empty chain").start))
+                    .or_default()
+                    .push(index);
+            }
+            let mut best: Option<(usize, usize, f64, Vec<Segment>)> = None;
+            for (src_idx, chain) in open_chains.iter().enumerate() {
+                let tail_seg = *chain.back().expect("non-empty chain");
+                let tail_key = point_key(tail_seg.end);
+                let forbidden = (chain.len() == 1).then_some(tail_seg);
+                if let Some((dst_idx, cost, path)) =
+                    find_bridge_path(tail_key, &heads, &adj, forbidden)
+                {
+                    if best.as_ref().is_none_or(|b| cost < b.2) {
+                        best = Some((src_idx, dst_idx, cost, path));
+                    }
+                }
+            }
+            let Some((src_idx, dst_idx, _, bridge)) = best else {
+                break;
+            };
+            for seg in bridge {
+                open_chains[src_idx].push_back(seg);
+            }
+            if src_idx == dst_idx {
+                let completed = open_chains.swap_remove(src_idx);
+                closed_chains.push(completed.into_iter().collect());
+            } else {
+                let tail_chain = open_chains.remove(dst_idx);
+                let target_idx = if dst_idx < src_idx {
+                    src_idx - 1
+                } else {
+                    src_idx
+                };
+                open_chains[target_idx].extend(tail_chain);
+                let start = open_chains[target_idx].front().expect("non-empty").start;
+                let end = open_chains[target_idx].back().expect("non-empty").end;
+                if points_near(end, start) {
+                    let completed = open_chains.swap_remove(target_idx);
+                    closed_chains.push(completed.into_iter().collect());
+                }
+            }
+        }
+    }
+
+    let mut result = Vec::with_capacity(closed_chains.len());
+    for chain in closed_chains {
+        if let Some(path) = segments_to_path(&chain, true) {
+            result.push(path);
+        }
+    }
+    result
+}
+
 fn stitch_segments(segments: Vec<Segment>, fill: bool) -> Vec<VectorPath> {
+    if fill {
+        return stitch_fill_segments(segments, 0, &[]);
+    }
     let mut slots = segments.into_iter().map(Some).collect::<Vec<_>>();
     let mut starts = HashMap::<PointKey, Vec<usize>>::new();
     let mut ends = HashMap::<PointKey, Vec<usize>>::new();
@@ -3874,9 +4212,7 @@ fn stitch_segments(segments: Vec<Segment>, fill: bool) -> Vec<VectorPath> {
             .entry(point_key(segment.start))
             .or_default()
             .push(index);
-        if !fill {
-            ends.entry(point_key(segment.end)).or_default().push(index);
-        }
+        ends.entry(point_key(segment.end)).or_default().push(index);
     }
 
     let mut result = Vec::new();
@@ -3892,16 +4228,12 @@ fn stitch_segments(segments: Vec<Segment>, fill: bool) -> Vec<VectorPath> {
                 break;
             }
             let key = point_key(end);
-            let next = if fill {
-                take_index(&mut starts, key, &slots)
-            } else {
-                // A Flash stroke can be a graph: outline and detail strokes often meet
-                // at the same vertex. Never guess which branch should continue the
-                // current path; stop at the junction and let each branch become its
-                // own open path. Guessing creates hairpins and giant miter spikes.
-                take_unique_index(&mut starts, key, &slots)
-            };
-            let reversed = if next.is_none() && !fill {
+            // A Flash stroke can be a graph: outline and detail strokes often meet
+            // at the same vertex. Never guess which branch should continue the
+            // current path; stop at the junction and let each branch become its
+            // own open path. Guessing creates hairpins and giant miter spikes.
+            let next = take_unique_index(&mut starts, key, &slots);
+            let reversed = if next.is_none() {
                 take_unique_index(&mut ends, key, &slots)
             } else {
                 None
@@ -3915,7 +4247,7 @@ fn stitch_segments(segments: Vec<Segment>, fill: bool) -> Vec<VectorPath> {
             }
             chain.push(segment);
         }
-        if let Some(path) = segments_to_path(&chain, fill) {
+        if let Some(path) = segments_to_path(&chain, false) {
             result.push(path);
         }
     }
@@ -3928,6 +4260,29 @@ fn segments_to_path(segments: &[Segment], fill: bool) -> Option<VectorPath> {
     if fill && !closed {
         return None;
     }
+    // Flash routinely encodes circles, ovals, lenses, and crescents as 2-segment
+    // closed quadratic loops, whereas q0s requires >= 3 anchors on closed paths.
+    // Subdivide the curviest segment at its exact quadratic midpoint (t = 0.5)
+    // so the contour stays geometrically identical while having 3 anchors.
+    let expanded_buf: [Segment; 3];
+    let segments = if closed && segments.len() == 2 {
+        let s0 = curve_sagitta(segments[0]);
+        let s1 = curve_sagitta(segments[1]);
+        if s0.max(s1) <= 1.0e-4 {
+            return None;
+        }
+        expanded_buf = if s0 >= s1 {
+            let (a, b) = split_quadratic_midpoint(segments[0]);
+            [a, b, segments[1]]
+        } else {
+            let (a, b) = split_quadratic_midpoint(segments[1]);
+            [segments[0], a, b]
+        };
+        &expanded_buf[..]
+    } else {
+        segments
+    };
+    let first = *segments.first()?;
     let mut anchors = vec![Anchor {
         point: first.start,
         in_handle: None,
@@ -4235,6 +4590,110 @@ mod tests {
             paths.is_empty(),
             "an open fill boundary must not grow a synthetic chord"
         );
+    }
+
+    #[test]
+    fn two_segment_curved_closed_fill_is_preserved_as_three_anchor_loop() {
+        let lens = vec![
+            Segment {
+                start: Vec2::new(0.0, 0.0),
+                end: Vec2::new(10.0, 0.0),
+                control: Some(Vec2::new(5.0, -6.0)),
+            },
+            Segment {
+                start: Vec2::new(10.0, 0.0),
+                end: Vec2::new(0.0, 0.0),
+                control: Some(Vec2::new(5.0, 6.0)),
+            },
+        ];
+        let paths = stitch_segments(lens, true);
+        assert_eq!(paths.len(), 1, "2-curve lens fill must not be dropped");
+        assert!(paths[0].closed);
+        assert_eq!(
+            paths[0].anchors.len(),
+            3,
+            "q0s closed paths require >= 3 anchors via exact midpoint subdivision"
+        );
+        assert!(signed_area(&paths[0]).abs() > 1.0);
+    }
+
+    #[test]
+    fn fill_stitch_bridges_stroke_only_sliver_edge_preserving_curve() {
+        // Simulates legacy Flash CS3-CS6 `.fla` shapes where one boundary edge
+        // lost fill0/fill1 (stroke-only) leaving a gap between fill segments.
+        let bridge_curve = Segment {
+            start: Vec2::new(10.0, 10.0),
+            end: Vec2::new(0.0, 10.0),
+            control: Some(Vec2::new(5.0, 13.0)),
+        };
+        let edges = vec![
+            RawEdge {
+                fill0: None,
+                fill1: Some(1),
+                stroke: Some(1),
+                segments: vec![line((0.0, 0.0), (10.0, 0.0))],
+            },
+            RawEdge {
+                fill0: None,
+                fill1: Some(1),
+                stroke: Some(1),
+                segments: vec![line((10.0, 0.0), (10.0, 10.0))],
+            },
+            RawEdge {
+                fill0: None,
+                fill1: None,
+                stroke: Some(1),
+                segments: vec![bridge_curve],
+            },
+            RawEdge {
+                fill0: None,
+                fill1: Some(1),
+                stroke: Some(1),
+                segments: vec![line((0.0, 10.0), (0.0, 0.0))],
+            },
+        ];
+        let fill_segs = vec![
+            line((0.0, 0.0), (10.0, 0.0)),
+            line((10.0, 0.0), (10.0, 10.0)),
+            line((0.0, 10.0), (0.0, 0.0)),
+        ];
+        let paths = stitch_fill_segments(fill_segs, 1, &edges);
+        assert_eq!(
+            paths.len(),
+            1,
+            "sliver gap along real shape edge must close"
+        );
+        assert!(paths[0].closed);
+        assert_eq!(paths[0].anchors.len(), 4);
+        assert!(
+            paths[0]
+                .anchors
+                .iter()
+                .any(|anchor| anchor.out_handle.is_some() || anchor.in_handle.is_some()),
+            "bridged edge must retain its quadratic curve handles"
+        );
+    }
+
+    #[test]
+    fn fill_stitch_peels_closed_loop_with_dangling_whisker() {
+        // A closed square with a 1-segment dangling whisker attached at (0, 0).
+        // Seeding on the whisker first must not poison or drop the closed square.
+        let segments = vec![
+            line((0.0, 0.0), (-0.05, 0.0)),
+            line((0.0, 0.0), (10.0, 0.0)),
+            line((10.0, 0.0), (10.0, 10.0)),
+            line((10.0, 10.0), (0.0, 10.0)),
+            line((0.0, 10.0), (0.0, 0.0)),
+        ];
+        let paths = stitch_segments(segments, true);
+        assert_eq!(
+            paths.len(),
+            1,
+            "closed loop must be peeled from dangling whisker"
+        );
+        assert!(paths[0].closed);
+        assert_eq!(paths[0].anchors.len(), 4);
+        assert!((signed_area(&paths[0]).abs() - 100.0).abs() < 1.0e-3);
     }
 
     #[test]

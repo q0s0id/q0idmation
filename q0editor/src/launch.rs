@@ -86,6 +86,8 @@ pub fn run(launch: Launch) -> eframe::Result<()> {
         "q0editor",
         options,
         Box::new(move |cc| {
+            #[cfg(windows)]
+            disable_windows_pen_gestures(cc);
             crate::theme::install(&cc.egui_ctx);
             let mut app = EditorApp::default();
             app.perf.set_presentation_sync(vertical_sync);
@@ -101,4 +103,47 @@ pub fn run(launch: Launch) -> eframe::Result<()> {
             Box::new(app)
         }),
     )
+}
+
+/// Ask Windows Ink not to buffer pen-down for press-and-hold right-click or pen
+/// flicks on the editor window, so stylus strokes begin on the exact touch-down.
+#[cfg(windows)]
+fn disable_windows_pen_gestures(cc: &eframe::CreationContext<'_>) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::UI::WindowsAndMessaging::SetPropW;
+
+    const TABLET_DISABLE_PRESSANDHOLD: usize = 0x0000_0001;
+    const TABLET_DISABLE_PENTAPFEEDBACK: usize = 0x0000_0008;
+    const TABLET_DISABLE_PENBARRELFEEDBACK: usize = 0x0000_0010;
+    const TABLET_DISABLE_TOUCHUIFORCEOFF: usize = 0x0000_0200;
+    const TABLET_DISABLE_TOUCHSWITCH: usize = 0x0000_8000;
+    const TABLET_DISABLE_FLICKS: usize = 0x0001_0000;
+    const TABLET_DISABLE_SMOOTHSCROLLING: usize = 0x0008_0000;
+    const TABLET_DISABLE_FLICKFALLBACKKEYS: usize = 0x0010_0000;
+    const FLAGS: usize = TABLET_DISABLE_PRESSANDHOLD
+        | TABLET_DISABLE_PENTAPFEEDBACK
+        | TABLET_DISABLE_PENBARRELFEEDBACK
+        | TABLET_DISABLE_TOUCHUIFORCEOFF
+        | TABLET_DISABLE_TOUCHSWITCH
+        | TABLET_DISABLE_FLICKS
+        | TABLET_DISABLE_SMOOTHSCROLLING
+        | TABLET_DISABLE_FLICKFALLBACKKEYS;
+
+    let Ok(handle) = cc.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return;
+    };
+    let prop_name: Vec<u16> = "MicrosoftTabletPenServiceProperty"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        SetPropW(
+            win32.hwnd.get() as *mut core::ffi::c_void,
+            prop_name.as_ptr(),
+            FLAGS as *mut core::ffi::c_void,
+        );
+    }
 }

@@ -40,6 +40,7 @@ enum Tab {
     Tool,
     #[default]
     Stage,
+    Layer,
 }
 
 /// What the panel saw last frame, to tell what was just touched.
@@ -113,15 +114,16 @@ fn selection_label(app: &EditorApp) -> Option<&'static str> {
     if app.camera_track_is_selected() {
         return Some("Camera");
     }
-    let audio = app.session.timeline_selection.is_some_and(|selection| {
-        crate::audio::audio_clip_at_frame(
-            &app.state.project,
-            app.session.current_q0rg_id,
-            selection.focus_layer_id,
-            selection.focus_frame,
-        )
-        .is_some()
-    });
+    let audio = matches!(app.session.selection, Selection::None)
+        && app.session.timeline_selection.is_some_and(|selection| {
+            crate::audio::audio_clip_at_frame(
+                &app.state.project,
+                app.session.current_q0rg_id,
+                selection.focus_layer_id,
+                selection.focus_frame,
+            )
+            .is_some()
+        });
     if audio {
         return Some("Sound");
     }
@@ -170,12 +172,19 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
         .ctx()
         .data(|d| (d.get_temp::<Tab>(tab_id), d.get_temp::<Seen>(seen_id)));
     let mut tab = follow_focus(stored, before.as_ref(), &seen);
-    let mut tabs = Vec::with_capacity(3);
+    let mut tabs = Vec::with_capacity(4);
     if let Some(label) = seen.context {
         tabs.push((Tab::Selection, label));
     }
-    tabs.push((Tab::Tool, app.session.current_tool.label()));
+    tabs.push((
+        Tab::Tool,
+        app.session
+            .raster
+            .tool
+            .map_or(app.session.current_tool.label(), |tool| tool.label()),
+    ));
     tabs.push((Tab::Stage, "Stage"));
+    tabs.push((Tab::Layer, "Layer"));
     tab_strip(ui, &tabs, &mut tab);
     ui.ctx().data_mut(|d| {
         d.insert_temp(tab_id, tab);
@@ -186,9 +195,63 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
         .auto_shrink([false, true])
         .show(ui, |ui| match tab {
             Tab::Selection => selection_tab(app, ui),
+            Tab::Tool if app.session.raster.active() => crate::raster::ui::tool_options(app, ui),
             Tab::Tool => render_tool_properties(app, ui),
             Tab::Stage => stage_properties(app, ui),
+            Tab::Layer => layer_effects(app, ui),
         });
+}
+
+fn layer_effects(app: &mut EditorApp, ui: &mut Ui) {
+    use q0s_format::v2::LayerKey;
+    let q0rg_id = app.session.current_q0rg_id;
+    let layer_id = app.session.current_layer_id;
+    let Some(layer) = app
+        .state
+        .project
+        .q0rgs
+        .iter()
+        .find(|q| q.q0rg_id == q0rg_id)
+        .and_then(|q| q.layers.iter().find(|layer| layer.layer_id == layer_id))
+    else {
+        return;
+    };
+    crate::ui::section_header(ui, &layer.name);
+    if app.state.project.layer_is_folder(q0rg_id, layer_id) {
+        return;
+    }
+    let key = LayerKey::new(q0rg_id, layer_id);
+    let mut metadata = app.state.project.layer_metadata(q0rg_id, layer_id);
+    let before = metadata.fx;
+    let locked = app.layer_refuses_timeline_edits(q0rg_id, layer_id)
+        || app.state.project.layer_is_locked(q0rg_id, layer_id);
+    ui.add_enabled_ui(!locked, |ui| {
+        let mut filters = metadata.fx.visual();
+        render_fx_controls(ui, &mut filters, &[before.visual()]);
+        metadata.fx.outline = filters.outline.take();
+        metadata.fx.filters = filters;
+    });
+    let gesture = ui.id().with(("layer_fx_drag", q0rg_id, layer_id));
+    let held = ui.input(|input| input.pointer.primary_down());
+    let recorded = ui.data_mut(|data| {
+        if held {
+            data.get_temp::<bool>(gesture).unwrap_or(false)
+        } else {
+            data.remove::<bool>(gesture);
+            false
+        }
+    });
+    if metadata.fx != before {
+        if !recorded {
+            app.history
+                .snapshot_with_session(&app.state.project, &app.session);
+            if held {
+                ui.data_mut(|data| data.insert_temp(gesture, true));
+            }
+        }
+        app.state.project.layer_metadata.insert(key, metadata);
+        app.mark_layer_fx_changed(q0rg_id);
+    }
 }
 
 /// The pages' tabs, sharing the panel's width, worn like the tool buttons.
@@ -266,7 +329,7 @@ fn selection_tab(app: &mut EditorApp, ui: &mut Ui) {
         }
         return;
     }
-    if render_audio_clip_properties(app, ui) {
+    if matches!(app.session.selection, Selection::None) && render_audio_clip_properties(app, ui) {
         return;
     }
     if let Selection::Placement {
@@ -424,6 +487,10 @@ fn selection_tab(app: &mut EditorApp, ui: &mut Ui) {
                     .color(app.settings.theme.text_dim.to_color32())
                     .small(),
             );
+            // Its paint, straight away: changing it cuts the area out first.
+            if objects.is_empty() {
+                selected_stroke_properties(app, ui);
+            }
         }
         Selection::Mixed { paths, objects } => {
             ui.label(
@@ -455,12 +522,42 @@ fn selection_tab(app: &mut EditorApp, ui: &mut Ui) {
     };
     if !selected_objects.is_empty() {
         multiple_placement_properties(app, ui, &selected_objects);
+        let break_apart_fx_block = app.break_apart_fx_block_reason();
+        if app.can_break_apart_selection() || break_apart_fx_block.is_some() {
+            ui.separator();
+            let break_apart = ui.add_enabled(
+                app.can_break_apart_selection(),
+                crate::ui::shortcut_button(
+                    &app.settings.hotkeys,
+                    crate::hotkeys::ShortcutCommand::BreakApart,
+                    "Break Apart",
+                ),
+            );
+            let break_apart = if let Some(reason) = break_apart_fx_block {
+                break_apart.on_hover_text(reason)
+            } else {
+                break_apart
+            };
+            if break_apart.clicked() {
+                app.queue(Action::BreakApartSelection);
+            }
+            if let Some(reason) = break_apart_fx_block {
+                ui.label(
+                    egui::RichText::new(reason)
+                        .small()
+                        .color(app.settings.theme.text_dim.to_color32()),
+                );
+            }
+        }
     }
 }
 
 fn render_camera_properties(app: &mut EditorApp, ui: &mut Ui) {
     let frame = app.session.current_frame;
-    let before = app.state.project.clone();
+    // The fields edit a copy of the camera, so the project is still as it
+    // was when an edit lands and is snapshotted then. Copying the whole
+    // project here "just in case" cost a big project its frame rate for as
+    // long as the camera stayed selected.
     let mut state = app
         .state
         .project
@@ -536,7 +633,8 @@ fn render_camera_properties(app: &mut EditorApp, ui: &mut Ui) {
 
     if changed {
         if wants_snapshot {
-            app.history.snapshot_with_session(&before, &app.session);
+            app.history
+                .snapshot_with_session(&app.state.project, &app.session);
         }
         app.camera_mut().insert_key(frame, state);
         if let Some(key) = app
@@ -562,11 +660,48 @@ fn render_audio_clip_properties(app: &mut EditorApp, ui: &mut Ui) -> bool {
     let q0rg_id = app.session.current_q0rg_id;
     let layer_id = selection.focus_layer_id;
     let frame = selection.focus_frame;
-    let Some(reference) =
-        crate::audio::audio_clip_at_frame(&app.state.project, q0rg_id, layer_id, frame)
+    let clips = crate::audio::audio_clips_at_frame(&app.state.project, q0rg_id, layer_id, frame);
+    if clips.is_empty() {
+        return false;
+    }
+    let picker_id = ui.id().with(("audio_clip_picker", q0rg_id, layer_id));
+    let mut picked = ui.data(|data| data.get_temp::<usize>(picker_id));
+    if !picked.is_some_and(|idx| clips.iter().any(|c| c.clip_idx == idx)) {
+        picked = clips.last().map(|c| c.clip_idx);
+    }
+    if clips.len() > 1 {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new(format!("{} sounds here:", clips.len()))
+                    .small()
+                    .color(app.settings.theme.text_dim.to_color32()),
+            );
+            for (slot, entry) in clips.iter().enumerate() {
+                let label = app
+                    .state
+                    .project
+                    .asset_names
+                    .get(&entry.asset_id)
+                    .cloned()
+                    .unwrap_or_else(|| format!("Audio {}", entry.asset_id));
+                let active = picked == Some(entry.clip_idx);
+                if ui
+                    .selectable_label(active, format!("{}. {label}", slot + 1))
+                    .clicked()
+                {
+                    picked = Some(entry.clip_idx);
+                }
+            }
+        });
+        ui.add_space(4.0);
+    }
+    let Some(reference) = picked
+        .and_then(|idx| clips.iter().copied().find(|c| c.clip_idx == idx))
+        .or_else(|| clips.last().copied())
     else {
         return false;
     };
+    ui.data_mut(|data| data.insert_temp(picker_id, reference.clip_idx));
     let Some(header) = app
         .state
         .project
@@ -698,6 +833,7 @@ fn render_audio_clip_properties(app: &mut EditorApp, ui: &mut Ui) -> bool {
     });
     ui.add_space(6.0);
     let mut keyframe_action = None;
+    let mut remove_clip = false;
     ui.horizontal_wrapped(|ui| {
         if ui.button("Play clip").clicked() {
             app.session.current_layer_id = layer_id;
@@ -735,6 +871,13 @@ fn render_audio_clip_properties(app: &mut EditorApp, ui: &mut Ui) -> bool {
             return;
         }
         if ui
+            .add_enabled(!locked, egui::Button::new("Remove clip"))
+            .clicked()
+        {
+            remove_clip = true;
+            return;
+        }
+        if ui
             .add_enabled(!locked, egui::Button::new("Reset audio settings"))
             .clicked()
         {
@@ -751,10 +894,16 @@ fn render_audio_clip_properties(app: &mut EditorApp, ui: &mut Ui) -> bool {
             snapshot = true;
         }
     });
+    if remove_clip {
+        app.remove_audio_clip(reference.clip_idx);
+        return true;
+    }
     ui.label(
-        egui::RichText::new("The next keyframe stops this clip. Source audio stays intact.")
-            .small()
-            .color(app.settings.theme.text_dim.to_color32()),
+        egui::RichText::new(
+            "Plays as far as this layer's timeline runs. Sounds can overlap and share layers with artwork.",
+        )
+        .small()
+        .color(app.settings.theme.text_dim.to_color32()),
     );
     if snapshot {
         app.history
@@ -768,7 +917,7 @@ fn render_audio_clip_properties(app: &mut EditorApp, ui: &mut Ui) -> bool {
         }
     }
     if let Some(continue_audio) = keyframe_action {
-        app.audio_keyframe_at(q0rg_id, layer_id, frame, continue_audio);
+        app.audio_keyframe_clip_at(reference.clip_idx, frame, continue_audio);
     }
     true
 }
@@ -893,6 +1042,15 @@ fn selected_stroke_properties(app: &mut EditorApp, ui: &mut Ui) {
                 }
             }
         }
+        if ui
+            .button("Convert to fill")
+            .on_hover_text(
+                "Turns the selected lines into fills of their colour, with their own ends and corners, so a gradient can paint them (Modify > Convert Lines to Fills)",
+            )
+            .clicked()
+        {
+            app.queue(crate::app::Action::ConvertStrokeToFill);
+        }
     }
     if let Some((color, mixed)) = fill {
         crate::ui::section_header(ui, "Fill");
@@ -988,7 +1146,11 @@ fn raw_path_properties(
         })
         .and_then(|asset| match asset {
             Asset::Vector(vector) => vector.paths.get(path_idx),
-            Asset::Bitmap(_) | Asset::Q0v(_) | Asset::Rig(_) | Asset::Model(_) => None,
+            Asset::Bitmap(_)
+            | Asset::Q0v(_)
+            | Asset::Rig(_)
+            | Asset::Model(_)
+            | Asset::Raster(_) => None,
         });
     let Some(path) = path else {
         ui.label("Selection is no longer available");
@@ -1311,8 +1473,36 @@ fn render_tool_properties(app: &mut EditorApp, ui: &mut Ui) {
             );
         }
         ToolPropertyKind::Pencil => {
+            use crate::settings::PencilMode;
             stroke_tool_properties(app, ui, "Freehand line", false, true);
-            if ui.add(egui::Slider::new(&mut app.settings.pencil_smoothing, 0..=100).text("Smoothing")).changed() {
+            let before = app.settings.pencil_mode;
+            ui.horizontal(|ui| {
+                ui.label("Mode");
+                for (mode, name, hint) in [
+                    (
+                        PencilMode::Ink,
+                        "Ink",
+                        "Keeps the line as drawn, wobbles and all",
+                    ),
+                    (
+                        PencilMode::Smooth,
+                        "Smooth",
+                        "Evens the line into smooth curves; sharp turns stay corners",
+                    ),
+                    (
+                        PencilMode::Straighten,
+                        "Straighten",
+                        "Stretches that run nearly straight become straight lines",
+                    ),
+                ] {
+                    ui.selectable_value(&mut app.settings.pencil_mode, mode, name)
+                        .on_hover_text(hint);
+                }
+            });
+            let smoothed = ui
+                .add(egui::Slider::new(&mut app.settings.pencil_smoothing, 0..=100).text("Smoothing"))
+                .on_hover_text("How far the line is evened out; what you see while drawing is what you get");
+            if app.settings.pencil_mode != before || smoothed.drag_stopped() || (smoothed.changed() && !smoothed.dragged()) {
                 app.settings.save();
             }
         }
@@ -1345,15 +1535,15 @@ fn knife_properties(app: &mut EditorApp, ui: &mut Ui) {
         "Drag across shapes on this layer to cut them apart; Shift cuts straight. Fills fall into pieces you can move or delete, outlines open along the cut.",
     );
     let mut gap = app.settings.aids.knife_gap;
-    if ui
+    let gap_response = ui
         .add(
             egui::Slider::new(&mut gap, 0..=24)
                 .text("Gap")
                 .suffix(" px"),
         )
-        .on_hover_text("How wide a crack the cut leaves; 0 only parts the pieces")
-        .changed()
-    {
+        .on_hover_text("How wide a crack the cut leaves; 0 only parts the pieces");
+    update_brush_size_preview(app, &gap_response, BrushSizePreview::KnifeGap);
+    if gap_response.changed() {
         app.settings.aids.knife_gap = gap;
         app.settings.save();
     }
@@ -1616,7 +1806,17 @@ fn update_brush_size_preview(
     response: &egui::Response,
     kind: BrushSizePreview,
 ) {
-    let active = response.is_pointer_button_down_on() || response.changed();
+    update_brush_size_preview_any(app, &[response], kind);
+}
+
+fn update_brush_size_preview_any(
+    app: &mut EditorApp,
+    responses: &[&egui::Response],
+    kind: BrushSizePreview,
+) {
+    let active = responses
+        .iter()
+        .any(|r| r.is_pointer_button_down_on() || r.dragged() || r.changed() || r.has_focus());
     if active {
         app.session.brush_size_preview = Some(kind);
     } else if app.session.brush_size_preview == Some(kind) {
@@ -1709,6 +1909,28 @@ fn brush_properties(app: &mut EditorApp, ui: &mut Ui) {
                     crate::ui::switch(ui, &mut app.session.brush.velocity_size, "");
                     ui.end_row();
 
+                    ui.label("Faster is");
+                    let speed_on = app.session.brush.velocity_size;
+                    ui.add_enabled_ui(speed_on, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(
+                                &mut app.session.brush.velocity_grows,
+                                false,
+                                "Thinner",
+                            )
+                            .on_hover_text("Quick strokes come out thin, slow ones full size");
+                            ui.selectable_value(
+                                &mut app.session.brush.velocity_grows,
+                                true,
+                                "Thicker",
+                            )
+                            .on_hover_text(
+                                "Quick strokes come out full size, slow ones at the minimum size",
+                            );
+                        });
+                    });
+                    ui.end_row();
+
                     let dynamics_enabled =
                         app.session.brush.pressure_size || app.session.brush.velocity_size;
                     ui.label("Sensitivity");
@@ -1792,7 +2014,6 @@ fn brush_properties(app: &mut EditorApp, ui: &mut Ui) {
                             .speed(0.25)
                             .clamp_range(0.1..=1024.0),
                     );
-                    update_brush_size_preview(app, &size_response, BrushSizePreview::Size);
                     ui.end_row();
 
                     ui.label("Smoothing");
@@ -1810,18 +2031,23 @@ fn brush_properties(app: &mut EditorApp, ui: &mut Ui) {
                     ui.end_row();
 
                     ui.label("Roundness");
-                    ui.add(egui::Slider::new(
+                    let roundness_response = ui.add(egui::Slider::new(
                         &mut app.session.advanced_brush.roundness,
                         0.05..=1.0,
                     ));
                     ui.end_row();
 
                     ui.label("Angle");
-                    ui.add(
+                    let angle_response = ui.add(
                         egui::DragValue::new(&mut app.session.advanced_brush.angle_degrees)
                             .speed(0.5)
                             .clamp_range(-180.0..=180.0)
                             .suffix("°"),
+                    );
+                    update_brush_size_preview_any(
+                        app,
+                        &[&size_response, &roundness_response, &angle_response],
+                        BrushSizePreview::Size,
                     );
                     ui.end_row();
 
@@ -1876,11 +2102,16 @@ fn brush_properties(app: &mut EditorApp, ui: &mut Ui) {
                         ui.end_row();
 
                         ui.label("Glow radius");
-                        ui.add_enabled(
+                        let glow_radius_response = ui.add_enabled(
                             app.session.advanced_brush.glow,
                             egui::DragValue::new(&mut app.session.advanced_brush.glow_radius)
                                 .speed(0.25)
                                 .clamp_range(0.25..=256.0),
+                        );
+                        update_brush_size_preview(
+                            app,
+                            &glow_radius_response,
+                            BrushSizePreview::GlowRadius,
                         );
                         ui.end_row();
 
@@ -1987,6 +2218,8 @@ fn eraser_properties(app: &mut EditorApp, ui: &mut Ui) {
     );
     let brush_before = app.session.brush;
     let eraser_before = app.session.eraser;
+    let mut eraser_size_response = None;
+    let mut eraser_min_size_response = None;
     egui::Grid::new("classic_eraser_settings")
         .num_columns(2)
         .show(ui, |ui| {
@@ -2010,10 +2243,12 @@ fn eraser_properties(app: &mut EditorApp, ui: &mut Ui) {
             ui.end_row();
 
             ui.label("Size");
-            ui.add(
-                egui::DragValue::new(&mut settings.size)
-                    .speed(0.25)
-                    .clamp_range(0.1..=512.0),
+            eraser_size_response = Some(
+                ui.add(
+                    egui::DragValue::new(&mut settings.size)
+                        .speed(0.25)
+                        .clamp_range(0.1..=512.0),
+                ),
             );
             ui.end_row();
 
@@ -2038,16 +2273,22 @@ fn eraser_properties(app: &mut EditorApp, ui: &mut Ui) {
             ui.end_row();
 
             ui.label("Minimum size");
-            ui.add_enabled(
+            eraser_min_size_response = Some(ui.add_enabled(
                 dynamics,
                 egui::Slider::new(&mut settings.dynamics_min_size, 0.01..=1.0),
-            );
+            ));
             ui.end_row();
 
             ui.label("Scale with stage");
             crate::ui::switch(ui, &mut settings.scale_with_stage, "");
             ui.end_row();
         });
+    if let Some(resp) = eraser_size_response {
+        update_brush_size_preview(app, &resp, BrushSizePreview::EraserSize);
+    }
+    if let Some(resp) = eraser_min_size_response {
+        update_brush_size_preview(app, &resp, BrushSizePreview::EraserMinimumSize);
+    }
     persist_brush_preferences(app, brush_before);
     if app.session.eraser != eraser_before {
         app.settings.eraser.update_from_runtime(app.session.eraser);
@@ -2096,11 +2337,12 @@ fn stroke_tool_properties(
             }
 
             ui.label("Width");
-            ui.add(
+            let width_response = ui.add(
                 egui::DragValue::new(&mut app.session.stroke_width)
                     .speed(0.1)
                     .clamp_range(0.1..=64.0),
             );
+            update_brush_size_preview(app, &width_response, BrushSizePreview::StrokeWidth);
             ui.end_row();
 
             if supports_cap {
@@ -2409,6 +2651,9 @@ fn asset_properties(app: &mut EditorApp, ui: &mut Ui, id: u16) {
     match asset {
         Asset::Bitmap(b) => {
             ui.label(format!("Bitmap {} x {}", b.width, b.height));
+        }
+        Asset::Raster(raster) => {
+            ui.label(format!("Raster drawing: {} tiles", raster.tiles.len()));
         }
         Asset::Q0v(v) => match q0video::q0v::probe_header(&v.bytes) {
             Ok(header) => {
@@ -2781,6 +3026,7 @@ fn q0rg_frame_grid(
             light,
             dark,
         );
+        crate::ui::preview_card_overlay(ui, &response, rect, frame == selected_frame);
         if response.clicked() {
             picked = Some(frame);
         }
@@ -2881,7 +3127,7 @@ pub(crate) fn render_frame_picker(app: &mut EditorApp, ui: &mut Ui) {
         fx,
     ) {
         let manual = (mode == Q0rgPlaybackMode::Manual).then_some(fx.q0rg_playback);
-        finish_placement_edit(app, reference, new_idx, frame, manual);
+        finish_placement_edit(app, reference, new_idx, frame, manual, true, false, true);
         ui.ctx().request_repaint();
     }
 }
@@ -3408,6 +3654,14 @@ fn placement_properties(
         }
         return;
     }
+    let placements_before = app
+        .state
+        .project
+        .q0rgs
+        .iter()
+        .find(|q| q.q0rg_id == q0rg_id)
+        .and_then(|q| q.layers.iter().find(|l| l.layer_id == layer_id))
+        .map(|l| l.placements.len());
     if let Some(new_idx) = apply_placement_edit_at_frame(
         app,
         q0rg_id,
@@ -3421,6 +3675,15 @@ fn placement_properties(
         },
         fx,
     ) {
+        let placements_after = app
+            .state
+            .project
+            .q0rgs
+            .iter()
+            .find(|q| q.q0rg_id == q0rg_id)
+            .and_then(|q| q.layers.iter().find(|l| l.layer_id == layer_id))
+            .map(|l| l.placements.len());
+        let topology_changed = new_idx != placement_idx || placements_before != placements_after;
         store_rotation_pivot(
             app,
             PlacementRef {
@@ -3444,20 +3707,34 @@ fn placement_properties(
                 app.session.status = "could not update the rig-bound transform".to_string();
             }
         }
-        finish_placement_edit(app, reference, new_idx, current_frame, manual_playback_edit);
+        finish_placement_edit(
+            app,
+            reference,
+            new_idx,
+            current_frame,
+            manual_playback_edit,
+            topology_changed,
+            transform_dirty,
+            fx_dirty,
+        );
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish_placement_edit(
     app: &mut EditorApp,
     reference: PlacementRef,
     new_idx: usize,
     frame: u16,
     manual_playback_edit: Option<Q0rgPlayback>,
+    topology_changed: bool,
+    transform_dirty: bool,
+    fx_dirty: bool,
 ) {
     let PlacementRef {
         q0rg_id, layer_id, ..
     } = reference;
+    let playback_propagated = manual_playback_edit.is_some();
     if let Some(playback) = manual_playback_edit {
         propagate_manual_q0rg_playback(
             &mut app.state.project,
@@ -3483,8 +3760,16 @@ fn finish_placement_edit(
             }],
         );
     }
-    app.state.mark_dirty();
-    app.textures.invalidate();
+    if topology_changed || playback_propagated {
+        app.mark_timeline_render_dirty();
+    } else {
+        if transform_dirty {
+            app.mark_placement_transforms_changed(&[(q0rg_id, layer_id, new_idx)]);
+        }
+        if fx_dirty {
+            app.mark_placement_fx_changed(&[(q0rg_id, layer_id, new_idx)]);
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -3511,6 +3796,9 @@ enum FxField {
     ShadowOffsetY,
     ShadowStrength,
     ShadowQuality,
+    OutlineEnabled,
+    OutlineWidth,
+    OutlineColor,
     Reset,
 }
 
@@ -3552,6 +3840,9 @@ impl FxField {
             Self::ShadowQuality => {
                 value.shadow.map(|v| v.quality) != first.shadow.map(|v| v.quality)
             }
+            Self::OutlineEnabled => value.outline.is_some() != first.outline.is_some(),
+            Self::OutlineWidth => value.outline.map(|v| v.width) != first.outline.map(|v| v.width),
+            Self::OutlineColor => value.outline.map(|v| v.color) != first.outline.map(|v| v.color),
             Self::Reset => false,
         })
     }
@@ -3611,6 +3902,7 @@ impl FxEdits {
         optional!(shadow, ShadowEnabled, ShadowColor => color, ShadowBlur => blur_radius,
             ShadowOffsetX => offset_x, ShadowOffsetY => offset_y, ShadowStrength => strength,
             ShadowQuality => quality);
+        optional!(outline, OutlineEnabled, OutlineWidth => width, OutlineColor => color);
     }
 }
 
@@ -3714,6 +4006,67 @@ fn multiple_placement_properties(app: &mut EditorApp, ui: &mut Ui, refs: &[Place
         return;
     }
 
+    let gesture = ui.id().with("multi_fx_drag");
+    let held = ui.input(|input| input.pointer.primary_down());
+    let recorded = ui.data_mut(|data| {
+        if held {
+            data.get_temp::<bool>(gesture).unwrap_or(false)
+        } else {
+            data.remove::<bool>(gesture);
+            false
+        }
+    });
+    let already_keyframed = refs.iter().zip(&frames).all(|(reference, frame)| {
+        app.state
+            .project
+            .q0rgs
+            .iter()
+            .find(|q| q.q0rg_id == reference.q0rg_id)
+            .and_then(|q| {
+                q.layers
+                    .iter()
+                    .find(|layer| layer.layer_id == reference.layer_id)
+            })
+            .and_then(|layer| layer.placements.get(reference.placement_idx))
+            .is_some_and(|placement| placement.frame == *frame)
+    });
+    if already_keyframed {
+        if !recorded {
+            app.history
+                .snapshot_with_session(&app.state.project, &app.session);
+            if held {
+                ui.data_mut(|data| data.insert_temp(gesture, true));
+            }
+        }
+        let mut locators = Vec::with_capacity(refs.len());
+        for (reference, fx) in refs.iter().zip(updated) {
+            if let Some(placement) = app
+                .state
+                .project
+                .q0rgs
+                .iter_mut()
+                .find(|q| q.q0rg_id == reference.q0rg_id)
+                .and_then(|q| {
+                    q.layers
+                        .iter_mut()
+                        .find(|layer| layer.layer_id == reference.layer_id)
+                })
+                .and_then(|layer| layer.placements.get_mut(reference.placement_idx))
+            {
+                placement.fx = fx;
+                locators.push((
+                    reference.q0rg_id,
+                    reference.layer_id,
+                    reference.placement_idx,
+                ));
+            }
+        }
+        app.mark_placement_fx_changed(&locators);
+        ui.ctx().request_repaint();
+        app.session.status = format!("updated effects for {} selected objects", refs.len());
+        return;
+    }
+
     // Stage the entire edit so a failed keyframe materialization cannot leave
     // half of a multi-layer selection changed. Held/interpolated FX are baked
     // at this frame; past keys and per-instance playback remain intact.
@@ -3738,8 +4091,13 @@ fn multiple_placement_properties(app: &mut EditorApp, ui: &mut Ui, refs: &[Place
         };
         placement.fx = fx;
     }
-    app.history
-        .snapshot_with_session(&app.state.project, &app.session);
+    if !recorded {
+        app.history
+            .snapshot_with_session(&app.state.project, &app.session);
+        if held {
+            ui.data_mut(|data| data.insert_temp(gesture, true));
+        }
+    }
     let mut edited_layers =
         std::collections::BTreeMap::<u16, std::collections::BTreeMap<u16, u16>>::new();
     for (reference, frame) in refs.iter().zip(&frames) {
@@ -3765,10 +4123,7 @@ fn multiple_placement_properties(app: &mut EditorApp, ui: &mut Ui, refs: &[Place
     if app.session.onion.edit_frames {
         crate::frame_edit::remap(app, &refs, &mapped);
     }
-    // Resolved layer frames and FX snapshots are keyed by render_revision.
-    // Clearing textures alone leaves those frames displaying the previous FX.
-    app.state.mark_render_dirty();
-    app.textures.invalidate();
+    app.mark_timeline_render_dirty();
     ui.ctx().request_repaint();
     app.session.status = format!("updated effects for {} selected objects", refs.len());
 }
@@ -4067,6 +4422,45 @@ fn render_fx_controls(ui: &mut Ui, fx: &mut PlacementFx, values: &[PlacementFx])
         });
     }
 
+    let mut outline_enabled = fx.outline.is_some();
+    if fx_toggle(
+        ui,
+        &mut outline_enabled,
+        FxField::OutlineEnabled,
+        "Outline",
+        values,
+    )
+    .changed()
+    {
+        fx.outline = outline_enabled.then_some(q0s_format::v2::Outline2d {
+            width: 2.0,
+            color: Rgba {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 255,
+            },
+        });
+        edits.mark(FxField::OutlineEnabled);
+    }
+    if let Some(outline) = &mut fx.outline {
+        ui.horizontal(|ui| {
+            fx_label(ui, "Width", FxField::OutlineWidth, values);
+            let width = ui.add(
+                egui::DragValue::new(&mut outline.width)
+                    .clamp_range(0.5..=64.0)
+                    .speed(0.1)
+                    .suffix(" px"),
+            );
+            edits.response(FxField::OutlineWidth, &width);
+            let mut color = rgba_to_color32(outline.color);
+            let response = ui.color_edit_button_srgba(&mut color);
+            edits.response(FxField::OutlineColor, &response);
+            if response.changed() {
+                outline.color = color32_to_rgba(color);
+            }
+        });
+    }
     edits
 }
 
@@ -4488,5 +4882,111 @@ mod tab_tests {
             follow_focus(Some(Tab::Tool), Some(&before), &drawn),
             Tab::Tool
         );
+    }
+}
+
+#[cfg(test)]
+mod user_project_probe {
+    use super::*;
+
+    fn load() -> Option<EditorApp> {
+        let path = std::env::var("Q0_PROBE_PROJECT").ok()?;
+        let bytes = std::fs::read(path).expect("the project");
+        let mut app = EditorApp::default();
+        app.state.project = q0s_format::v2::parse(&bytes).expect("a project");
+        app.session.current_q0rg_id = app.state.project.q0rgs[0].q0rg_id;
+        app.session.current_layer_id = app.state.project.q0rgs[0].layers[0].layer_id;
+        app.session.current_tool = Tool::Select;
+        Some(app)
+    }
+
+    /// Times each side panel, nothing selected, on a real project.
+    #[test]
+    #[ignore]
+    fn probe_side_panels_on_a_real_project() {
+        let Some(mut app) = load() else {
+            return;
+        };
+        app.session.current_frame = 4;
+        let ctx = egui::Context::default();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 900.0));
+        let frame = |app: &mut EditorApp, label: &str, tab: Option<Tab>, which: u8| {
+            for _ in 0..4 {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(rect),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        if let Some(tab) = tab {
+                            ctx.data_mut(|d| d.insert_temp(egui::Id::new("properties_tab"), tab));
+                        }
+                        egui::SidePanel::right("probe")
+                            .exact_width(320.0)
+                            .show(ctx, |ui| {
+                                let t = std::time::Instant::now();
+                                match which {
+                                    0 => render(app, ui),
+                                    1 => crate::color_panel::render(app, ui),
+                                    _ => render_frame_picker(app, ui),
+                                }
+                                eprintln!("{label}: {:?}", t.elapsed());
+                            });
+                    },
+                );
+            }
+        };
+        frame(&mut app, "properties (resting)", None, 0);
+        frame(&mut app, "properties tool", Some(Tab::Tool), 0);
+        frame(&mut app, "properties stage", Some(Tab::Stage), 0);
+        frame(&mut app, "colour", None, 1);
+        frame(&mut app, "frame picker", None, 2);
+        app.session.current_tool = Tool::Brush;
+        frame(&mut app, "properties brush", Some(Tab::Tool), 0);
+        app.session.current_tool = Tool::Select;
+
+        // A frame picked in the timeline: one cell on a tweened layer, then
+        // a span over every layer.
+        let q0rg = &app.state.project.q0rgs[0];
+        let tweened = q0rg.layers.iter().find_map(|layer| {
+            layer
+                .placements
+                .iter()
+                .find(|p| p.tween.to_frame().is_some())
+                .map(|p| (layer.layer_id, p.frame))
+        });
+        let first = q0rg.layers.first().map(|l| l.layer_id).unwrap_or(0);
+        let last = q0rg.layers.last().map(|l| l.layer_id).unwrap_or(0);
+        let frames = q0rg.frame_count.max(1) - 1;
+        eprintln!(
+            "layers {} frames {} tweened {tweened:?}",
+            q0rg.layers.len(),
+            q0rg.frame_count
+        );
+        if let Some((layer_id, at)) = tweened {
+            app.session.timeline_selection =
+                Some(crate::state::TimelineSelection::single(layer_id, at));
+            app.session.current_frame = at;
+            frame(&mut app, "one tween cell", None, 0);
+        }
+        app.session.timeline_selection = Some(crate::state::TimelineSelection {
+            anchor_layer_id: first,
+            anchor_frame: 0,
+            focus_layer_id: last,
+            focus_frame: frames,
+        });
+        frame(&mut app, "every layer, every frame", None, 0);
+        frame(&mut app, "colour, span", None, 1);
+
+        // The camera picked in the timeline.
+        app.session.timeline_selection = None;
+        app.session.current_q0rg_id = app.state.project.meta.entry_q0rg_id;
+        app.session.current_frame = 124;
+        app.session.camera_track_selected = true;
+        eprintln!("camera on: {}", app.camera_track_is_selected());
+        let t = std::time::Instant::now();
+        let _ = app.state.project.clone();
+        eprintln!("one project copy: {:?}", t.elapsed());
+        frame(&mut app, "camera", None, 0);
     }
 }

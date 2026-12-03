@@ -16,9 +16,6 @@ use crate::app::EditorApp;
 use crate::render::StageView;
 use crate::state::{Selection, ToolState};
 
-/// Steps each curve is followed in to find where the cut crosses it.
-const STEPS: usize = 32;
-
 /// Takes the pointer while the knife is the tool: a drag draws the cut,
 /// Shift keeps it straight, and letting go cuts.
 pub fn handle(
@@ -59,9 +56,15 @@ pub fn handle(
         }
     }
     if response.drag_stopped_by(PointerButton::Primary) {
-        if let ToolState::KnifeDrawing { points } =
+        if let ToolState::KnifeDrawing { mut points } =
             std::mem::replace(&mut app.session.tool_state, ToolState::Idle)
         {
+            if let Some(end) = cursor.filter(|end| points.last() != Some(end)) {
+                if shift {
+                    points.truncate(1);
+                }
+                points.push(end);
+            }
             app.session.status = if cut(app, &points) {
                 "Cut".to_string()
             } else {
@@ -140,97 +143,6 @@ pub(crate) fn jagged(line: &[Vec2], step: f32) -> Vec<Vec2> {
     cracked
 }
 
-fn distance_to_line(line: &[Vec2], point: Vec2) -> f32 {
-    line.windows(2)
-        .map(|pair| {
-            let (a, b) = (pair[0], pair[1]);
-            let dx = b.x - a.x;
-            let dy = b.y - a.y;
-            let length_sq = dx * dx + dy * dy;
-            let t = if length_sq <= 1.0e-12 {
-                0.0
-            } else {
-                (((point.x - a.x) * dx + (point.y - a.y) * dy) / length_sq).clamp(0.0, 1.0)
-            };
-            (a.x + dx * t - point.x).hypot(a.y + dy * t - point.y)
-        })
-        .fold(f32::INFINITY, f32::min)
-}
-
-fn segment_count(path: &VPath) -> usize {
-    match path.anchors.len() {
-        0 | 1 => 0,
-        count if path.closed => count,
-        count => count - 1,
-    }
-}
-
-fn point_at(path: &VPath, param: f32) -> Vec2 {
-    let segment = (param.floor() as usize).min(segment_count(path).saturating_sub(1));
-    let t = param - segment as f32;
-    let a = &path.anchors[segment];
-    let b = &path.anchors[(segment + 1) % path.anchors.len()];
-    let p1 = a.out_handle.unwrap_or(a.point);
-    let p2 = b.in_handle.unwrap_or(b.point);
-    let u = 1.0 - t;
-    let w = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
-    Vec2::new(
-        w[0] * a.point.x + w[1] * p1.x + w[2] * p2.x + w[3] * b.point.x,
-        w[0] * a.point.y + w[1] * p1.y + w[2] * p2.y + w[3] * b.point.y,
-    )
-}
-
-/// What is left of `path` once everything within `reach` of `line` is cut
-/// away: `None` when it does not come that near, otherwise the pieces.
-pub(crate) fn trim_path(path: &VPath, line: &[Vec2], reach: f32) -> Option<Vec<VPath>> {
-    let segments = segment_count(path);
-    if segments == 0 {
-        return None;
-    }
-    let inside = |param: f32| distance_to_line(line, point_at(path, param)) <= reach;
-    let total = segments * STEPS;
-    let params: Vec<f32> = (0..=total).map(|step| step as f32 / STEPS as f32).collect();
-    let states: Vec<bool> = params.iter().map(|param| inside(*param)).collect();
-    if !states.iter().any(|state| *state) {
-        return None;
-    }
-    if states.iter().all(|state| *state) {
-        return Some(Vec::new());
-    }
-    let mut cuts = Vec::new();
-    for index in 0..total {
-        if states[index] == states[index + 1] {
-            continue;
-        }
-        let (mut low, mut high) = (params[index], params[index + 1]);
-        for _ in 0..16 {
-            let middle = (low + high) * 0.5;
-            if inside(middle) == states[index] {
-                low = middle;
-            } else {
-                high = middle;
-            }
-        }
-        cuts.push((low + high) * 0.5);
-    }
-    let end = segments as f32;
-    cuts.retain(|cut| *cut > 1.0e-4 && *cut < end - 1.0e-4);
-    let pieces = if cuts.is_empty() {
-        vec![path.clone()]
-    } else {
-        crate::crossings::split_path(path, &cuts)
-    };
-    Some(
-        pieces
-            .into_iter()
-            .filter(|piece| {
-                let middle = segment_count(piece) as f32 * 0.5;
-                segment_count(piece) > 0 && distance_to_line(line, point_at(piece, middle)) > reach
-            })
-            .collect(),
-    )
-}
-
 fn vector_mut(assets: &mut [Asset], asset_id: u16) -> Option<&mut VectorAsset> {
     match assets.iter_mut().find(|asset| asset.id() == asset_id)? {
         Asset::Vector(vector) => Some(vector),
@@ -251,7 +163,11 @@ pub(crate) fn cut(app: &mut EditorApp, line: &[Vec2]) -> bool {
         return false;
     }
     let half = (gap * 0.5).max(0.3);
-    let zone: MultiPolygon<f64> = LineString::new(
+    erase_region(app, line_region(&line, half))
+}
+
+fn line_region(line: &[Vec2], half: f32) -> MultiPolygon<f64> {
+    LineString::new(
         line.iter()
             .map(|point| Coord {
                 x: f64::from(point.x),
@@ -259,24 +175,166 @@ pub(crate) fn cut(app: &mut EditorApp, line: &[Vec2]) -> bool {
             })
             .collect(),
     )
-    .buffer(f64::from(half));
+    .buffer(f64::from(half))
+}
+
+/// The knife and the eraser both subtract an area from raw artwork. A single
+/// undo step covers stroke fragments, fill geometry, and appearance masks.
+pub(crate) fn erase_region(app: &mut EditorApp, zone: MultiPolygon<f64>) -> bool {
+    if zone.0.is_empty() {
+        return false;
+    }
+    crate::tools::settle_deselected_raw_edit(app);
+    let q0rg_id = app.session.current_q0rg_id;
+    let layer_id = app.session.current_layer_id;
+    let mut patch =
+        crate::state::LayerPatch::capture_layers(&app.state.project, &[(q0rg_id, layer_id)]);
+    let fallback_before = patch.is_none().then(|| app.state.project.clone());
+    let selection_before = app.session.history_pivot_state();
+    let mut changed_assets = std::collections::HashSet::new();
+    let mut removed_assets = Vec::new();
+    let mut touches_named_or_filed = false;
+    let changed_strokes = erase_strokes(
+        app,
+        &zone,
+        patch.as_mut(),
+        &mut changed_assets,
+        &mut removed_assets,
+        &mut touches_named_or_filed,
+    );
+    let mut changed = !changed_strokes.is_empty();
+    #[cfg(feature = "appearance-mask-eraser")]
+    {
+        changed |= crate::appearance::erase_visible_region_with_patch(
+            app,
+            zone.clone(),
+            patch.as_mut(),
+            &mut changed_assets,
+            &mut touches_named_or_filed,
+        );
+    }
+    changed |= crate::brush::erase_brush_region_with_patch(
+        app,
+        zone,
+        patch.as_mut(),
+        &mut changed_assets,
+        &mut removed_assets,
+        &mut touches_named_or_filed,
+    );
+    if changed {
+        if let Some(patch) = patch {
+            let net_plain_delta =
+                count_plain_vector_delta(&patch, &app.state.project, &mut touches_named_or_filed);
+            app.history
+                .push_layer_patch_with_pivot(patch, Some(selection_before));
+            if !changed_strokes.is_empty() {
+                app.session.status = "Stroke trimmed".to_string();
+            }
+            app.session.selection = Selection::None;
+            crate::tools::settle_deselected_raw_edit(app);
+            app.mark_raw_drawing_changed(
+                q0rg_id,
+                layer_id,
+                &changed_assets,
+                !removed_assets.is_empty(),
+                net_plain_delta,
+                touches_named_or_filed,
+            );
+        } else if let Some(before) = fallback_before {
+            app.history.snapshot_inner(&before, Some(selection_before));
+            if !changed_strokes.is_empty() {
+                app.session.status = "Stroke trimmed".to_string();
+            }
+            app.textures.invalidate_assets(changed_assets);
+            app.session.selection = Selection::None;
+            crate::tools::settle_deselected_raw_edit(app);
+            app.state.mark_dirty();
+        }
+    }
+    changed
+}
+
+fn count_plain_vector_delta(
+    patch: &crate::state::LayerPatch,
+    after: &q0s_format::v2::ProjectV2,
+    touches_named_or_filed: &mut bool,
+) -> isize {
+    let mut delta: isize = 0;
+    for saved in &patch.assets {
+        let id = saved.asset_id;
+        let before_named_or_filed =
+            saved.folder.is_some() || !crate::graphics::plain_name(saved.name.as_deref());
+        let after_folder = after
+            .runtime
+            .library_item_folders
+            .get(&q0s_format::v2::LibraryItemReference::Asset(id));
+        let after_name = after.asset_names.get(&id).map(String::as_str);
+        let after_named_or_filed =
+            after_folder.is_some() || !crate::graphics::plain_name(after_name);
+        if before_named_or_filed || after_named_or_filed {
+            *touches_named_or_filed = true;
+            continue;
+        }
+        let before_plain = matches!(saved.asset, Some(Asset::Vector(_)));
+        let after_plain = after
+            .assets
+            .iter()
+            .rev()
+            .find(|asset| asset.id() == id)
+            .is_some_and(|asset| matches!(asset, Asset::Vector(_)));
+        if after_plain && !before_plain {
+            delta += 1;
+        } else if before_plain && !after_plain {
+            delta -= 1;
+        }
+    }
+    delta
+}
+
+fn stroke_control_bounds(vector: &VectorAsset) -> Option<(f64, f64, f64, f64)> {
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for path in &vector.paths {
+        for anchor in &path.anchors {
+            for point in [Some(anchor.point), anchor.in_handle, anchor.out_handle]
+                .into_iter()
+                .flatten()
+            {
+                let x = f64::from(point.x);
+                let y = f64::from(point.y);
+                if x.is_finite() && y.is_finite() {
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+    }
+    (min_x <= max_x && min_y <= max_y).then_some((min_x, min_y, max_x, max_y))
+}
+
+fn erase_strokes(
+    app: &mut EditorApp,
+    zone: &MultiPolygon<f64>,
+    mut patch: Option<&mut crate::state::LayerPatch>,
+    changed_out: &mut std::collections::HashSet<u16>,
+    removed_out: &mut Vec<u16>,
+    touches_named_or_filed_out: &mut bool,
+) -> BTreeSet<u16> {
     let q0rg_id = app.session.current_q0rg_id;
     let layer_id = app.session.current_layer_id;
     let frame = app.session.current_frame;
-
-    let before = app.state.project.clone();
-    if crate::tools::materialize_layer_keyframe_for_edit(
-        &mut app.state.project,
-        q0rg_id,
-        layer_id,
-        frame,
-    )
-    .is_none()
+    if !app.state.project.layer_is_visible(q0rg_id, layer_id)
+        || app.state.project.layer_is_locked(q0rg_id, layer_id)
     {
-        return false;
+        return BTreeSet::new();
     }
-    let reach_of =
-        |stroke: Option<q0s_format::v2::Stroke>| half + stroke.map_or(0.0, |s| s.width * 0.5);
+    let Some(zone_rect) = geo::BoundingRect::bounding_rect(zone) else {
+        return BTreeSet::new();
+    };
 
     // Plain drawings on this keyframe, with what the cut does to their lines.
     let Some(layer) = app
@@ -287,43 +345,75 @@ pub(crate) fn cut(app: &mut EditorApp, line: &[Vec2]) -> bool {
         .find(|q0rg| q0rg.q0rg_id == q0rg_id)
         .and_then(|q0rg| q0rg.layers.iter().find(|layer| layer.layer_id == layer_id))
     else {
-        return false;
+        return BTreeSet::new();
     };
-    let mut drawings: Vec<(usize, u16)> = Vec::new();
+    let mut candidate_ids = std::collections::HashSet::new();
     for (placement_idx, _) in crate::render::active_placements_at(layer, frame) {
         let Some(placement) = layer.placements.get(placement_idx) else {
             continue;
         };
-        if placement.frame != frame
-            || placement.transform != Transform2D::IDENTITY
-            || placement.tween.is_motion()
+        if !crate::tools::is_raw_graphics_placement(&app.state.project, placement)
+            || !placement.fx.is_identity()
         {
             continue;
         }
         if let Target::Asset(asset_id) = placement.target {
-            if matches!(
-                app.state.project.assets.iter().find(|asset| asset.id() == asset_id),
-                Some(Asset::Vector(vector)) if vector.stroke.is_some()
-            ) {
-                drawings.push((placement_idx, asset_id));
+            candidate_ids.insert(asset_id);
+        }
+    }
+    if candidate_ids.is_empty() {
+        return BTreeSet::new();
+    }
+    let mut drawings = Vec::new();
+    let mut seen = 0_usize;
+    for asset in &app.state.project.assets {
+        let asset_id = asset.id();
+        if !candidate_ids.contains(&asset_id) {
+            continue;
+        }
+        seen += 1;
+        if let Asset::Vector(vector) = asset {
+            if vector.stroke.is_some() {
+                let width = vector.stroke.map_or(0.0, |stroke| stroke.width.max(0.0));
+                let pad = f64::from(width) * 0.5 + 1.0;
+                let overlaps_zone =
+                    stroke_control_bounds(vector).is_some_and(|(min_x, min_y, max_x, max_y)| {
+                        max_x + pad >= zone_rect.min().x
+                            && zone_rect.max().x + pad >= min_x
+                            && max_y + pad >= zone_rect.min().y
+                            && zone_rect.max().y + pad >= min_y
+                    });
+                if overlaps_zone {
+                    drawings.push((asset_id, vector));
+                }
             }
         }
+        if seen == candidate_ids.len() {
+            break;
+        }
+    }
+    if drawings.is_empty() {
+        return BTreeSet::new();
     }
     let mut trims: BTreeMap<u16, Vec<(usize, Vec<VPath>)>> = BTreeMap::new();
     let mut opened: BTreeSet<u16> = BTreeSet::new();
-    for &(_, asset_id) in &drawings {
-        let Some(Asset::Vector(vector)) = app
-            .state
-            .project
-            .assets
-            .iter()
-            .find(|asset| asset.id() == asset_id)
-        else {
-            continue;
+    for (asset_id, vector) in drawings {
+        let width = vector.stroke.map_or(0.0, |stroke| stroke.width.max(0.0));
+        let buffered;
+        let brush = if width > 0.0 {
+            buffered = zone.buffer(f64::from(width) * 0.5);
+            &buffered
+        } else {
+            zone
         };
-        let reach = reach_of(vector.stroke);
+        let boundaries = crate::brush::coverage_to_linear_paths(brush);
         for (path_idx, path) in vector.paths.iter().enumerate() {
-            if let Some(pieces) = trim_path(path, &line, reach) {
+            if let Some(pieces) = crate::crossings::trim_path_in_region(
+                path,
+                q0s_format::transform::Affine::IDENTITY,
+                brush,
+                &boundaries,
+            ) {
                 trims.entry(asset_id).or_default().push((path_idx, pieces));
             }
         }
@@ -331,22 +421,61 @@ pub(crate) fn cut(app: &mut EditorApp, line: &[Vec2]) -> bool {
         // parted, even where the cut stops short of the outline.
         if vector.fill.is_some()
             && (trims.contains_key(&asset_id)
-                || crate::brush::vector_fill_geometry(vector).intersects(&zone))
+                || crate::brush::vector_fill_geometry(vector).intersects(zone))
         {
             opened.insert(asset_id);
             trims.entry(asset_id).or_default();
         }
     }
 
-    let mut changed = false;
+    let mut changed = BTreeSet::new();
     if !trims.is_empty() {
+        let trim_ids: BTreeSet<u16> = trims.keys().copied().collect();
+        if let Some(patch) = patch.as_deref_mut() {
+            patch.record_assets_before(&app.state.project, trim_ids.iter().copied());
+        }
+        for &asset_id in &trim_ids {
+            if app
+                .state
+                .project
+                .runtime
+                .library_item_folders
+                .contains_key(&q0s_format::v2::LibraryItemReference::Asset(asset_id))
+                || !crate::graphics::plain_name(
+                    app.state
+                        .project
+                        .asset_names
+                        .get(&asset_id)
+                        .map(String::as_str),
+                )
+            {
+                *touches_named_or_filed_out = true;
+            }
+        }
+        if crate::tools::materialize_layer_keyframe_for_edit(
+            &mut app.state.project,
+            q0rg_id,
+            layer_id,
+            frame,
+        )
+        .is_none()
+        {
+            return changed;
+        }
         let writable = crate::brush::prepare_writable_raw_assets(
             &mut app.state.project,
             q0rg_id,
             layer_id,
             frame,
-            &trims.keys().copied().collect(),
+            &trim_ids,
         );
+        for (&original_id, &new_id) in &writable {
+            if new_id != original_id {
+                if let Some(patch) = patch.as_deref_mut() {
+                    patch.record_new_asset(new_id);
+                }
+            }
+        }
         let mut new_lines: Vec<(u16, VectorAsset)> = Vec::new();
         let mut emptied = BTreeSet::new();
         for (asset_id, paths) in trims {
@@ -393,12 +522,16 @@ pub(crate) fn cut(app: &mut EditorApp, line: &[Vec2]) -> bool {
                     emptied.insert(target);
                 }
             }
-            changed = true;
+            changed.insert(target);
         }
         for (owner, mut lines) in new_lines {
             let asset_id = crate::tools::next_asset_id_pub(&app.state.project);
             lines.asset_id = asset_id;
             app.state.project.assets.push(Asset::Vector(lines));
+            if let Some(patch) = patch.as_deref_mut() {
+                patch.record_new_asset(asset_id);
+            }
+            changed.insert(asset_id);
             if let Some(layer) = app
                 .state
                 .project
@@ -439,19 +572,10 @@ pub(crate) fn cut(app: &mut EditorApp, line: &[Vec2]) -> bool {
             frame,
             &emptied,
         );
-        crate::brush::remove_unreferenced_assets(&mut app.state.project, &emptied);
-    }
-    // Fills: the cut is erased out of them, leaving separate pieces.
-    if crate::brush::erase_brush_region_without_snapshot(app, zone) {
-        changed = true;
-    }
-    if changed {
-        app.history.snapshot_with_session(&before, &app.session);
-        app.textures.invalidate();
-        app.session.selection = Selection::None;
-        app.state.mark_dirty();
-    } else {
-        app.state.project = before;
+        let removed = crate::brush::remove_unreferenced_assets(&mut app.state.project, &emptied);
+        changed_out.extend(changed.iter().copied());
+        changed_out.extend(removed.iter().copied());
+        removed_out.extend(removed);
     }
     changed
 }
@@ -460,6 +584,17 @@ pub(crate) fn cut(app: &mut EditorApp, line: &[Vec2]) -> bool {
 mod tests {
     use super::*;
     use q0s_format::v2::Anchor;
+
+    fn trim_path(path: &VPath, line: &[Vec2], reach: f32) -> Option<Vec<VPath>> {
+        let zone = line_region(line, reach);
+        let boundaries = crate::brush::coverage_to_linear_paths(&zone);
+        crate::crossings::trim_path_in_region(
+            path,
+            q0s_format::transform::Affine::IDENTITY,
+            &zone,
+            &boundaries,
+        )
+    }
 
     fn line(points: &[(f32, f32)], closed: bool) -> VPath {
         VPath {
@@ -498,6 +633,16 @@ mod tests {
         let pieces = trim_path(&ring, &knife, 2.0).unwrap();
         assert_eq!(pieces.len(), 2);
         assert!(pieces.iter().all(|piece| !piece.closed));
+    }
+
+    #[test]
+    fn a_narrow_cut_between_samples_keeps_both_ends_of_a_long_line() {
+        let path = line(&[(0.0, 0.0), (1200.0, 0.0)], false);
+        let knife = [Vec2::new(183.5, -20.0), Vec2::new(183.5, 20.0)];
+        let pieces = trim_path(&path, &knife, 0.3).unwrap();
+        assert_eq!(pieces.len(), 2);
+        assert!((pieces[0].anchors.last().unwrap().point.x - 183.2).abs() < 0.01);
+        assert!((pieces[1].anchors[0].point.x - 183.8).abs() < 0.01);
     }
 
     #[test]

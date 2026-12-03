@@ -40,6 +40,7 @@ pub enum UiIcon {
     Bitmap,
     Media,
     Rig,
+    Model,
     Symbol,
     Code,
     Video,
@@ -79,10 +80,11 @@ pub fn icon_for_tree_node(node: &TreeNode, document: Option<&Document>, open: bo
     }
     match &node.preview {
         Some(PreviewRef::QProjectAsset { kind, .. }) => match kind {
-            AssetVisualKind::Bitmap => UiIcon::Bitmap,
+            AssetVisualKind::Bitmap | AssetVisualKind::Raster => UiIcon::Bitmap,
             AssetVisualKind::Vector => UiIcon::Vector,
             AssetVisualKind::Media => UiIcon::Media,
             AssetVisualKind::Rig => UiIcon::Rig,
+            AssetVisualKind::Model => UiIcon::Model,
         },
         Some(PreviewRef::QProjectQ0rg { .. }) => UiIcon::Symbol,
         Some(PreviewRef::QProjectEmbedded { .. }) => UiIcon::Document,
@@ -641,6 +643,26 @@ fn paint_icon(painter: &Painter, rect: Rect, icon: UiIcon) {
             for (x, y) in [(3.0, 13.0), (8.0, 8.0), (13.0, 3.0)] {
                 painter.circle(g.p(x, y), 1.8 * u, PAPER, Stroke::new(u, darker(ORANGE)));
             }
+        }
+        UiIcon::Model => {
+            g.poly(
+                painter,
+                &[(8.0, 1.5), (14.5, 5.0), (8.0, 8.5), (1.5, 5.0)],
+                SKY,
+                darker(BLUE),
+            );
+            g.poly(
+                painter,
+                &[(1.5, 5.0), (8.0, 8.5), (8.0, 14.5), (1.5, 11.0)],
+                BLUE,
+                darker(BLUE),
+            );
+            g.poly(
+                painter,
+                &[(14.5, 5.0), (8.0, 8.5), (8.0, 14.5), (14.5, 11.0)],
+                PURPLE,
+                darker(PURPLE),
+            );
         }
         UiIcon::Document => {
             page(painter, g, PAPER);

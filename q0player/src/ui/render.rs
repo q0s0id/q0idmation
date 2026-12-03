@@ -17,7 +17,7 @@ use std::collections::HashMap;
 
 use egui::epaint::Vertex;
 use egui::{
-    pos2, Color32, ColorImage, Context, Mesh, Painter, Pos2, Rect, Shape, Stroke, TextureHandle,
+    pos2, Color32, ColorImage, Context, Mesh, Painter, Pos2, Rect, Shape, TextureHandle,
     TextureOptions,
 };
 use lyon_path::math::point as lyon_point;
@@ -26,6 +26,7 @@ use lyon_tessellation::{
     FillOptions, FillRule as LyonFillRule, FillTessellator, LineCap, LineJoin, StrokeOptions,
     StrokeTessellator,
 };
+use q0glblend::VectorGroupPrimitive;
 use q0s_format::geom::{flatten_path, flatten_path_within};
 use q0s_format::raster::{active_placement_states_with, ActivePlacementState, LayerTimeline};
 use q0s_format::runtime_scene::RuntimeSceneState;
@@ -59,23 +60,139 @@ struct FxPlacementTexture {
     texture: TextureHandle,
     crop: [u32; 4],
     blend_mode: BlendMode,
+    scene_snapshot: Option<RuntimeSceneState>,
 }
 
-struct VideoTexture {
+struct ActiveVideoTexture {
+    frame_index: usize,
     texture: TextureHandle,
     bytes: usize,
     last_used: u64,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+struct Q0vPrefetcher {
+    tx: std::sync::mpsc::SyncSender<(usize, usize, std::sync::Arc<q0video::q0v::Q0vFile>)>,
+    ready: std::sync::Arc<std::sync::Mutex<HashMap<(usize, usize), ColorImage>>>,
+    pending: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<(usize, usize)>>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Q0vPrefetcher {
+    fn spawn() -> Self {
+        let (tx, rx) =
+            std::sync::mpsc::sync_channel::<(usize, usize, std::sync::Arc<q0video::q0v::Q0vFile>)>(
+                8,
+            );
+        let ready = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let pending = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+        let worker_ready = std::sync::Arc::clone(&ready);
+        let worker_pending = std::sync::Arc::clone(&pending);
+        let _ = std::thread::Builder::new()
+            .name("q0player-q0v-prefetch".to_string())
+            .spawn(move || {
+                while let Ok((source, frame_index, media)) = rx.recv() {
+                    let key = (source, frame_index);
+                    let already = worker_ready
+                        .lock()
+                        .map(|guard| guard.contains_key(&key))
+                        .unwrap_or(false);
+                    if !already {
+                        if let Ok(rgba) = media.decode_frame_rgba(frame_index) {
+                            let image = ColorImage::from_rgba_unmultiplied(
+                                [media.spec.width as usize, media.spec.height as usize],
+                                &rgba,
+                            );
+                            if let Ok(mut guard) = worker_ready.lock() {
+                                if guard.len() >= 8 {
+                                    if let Some(evict) = guard.keys().next().copied() {
+                                        guard.remove(&evict);
+                                    }
+                                }
+                                guard.insert(key, image);
+                            }
+                        }
+                    }
+                    if let Ok(mut guard) = worker_pending.lock() {
+                        guard.remove(&key);
+                    }
+                }
+            });
+        Self { tx, ready, pending }
+    }
+
+    fn take(&self, source: usize, frame_index: usize) -> Option<ColorImage> {
+        self.ready.lock().ok()?.remove(&(source, frame_index))
+    }
+
+    fn enqueue(
+        &self,
+        source: usize,
+        frame_index: usize,
+        media: &std::sync::Arc<q0video::q0v::Q0vFile>,
+    ) {
+        if frame_index >= media.frames.len() {
+            return;
+        }
+        let key = (source, frame_index);
+        if self
+            .ready
+            .lock()
+            .map(|guard| guard.contains_key(&key))
+            .unwrap_or(false)
+        {
+            return;
+        }
+        if let Ok(mut pending) = self.pending.lock() {
+            if !pending.insert(key) {
+                return;
+            }
+        } else {
+            return;
+        }
+        if self
+            .tx
+            .try_send((source, frame_index, std::sync::Arc::clone(media)))
+            .is_err()
+        {
+            if let Ok(mut pending) = self.pending.lock() {
+                pending.remove(&key);
+            }
+        }
+    }
+
+    fn clear(&self) {
+        if let Ok(mut ready) = self.ready.lock() {
+            ready.clear();
+        }
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.clear();
+        }
+    }
+}
+
+struct CachedAppearanceTexture {
+    texture: TextureHandle,
+    local_min: Vec2,
+    local_size: Vec2,
+}
+
 #[derive(Default)]
 pub struct TextureCache {
     by_asset_id: HashMap<u16, TextureHandle>,
-    /// Each vector's meshes in its own space, and whether a mesh is one
-    /// colour all over (gradient fills are not).
-    solid_vectors: HashMap<u16, Vec<(std::sync::Arc<Mesh>, bool)>>,
-    by_q0v_frame: HashMap<(usize, u32), VideoTexture>,
+    /// Raster drawings, chunk by chunk.
+    raster: q0glblend::raster_tiles::RasterTextures,
+    /// Immutable meshes in artwork coordinates, shared across frames.
+    solid_vectors: HashMap<u16, CachedSolidVector>,
+    gradient_vectors: HashMap<u16, Option<CachedGradient>>,
+    /// Cached vector appearances with erase/clip masks or non-GPU materials.
+    appearance_textures: HashMap<(u16, u16), CachedAppearanceTexture>,
+    /// One reusable GPU texture per active q0v clip (`glTexSubImage2D`).
+    by_q0v_clip: HashMap<usize, ActiveVideoTexture>,
     masked_q0rg_frames: HashMap<(u16, u16, u32, u32), TextureHandle>,
-    q0v_media: HashMap<usize, q0video::q0v::Q0vFile>,
+    q0v_media: HashMap<usize, std::sync::Arc<q0video::q0v::Q0vFile>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    q0v_prefetch: Option<Q0vPrefetcher>,
     fx_placement_textures: HashMap<FxPlacementKey, FxPlacementTexture>,
     fx_serial: u64,
     index: Option<ProjectIndex>,
@@ -91,9 +208,127 @@ struct ProjectIndex {
     q0rgs: HashMap<u16, usize>,
     rigs: HashMap<u16, usize>,
     contains_mask: HashMap<u16, bool>,
+    q0rgs_with_layer_fx: std::collections::HashSet<u16>,
+    software_layer_fx: HashMap<u16, bool>,
+    uses_3d: bool,
     timelines: HashMap<(u16, u16), LayerTimeline>,
+    /// Lazy local bounds per asset for tight GPU effect rects.
+    asset_bounds: HashMap<u16, Option<Rect>>,
     /// Asset sizes for placing lights on instances, measured when first lit.
     bounds: Option<q0s_format::raster::RuntimeBoundsCache>,
+}
+
+struct CachedSolidVector {
+    fills: Vec<CachedGradient>,
+    strokes: Vec<CachedGradient>,
+    stroke_paths: Vec<(Vec<Vec2>, bool)>,
+}
+
+struct CachedGradient {
+    mesh: std::sync::Arc<Mesh>,
+    bounds: Rect,
+    inverse: Affine,
+    kind: q0s_format::v2::GradientKind,
+    stops: std::sync::Arc<Vec<q0s_format::v2::GradientStop>>,
+}
+
+impl CachedGradient {
+    fn solid(mesh: std::sync::Arc<Mesh>) -> Self {
+        let [r, g, b, a] = mesh.vertices[0].color.to_srgba_unmultiplied();
+        Self {
+            bounds: mesh.calc_bounds(),
+            mesh,
+            inverse: Affine::IDENTITY,
+            kind: q0s_format::v2::GradientKind::Linear,
+            stops: std::sync::Arc::new(vec![q0s_format::v2::GradientStop {
+                position: 0.0,
+                color: q0s_format::v2::Rgba { r, g, b, a },
+            }]),
+        }
+    }
+
+    fn new(vector: &q0s_format::v2::VectorAsset, appearance: &VectorAppearance) -> Option<Self> {
+        let gradient = appearance.fill_gradient.as_ref()?;
+        let inverse = Affine::compose(appearance.field_transform, gradient.transform).inverse()?;
+        let contours: Vec<Vec<_>> = vector
+            .paths
+            .iter()
+            .filter(|path| path.closed)
+            .map(|path| {
+                flatten_path_within(path, CURVE_TOLERANCE, BEZIER_SAMPLES)
+                    .into_iter()
+                    .map(|p| pos2(p.x, p.y))
+                    .collect()
+            })
+            .collect();
+        let fill = tessellate_complex_fill(&contours)?;
+        let bounds = Rect::from_points(
+            &fill
+                .vertices
+                .iter()
+                .map(|p| pos2(p.x, p.y))
+                .collect::<Vec<_>>(),
+        );
+        let mesh = Mesh {
+            indices: fill.indices,
+            vertices: fill
+                .vertices
+                .into_iter()
+                .map(|p| Vertex {
+                    pos: pos2(p.x, p.y),
+                    uv: Pos2::ZERO,
+                    color: Color32::WHITE,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        Some(Self {
+            mesh: std::sync::Arc::new(mesh),
+            bounds,
+            inverse,
+            kind: gradient.kind,
+            stops: std::sync::Arc::new(gradient.stops.clone()),
+        })
+    }
+
+    fn primitive(
+        &self,
+        affine: Affine,
+        view: &StageView,
+        color: q0glblend::ColorTransform,
+    ) -> VectorGroupPrimitive {
+        let scale = view.scale;
+        VectorGroupPrimitive::Gradient {
+            mesh: self.mesh.clone(),
+            paint: q0glblend::GradientMeshPaint {
+                transform: q0glblend::CachedMeshTransform {
+                    source_origin: Pos2::ZERO,
+                    target_origin: stage_to_screen(Vec2::new(affine.tx, affine.ty), view),
+                    linear: [
+                        affine.a11 * scale,
+                        affine.a12 * scale,
+                        affine.a21 * scale,
+                        affine.a22 * scale,
+                    ],
+                    fixed_screen_offset: false,
+                },
+                source_bounds: self.bounds,
+                gradient_inverse: [
+                    self.inverse.a11,
+                    self.inverse.a12,
+                    self.inverse.a21,
+                    self.inverse.a22,
+                    self.inverse.tx,
+                    self.inverse.ty,
+                ],
+                kind: self.kind,
+                stops: self.stops.clone(),
+                tint: Color32::WHITE,
+                color_transform: color,
+                additive: false,
+            },
+        }
+    }
 }
 
 impl ProjectIndex {
@@ -110,6 +345,47 @@ impl ProjectIndex {
         for (i, asset) in project.assets.iter().enumerate() {
             if let Asset::Rig(rig) = asset {
                 rigs.entry(rig.owner_q0rg_id).or_insert(i);
+            }
+        }
+        let mut q0rgs_with_layer_fx = std::collections::HashSet::new();
+        if project
+            .layer_metadata
+            .values()
+            .any(|metadata| !metadata.fx.is_identity())
+        {
+            let mut parents: HashMap<u16, Vec<u16>> = HashMap::new();
+            let mut stack = Vec::new();
+            for q0rg in &project.q0rgs {
+                let mut direct = false;
+                for layer in &q0rg.layers {
+                    if !project.layer_is_visible(q0rg.q0rg_id, layer.layer_id) {
+                        continue;
+                    }
+                    if !project
+                        .layer_metadata(q0rg.q0rg_id, layer.layer_id)
+                        .fx
+                        .is_identity()
+                    {
+                        direct = true;
+                    }
+                    for placement in &layer.placements {
+                        if let Target::Q0rg(child_id) = placement.target {
+                            parents.entry(child_id).or_default().push(q0rg.q0rg_id);
+                        }
+                    }
+                }
+                if direct && q0rgs_with_layer_fx.insert(q0rg.q0rg_id) {
+                    stack.push(q0rg.q0rg_id);
+                }
+            }
+            while let Some(id) = stack.pop() {
+                if let Some(parent_ids) = parents.get(&id) {
+                    for &parent_id in parent_ids {
+                        if q0rgs_with_layer_fx.insert(parent_id) {
+                            stack.push(parent_id);
+                        }
+                    }
+                }
             }
         }
         Self {
@@ -130,13 +406,25 @@ impl ProjectIndex {
                 .collect(),
             rigs,
             contains_mask: HashMap::new(),
+            q0rgs_with_layer_fx,
+            software_layer_fx: HashMap::new(),
+            uses_3d: q0s_format::three::frame::project_uses_3d(project),
             timelines: HashMap::new(),
+            asset_bounds: HashMap::new(),
             bounds: None,
         }
     }
 }
 
 impl TextureCache {
+    #[cfg(test)]
+    pub(crate) fn debug_fx_and_mask_counts(&self) -> (usize, usize) {
+        (
+            self.fx_placement_textures.len(),
+            self.masked_q0rg_frames.len(),
+        )
+    }
+
     fn index(&mut self, project: &ProjectV2) -> &mut ProjectIndex {
         let source = ProjectIndex::source(project);
         if self
@@ -162,6 +450,20 @@ fn find_q0rg<'p>(
 ) -> Option<&'p q0s_format::v2::Q0rg> {
     let i = *cache.index(project).q0rgs.get(&id)?;
     project.q0rgs.get(i).filter(|q0rg| q0rg.q0rg_id == id)
+}
+
+fn resolve_child_frame(
+    project: &ProjectV2,
+    cache: &mut TextureCache,
+    child_id: u16,
+    parent_frame: u16,
+    placement_frame: u16,
+    playback: q0s_format::v2::Q0rgPlayback,
+) -> u16 {
+    let frame_count = find_q0rg(project, cache, child_id)
+        .map(|q| q.frame_count)
+        .unwrap_or(1);
+    playback.resolve(parent_frame, placement_frame, frame_count)
 }
 
 /// What `layer` of `q0rg_id` shows at `frame`.
@@ -214,21 +516,25 @@ fn find_rig<'p>(
 impl TextureCache {
     /// What the cache holds, for the performance log.
     pub fn summary(&self) -> String {
-        let meshes: usize = self.solid_vectors.values().map(Vec::len).sum();
+        let meshes: usize = self
+            .solid_vectors
+            .values()
+            .map(|entry| entry.fills.len() + entry.strokes.len())
+            .sum();
         let vertices: usize = self
             .solid_vectors
             .values()
-            .flatten()
-            .map(|(mesh, _)| mesh.vertices.len())
+            .flat_map(|entry| entry.fills.iter().chain(entry.strokes.iter()))
+            .map(|paint| paint.mesh.vertices.len())
             .sum();
-        let video_bytes: usize = self.by_q0v_frame.values().map(|frame| frame.bytes).sum();
+        let video_bytes: usize = self.by_q0v_clip.values().map(|frame| frame.bytes).sum();
         format!(
             "bitmaps={} vectors={} vector_meshes={} vector_vertices={} video_frames={} video_mb={:.1} cpu_masked_frames={} fx_textures={} indexed={}",
             self.by_asset_id.len(),
             self.solid_vectors.len(),
             meshes,
             vertices,
-            self.by_q0v_frame.len(),
+            self.by_q0v_clip.len(),
             video_bytes as f64 / (1024.0 * 1024.0),
             self.masked_q0rg_frames.len(),
             self.fx_placement_textures.len(),
@@ -239,9 +545,15 @@ impl TextureCache {
     pub fn invalidate(&mut self) {
         self.by_asset_id.clear();
         self.solid_vectors.clear();
-        self.by_q0v_frame.clear();
+        self.gradient_vectors.clear();
+        self.appearance_textures.clear();
+        self.by_q0v_clip.clear();
         self.masked_q0rg_frames.clear();
         self.q0v_media.clear();
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(prefetch) = self.q0v_prefetch.as_ref() {
+            prefetch.clear();
+        }
         self.fx_placement_textures.clear();
         self.index = None;
     }
@@ -352,19 +664,33 @@ pub fn paint_v2_frame_with_runtime_overrides(
         );
     }
     let view = StageView { origin, scale };
-    // Masks are cut on the GPU like the editor does. Rasterizing the whole
-    // frame on the CPU is the fallback for what that cannot draw: it costs
-    // tens of milliseconds a frame and has no anti-aliasing.
-    let cpu_masks = q0rg_contains_mask(project, q0rg_id, cache)
-        && !gpu_masks_supported(
-            project,
-            q0rg_id,
-            frame,
-            authored_root_affine(project, q0rg_id, frame),
-            0,
-            cache,
-            scene_state,
-        );
+    // Masks and layer effects run on the GPU like the editor does. Rasterizing
+    // the whole frame on the CPU is only a fallback for effects the active GPU
+    // backend cannot render (e.g. mask-layer filters, or shadows/outlines on WebGL).
+    let software_layer_fx = {
+        let index = cache.index(project);
+        *index.software_layer_fx.entry(q0rg_id).or_insert_with(|| {
+            if q0s_format::raster::q0rg_needs_software_layer_fx(project, q0rg_id) {
+                return true;
+            }
+            if q0glblend::GPU_LAYER_OPACITY {
+                return false;
+            }
+            q0rg_has_unsupported_gpu_layer_fx(project, q0rg_id)
+        })
+    };
+    let cpu_masks = software_layer_fx
+        || !cache.index(project).rigs.is_empty()
+            && q0rg_contains_mask(project, q0rg_id, cache)
+            && !gpu_masks_supported(
+                project,
+                q0rg_id,
+                frame,
+                authored_root_affine(project, q0rg_id, frame),
+                0,
+                cache,
+                scene_state,
+            );
     if cpu_masks {
         let stage_rect = Rect::from_min_size(origin, drawn);
         let (width, height) = fx_raster_size(stage_rect, ctx);
@@ -413,21 +739,26 @@ pub fn paint_v2_frame_with_runtime_overrides(
         }
     } else {
         let root = authored_root_affine(project, q0rg_id, frame);
-        let mut three = q0glblend::Stage3d::new(
-            project,
-            q0rg_id,
-            frame,
-            root,
-            Affine {
-                a11: view.scale,
-                a12: 0.0,
-                a21: 0.0,
-                a22: view.scale,
-                tx: view.origin.x,
-                ty: view.origin.y,
-            },
-            scene_state,
-        );
+        let mut three = if cache.index(project).uses_3d || q0glblend::free_view().is_some() {
+            q0glblend::Stage3d::new(
+                project,
+                q0rg_id,
+                frame,
+                root,
+                Affine {
+                    a11: view.scale,
+                    a12: 0.0,
+                    a21: 0.0,
+                    a22: view.scale,
+                    tx: view.origin.x,
+                    ty: view.origin.y,
+                },
+                scene_state,
+            )
+        } else {
+            q0glblend::Stage3d::OFF
+        };
+        let mut batch = GradientBatch::default();
         paint_q0rg(
             painter,
             ctx,
@@ -442,9 +773,38 @@ pub fn paint_v2_frame_with_runtime_overrides(
             scene_state,
             q0glblend::ColorTransform::default(),
             &mut three,
+            &mut batch,
         );
+        batch.flush(painter);
         three.flush(painter);
     }
+}
+
+fn q0rg_has_unsupported_gpu_layer_fx(project: &ProjectV2, q0rg_id: u16) -> bool {
+    let mut visited = std::collections::HashSet::new();
+    let mut pending = vec![q0rg_id];
+    while let Some(id) = pending.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        if let Some(q0rg) = project.q0rgs.iter().find(|q0rg| q0rg.q0rg_id == id) {
+            for layer in &q0rg.layers {
+                if !project.layer_is_visible(id, layer.layer_id) {
+                    continue;
+                }
+                let meta = project.layer_metadata(id, layer.layer_id);
+                if !meta.fx.is_identity() && !q0glblend::supports_gpu_group_fx(meta.fx.visual()) {
+                    return true;
+                }
+                for placement in &layer.placements {
+                    if let Target::Q0rg(child) = placement.target {
+                        pending.push(child);
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 fn q0rg_contains_mask(project: &ProjectV2, q0rg_id: u16, cache: &mut TextureCache) -> bool {
@@ -565,46 +925,10 @@ fn local_solid_meshes(
         })
         .collect();
     let mut meshes = Vec::new();
-    if let Some((gradient, field_transform)) = appearance.and_then(|appearance| {
-        appearance
-            .fill_gradient
-            .as_ref()
-            .map(|gradient| (gradient, appearance.field_transform))
-    }) {
-        let mut gradient = gradient.clone();
-        gradient.transform = Affine::compose(field_transform, gradient.transform);
-        let contours = paths
-            .iter()
-            .filter(|(_, closed)| *closed)
-            .map(|(points, _)| points.clone())
-            .collect::<Vec<_>>();
-        if let Some(buffers) = tessellate_complex_fill(&contours) {
-            // Coloured once, in the vector's own space: placing it only
-            // moves the vertices.
-            let local = StageView {
-                origin: Pos2::ZERO,
-                scale: 1.0,
-            };
-            let mut mesh = Mesh::default();
-            for triangle in buffers.indices.as_chunks::<3>().0.iter() {
-                let corner = |i: usize| {
-                    let point = buffers.vertices[triangle[i] as usize];
-                    Vec2::new(point.x, point.y)
-                };
-                emit_gradient_triangle(
-                    &mut mesh,
-                    [corner(0), corner(1), corner(2)],
-                    &gradient,
-                    Affine::IDENTITY,
-                    &local,
-                    0,
-                );
-            }
-            if !mesh.indices.is_empty() {
-                meshes.push(std::sync::Arc::new(mesh));
-            }
-        }
-    } else if let Some(color) = vector.fill {
+    if let Some(color) = vector
+        .fill
+        .filter(|_| appearance.is_none_or(|a| a.fill_gradient.is_none()))
+    {
         let contours = paths
             .iter()
             .filter(|(_, closed)| *closed)
@@ -676,53 +1000,602 @@ fn local_solid_meshes(
     meshes
 }
 
-fn solid_meshes(
+fn append_round_caps(mesh: &mut Mesh, points: &[Pos2], width: f32, color: Color32) {
+    if points.len() < 2 || width <= 0.0 {
+        return;
+    }
+    let r = width * 0.5;
+    const SEGMENTS: u32 = 24;
+    for center in [points[0], *points.last().unwrap()] {
+        let center_idx = mesh.vertices.len() as u32;
+        mesh.vertices.push(Vertex {
+            pos: center,
+            uv: Pos2::ZERO,
+            color,
+        });
+        for i in 0..SEGMENTS {
+            let angle = i as f32 * std::f32::consts::TAU / SEGMENTS as f32;
+            mesh.vertices.push(Vertex {
+                pos: pos2(center.x + angle.cos() * r, center.y + angle.sin() * r),
+                uv: Pos2::ZERO,
+                color,
+            });
+        }
+        for i in 0..SEGMENTS {
+            let next = (i + 1) % SEGMENTS;
+            mesh.indices.push(center_idx);
+            mesh.indices.push(center_idx + 1 + i);
+            mesh.indices.push(center_idx + 1 + next);
+        }
+    }
+}
+
+fn build_cached_solid_vector(
+    vector: &q0s_format::v2::VectorAsset,
+    appearance: Option<&VectorAppearance>,
+) -> CachedSolidVector {
+    let paths: Vec<_> = vector
+        .paths
+        .iter()
+        .map(|path| {
+            let mut points: Vec<_> = flatten_path_within(path, CURVE_TOLERANCE, BEZIER_SAMPLES)
+                .into_iter()
+                .map(|point| pos2(point.x, point.y))
+                .collect();
+            if path.closed {
+                drop_duplicate_closing_point_pos2(&mut points);
+            }
+            (points, path.closed)
+        })
+        .collect();
+    let mut fills = Vec::new();
+    if let Some(color) = vector
+        .fill
+        .filter(|_| appearance.is_none_or(|a| a.fill_gradient.is_none()))
+    {
+        let contours = paths
+            .iter()
+            .filter(|(_, closed)| *closed)
+            .map(|(points, _)| points.clone())
+            .collect::<Vec<_>>();
+        if let Some(buffers) = tessellate_complex_fill(&contours) {
+            let mesh = Mesh {
+                indices: buffers.indices,
+                vertices: buffers
+                    .vertices
+                    .into_iter()
+                    .map(|point| Vertex {
+                        pos: pos2(point.x, point.y),
+                        uv: Pos2::ZERO,
+                        color: rgba_to_color32(color),
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            if !mesh.vertices.is_empty() {
+                fills.push(CachedGradient::solid(std::sync::Arc::new(mesh)));
+            }
+        }
+    }
+    let mut strokes = Vec::new();
+    let mut stroke_paths = Vec::new();
+    if let Some(stroke) = vector.stroke {
+        let stroke_color = rgba_to_color32(stroke.color);
+        let mut combined_stroke = Mesh::default();
+        for (points, closed) in &paths {
+            if points.len() >= 2 {
+                stroke_paths.push((
+                    points.iter().map(|p| Vec2::new(p.x, p.y)).collect(),
+                    *closed,
+                ));
+            }
+            if let Some(mesh) = styled_stroke_mesh(
+                points,
+                stroke.width,
+                *closed,
+                stroke_color,
+                stroke.cap,
+                stroke.join,
+            ) {
+                let base = combined_stroke.vertices.len() as u32;
+                combined_stroke.vertices.extend_from_slice(&mesh.vertices);
+                combined_stroke
+                    .indices
+                    .extend(mesh.indices.iter().map(|&idx| idx + base));
+            }
+            if !closed
+                && points.len() >= 2
+                && matches!(stroke.cap, q0s_format::geom::CapShape::Round)
+            {
+                append_round_caps(&mut combined_stroke, points, stroke.width, stroke_color);
+            }
+        }
+        if !combined_stroke.vertices.is_empty() && !combined_stroke.indices.is_empty() {
+            strokes.push(CachedGradient::solid(std::sync::Arc::new(combined_stroke)));
+        }
+    }
+    CachedSolidVector {
+        fills,
+        strokes,
+        stroke_paths,
+    }
+}
+
+/// Emit cached solid meshes through the unified GPU batch (`GradientBatch`),
+/// mirroring `q0editor`'s `VectorMeshBatch`: triangles stay resident in GPU
+/// VBOs across frames, with zero per-frame CPU vertex cloning/transforms and
+/// no batch-breaking transitions between small and large vector shapes.
+fn transform_cached_solid(
+    source: &CachedGradient,
+    transform: Affine,
+    view: &StageView,
+    color: q0glblend::ColorTransform,
+) -> VectorGroupPrimitive {
+    source.primitive(transform, view, color)
+}
+
+fn vector_primitives(
     vector: &q0s_format::v2::VectorAsset,
     appearance: Option<&VectorAppearance>,
     transform: Affine,
     view: &StageView,
     cache: &mut TextureCache,
     color: q0glblend::ColorTransform,
-) -> Vec<Mesh> {
-    // Authored assets are immutable in the player. Scene changes invalidate
-    // this cache; translation, tint, playback and zoom only transform vertices.
-    cache
+) -> Vec<VectorGroupPrimitive> {
+    let gradient = gradient_primitive(vector, appearance, transform, view, cache, color);
+    let cached = cache
         .solid_vectors
         .entry(vector.asset_id)
-        .or_insert_with(|| {
-            local_solid_meshes(vector, appearance)
-                .into_iter()
-                .map(|mesh| {
-                    let one_color = mesh
-                        .vertices
-                        .windows(2)
-                        .all(|pair| pair[0].color == pair[1].color);
-                    (mesh, one_color)
-                })
-                .collect()
-        })
-        .iter()
-        .map(|(source, one_color)| {
-            let mut mesh = source.as_ref().clone();
-            // Most meshes have one authored color: tint it once rather than
-            // converting RGB for every vertex.
-            let paint = source
-                .vertices
-                .first()
-                .map(|vertex| color.apply(vertex.color))
-                .unwrap_or(Color32::TRANSPARENT);
-            for vertex in &mut mesh.vertices {
-                vertex.pos =
-                    stage_to_screen(transform.apply(Vec2::new(vertex.pos.x, vertex.pos.y)), view);
-                vertex.color = if *one_color {
-                    paint
-                } else {
-                    color.apply(vertex.color)
-                };
+        .or_insert_with(|| build_cached_solid_vector(vector, appearance));
+    let mut out = Vec::with_capacity(
+        usize::from(gradient.is_some()) + cached.fills.len() + cached.strokes.len(),
+    );
+    if let Some(gradient) = gradient {
+        out.push(gradient);
+    }
+    for source in &cached.fills {
+        out.push(transform_cached_solid(source, transform, view, color));
+    }
+    if vector.stroke.is_none() || similarity(transform) {
+        for source in &cached.strokes {
+            out.push(transform_cached_solid(source, transform, view, color));
+        }
+    } else if let Some(stroke) = vector.stroke {
+        let width = stroke.width * transform.uniform_scale() * view.scale;
+        if width > 0.0 {
+            let stroke_color = color.apply(rgba_to_color32(stroke.color));
+            for (polyline_local, closed) in &cached.stroke_paths {
+                let polyline_screen: Vec<Pos2> = polyline_local
+                    .iter()
+                    .map(|p| stage_to_screen(transform.apply(*p), view))
+                    .collect();
+                if let Some(mut mesh) = styled_stroke_mesh(
+                    &polyline_screen,
+                    width,
+                    *closed,
+                    stroke_color,
+                    stroke.cap,
+                    stroke.join,
+                ) {
+                    if !*closed && matches!(stroke.cap, q0s_format::geom::CapShape::Round) {
+                        append_round_caps(&mut mesh, &polyline_screen, width, stroke_color);
+                    }
+                    out.push(VectorGroupPrimitive::Solid(mesh));
+                }
             }
-            mesh
+        }
+    }
+    out
+}
+
+fn gradient_primitive(
+    vector: &q0s_format::v2::VectorAsset,
+    appearance: Option<&VectorAppearance>,
+    transform: Affine,
+    view: &StageView,
+    cache: &mut TextureCache,
+    color: q0glblend::ColorTransform,
+) -> Option<VectorGroupPrimitive> {
+    appearance
+        .filter(|a| a.fill_gradient.is_some())
+        .and_then(|appearance| {
+            cache
+                .gradient_vectors
+                .entry(vector.asset_id)
+                .or_insert_with(|| CachedGradient::new(vector, appearance))
+                .as_ref()
+                .map(|gradient| gradient.primitive(transform, view, color))
         })
-        .collect()
+}
+
+#[cfg(test)]
+thread_local! {
+    static FLUSHED_RUN_BOUNDS: std::cell::RefCell<Vec<Rect>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[derive(Default)]
+struct GradientBatch {
+    items: Vec<(std::sync::Arc<Mesh>, q0glblend::GradientMeshPaint)>,
+}
+
+impl GradientBatch {
+    fn push(&mut self, mesh: std::sync::Arc<Mesh>, paint: q0glblend::GradientMeshPaint) {
+        self.items.push((mesh, paint));
+    }
+
+    fn flush(&mut self, painter: &Painter) {
+        if !self.items.is_empty() {
+            #[cfg(test)]
+            FLUSHED_RUN_BOUNDS.with(|bounds| {
+                bounds
+                    .borrow_mut()
+                    .extend(self.items.iter().map(|(mesh, paint)| {
+                        let t = paint.transform;
+                        let mut rect = Rect::NOTHING;
+                        for vertex in &mesh.vertices {
+                            let d = vertex.pos - t.source_origin;
+                            rect.extend_with(pos2(
+                                t.target_origin.x + t.linear[0] * d.x + t.linear[1] * d.y,
+                                t.target_origin.y + t.linear[2] * d.x + t.linear[3] * d.y,
+                            ));
+                        }
+                        rect
+                    }));
+            });
+            q0glblend::paint_gradient_mesh_run(painter, std::mem::take(&mut self.items));
+        }
+    }
+}
+
+fn paint_primitive(painter: &Painter, batch: &mut GradientBatch, primitive: VectorGroupPrimitive) {
+    match primitive {
+        VectorGroupPrimitive::Solid(mesh) => {
+            batch.flush(painter);
+            painter.add(Shape::Mesh(mesh));
+        }
+        VectorGroupPrimitive::Gradient { mesh, paint } => {
+            batch.push(mesh, paint);
+        }
+        VectorGroupPrimitive::Textured {
+            mesh,
+            color_transform,
+        } => {
+            batch.flush(painter);
+            q0glblend::paint_mesh_color(painter, mesh.as_ref().clone(), color_transform);
+        }
+    }
+}
+
+fn asset_local_bounds(
+    project: &ProjectV2,
+    cache: &mut TextureCache,
+    asset_id: u16,
+) -> Option<Rect> {
+    if let Some(&cached) = cache.index(project).asset_bounds.get(&asset_id) {
+        return cached;
+    }
+    let bounds = find_asset(project, cache, asset_id).and_then(|asset| match asset {
+        Asset::Vector(vector) => {
+            if project
+                .asset_appearances
+                .get(&asset_id)
+                .is_some_and(|app| !solid_appearance(Some(app)))
+            {
+                return None;
+            }
+            let mut min_x = f32::INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            let mut include = |p: Vec2| {
+                if p.x.is_finite() && p.y.is_finite() {
+                    min_x = min_x.min(p.x);
+                    min_y = min_y.min(p.y);
+                    max_x = max_x.max(p.x);
+                    max_y = max_y.max(p.y);
+                }
+            };
+            for path in &vector.paths {
+                for anchor in &path.anchors {
+                    include(anchor.point);
+                    if let Some(h) = anchor.in_handle {
+                        include(h);
+                    }
+                    if let Some(h) = anchor.out_handle {
+                        include(h);
+                    }
+                }
+            }
+            if min_x <= max_x && min_y <= max_y {
+                let pad = vector
+                    .stroke
+                    .map_or(0.0, |stroke| stroke.width.max(0.0) * 1.5 + 1.0);
+                Some(Rect::from_min_max(
+                    pos2(min_x - pad, min_y - pad),
+                    pos2(max_x + pad, max_y + pad),
+                ))
+            } else {
+                None
+            }
+        }
+        Asset::Bitmap(bitmap) => Some(Rect::from_min_max(
+            Pos2::ZERO,
+            pos2(f32::from(bitmap.width), f32::from(bitmap.height)),
+        )),
+        Asset::Raster(raster) => raster.tile_bounds().map(|rect| {
+            Rect::from_min_max(
+                pos2(rect.x0 as f32, rect.y0 as f32),
+                pos2(rect.x1 as f32, rect.y1 as f32),
+            )
+        }),
+        Asset::Q0v(video) => {
+            let source = std::sync::Arc::as_ptr(&video.bytes) as usize;
+            if let std::collections::hash_map::Entry::Vacant(entry) = cache.q0v_media.entry(source)
+            {
+                let media =
+                    q0video::q0v::Q0vFile::parse_shared(std::sync::Arc::clone(&video.bytes))
+                        .ok()?;
+                entry.insert(std::sync::Arc::new(media));
+            }
+            let media = cache.q0v_media.get(&source)?;
+            Some(Rect::from_min_max(
+                Pos2::ZERO,
+                pos2(media.spec.width as f32, media.spec.height as f32),
+            ))
+        }
+        Asset::Rig(_) | Asset::Model(_) => None,
+    });
+    cache.index(project).asset_bounds.insert(asset_id, bounds);
+    bounds
+}
+
+fn transform_rect_to_screen(local: Rect, transform: Affine, view: &StageView) -> Option<Rect> {
+    let corners = [
+        Vec2::new(local.left(), local.top()),
+        Vec2::new(local.right(), local.top()),
+        Vec2::new(local.right(), local.bottom()),
+        Vec2::new(local.left(), local.bottom()),
+    ]
+    .map(|point| stage_to_screen(transform.apply(point), view));
+    if corners.iter().any(|p| !p.x.is_finite() || !p.y.is_finite()) {
+        return None;
+    }
+    Some(Rect::from_points(&corners).expand(2.0))
+}
+
+fn expand_rect_for_fx(rect: Rect, fx: PlacementFx, scale: f32) -> Rect {
+    let scale = scale.abs();
+    let mut pad_left = 2.0_f32;
+    let mut pad_right = 2.0_f32;
+    let mut pad_top = 2.0_f32;
+    let mut pad_bottom = 2.0_f32;
+    if let Some(blur) = fx.blur {
+        let bx = blur.radius_x.max(0.0) * scale + 2.0;
+        let by = blur.radius_y.max(0.0) * scale + 2.0;
+        pad_left = pad_left.max(bx);
+        pad_right = pad_right.max(bx);
+        pad_top = pad_top.max(by);
+        pad_bottom = pad_bottom.max(by);
+    }
+    if let Some(glow) = fx.glow.filter(|g| g.strength > 1.0e-6 && g.color.a > 0) {
+        let gx = glow.radius_x.max(0.0) * scale + 2.0;
+        let gy = glow.radius_y.max(0.0) * scale + 2.0;
+        pad_left = pad_left.max(gx);
+        pad_right = pad_right.max(gx);
+        pad_top = pad_top.max(gy);
+        pad_bottom = pad_bottom.max(gy);
+    }
+    if let Some(shadow) = fx.shadow.filter(|s| s.strength > 1.0e-6 && s.color.a > 0) {
+        let r = shadow.blur_radius.max(0.0) * scale + 2.0;
+        let ox = shadow.offset_x * scale;
+        let oy = shadow.offset_y * scale;
+        pad_left = pad_left.max(r + (-ox).max(0.0));
+        pad_right = pad_right.max(r + ox.max(0.0));
+        pad_top = pad_top.max(r + (-oy).max(0.0));
+        pad_bottom = pad_bottom.max(r + oy.max(0.0));
+    }
+    if let Some(outline) = fx.outline.filter(|o| o.width > 0.0 && o.color.a > 0) {
+        let o = outline.width.max(0.0) + 2.0;
+        pad_left = pad_left.max(o);
+        pad_right = pad_right.max(o);
+        pad_top = pad_top.max(o);
+        pad_bottom = pad_bottom.max(o);
+    }
+    Rect::from_min_max(
+        pos2(rect.min.x - pad_left, rect.min.y - pad_top),
+        pos2(rect.max.x + pad_right, rect.max.y + pad_bottom),
+    )
+}
+
+fn parenting_pose(
+    project: &ProjectV2,
+    q0rg_id: u16,
+    local_frame: u16,
+    rig_pose: Option<q0s_format::rig::RigPose>,
+) -> Option<q0s_format::rig::RigPose> {
+    if project.runtime.layer_parents.is_empty() {
+        return rig_pose;
+    }
+    q0s_format::parenting::merge_into(project, q0rg_id, local_frame, rig_pose)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn target_screen_bounds_with_fx(
+    project: &ProjectV2,
+    cache: &mut TextureCache,
+    target: Target,
+    child_frame: Option<u16>,
+    transform: Affine,
+    fx: PlacementFx,
+    view: &StageView,
+    scene: &RuntimeSceneState,
+    depth: u8,
+) -> Option<Rect> {
+    if depth > Q0RG_RECURSION_LIMIT || fx.three.is_some() {
+        return None;
+    }
+    let raw = match target {
+        Target::Asset(asset_id) => {
+            let local = asset_local_bounds(project, cache, asset_id)?;
+            transform_rect_to_screen(local, transform, view)?
+        }
+        Target::Q0rg(q0rg_id) => {
+            if find_rig(project, cache, q0rg_id).is_some() {
+                return None;
+            }
+            let q = find_q0rg(project, cache, q0rg_id)?;
+            let local_frame = child_frame.unwrap_or(0) % q.frame_count.max(1);
+            let pose = parenting_pose(project, q0rg_id, local_frame, None);
+            let mut combined: Option<Rect> = None;
+            for layer in &q.layers {
+                let look = scene.layer_look(project, q0rg_id, layer.layer_id);
+                if !look.visible
+                    || look.alpha <= 0.0
+                    || is_mask_layer(project, q0rg_id, layer.layer_id)
+                {
+                    continue;
+                }
+                let layer_parent = look.shift(transform);
+                let active = active_states(project, cache, q0rg_id, layer, local_frame);
+                if active
+                    .iter()
+                    .any(|st| layer.placements[st.index].tween.is_shape())
+                {
+                    return None;
+                }
+                for st in active {
+                    if st.fx.opacity <= 1.0e-6 {
+                        continue;
+                    }
+                    let placement = &layer.placements[st.index];
+                    let authored = pose
+                        .as_ref()
+                        .and_then(|pose| pose.binding_transform(placement.instance_id))
+                        .unwrap_or_else(|| Affine::from_transform(st.transform));
+                    let key = InstanceKey::new(q0rg_id, placement.instance_id);
+                    let child_affine =
+                        Affine::compose(layer_parent, scene.effective_affine(key, authored));
+                    let (next_frame, next_scene) = match placement.target {
+                        Target::Q0rg(cid) if cid != q0rg_id => {
+                            let fb = resolve_child_frame(
+                                project,
+                                cache,
+                                cid,
+                                local_frame,
+                                st.playback_start_frame,
+                                st.fx.q0rg_playback,
+                            );
+                            let (cf, cs) = scene.child_context(key, fb);
+                            (Some(cf), cs)
+                        }
+                        Target::Asset(_) => (None, scene),
+                        Target::Q0rg(_) => continue,
+                    };
+                    let rect = target_screen_bounds_with_fx(
+                        project,
+                        cache,
+                        placement.target,
+                        next_frame,
+                        child_affine,
+                        st.fx,
+                        view,
+                        next_scene,
+                        depth + 1,
+                    )?;
+                    combined = Some(match combined {
+                        Some(existing) => existing.union(rect),
+                        None => rect,
+                    });
+                }
+            }
+            combined?
+        }
+    };
+    let scale = transform.uniform_scale().abs() * view.scale.abs();
+    Some(expand_rect_for_fx(raw, fx, scale))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layer_screen_bounds_with_fx(
+    project: &ProjectV2,
+    cache: &mut TextureCache,
+    q0rg_id: u16,
+    layer: &q0s_format::v2::Layer,
+    active: &[ActivePlacementState],
+    local_frame: u16,
+    pose: Option<&q0s_format::rig::RigPose>,
+    parent: Affine,
+    layer_fx: PlacementFx,
+    view: &StageView,
+    scene: &RuntimeSceneState,
+    depth: u8,
+) -> Option<Rect> {
+    if active.is_empty()
+        || active
+            .iter()
+            .any(|st| layer.placements[st.index].tween.is_shape())
+    {
+        return None;
+    }
+    let mut combined: Option<Rect> = None;
+    for st in active {
+        if st.fx.opacity <= 1.0e-6 {
+            continue;
+        }
+        let placement = &layer.placements[st.index];
+        let authored = pose
+            .as_ref()
+            .and_then(|pose| pose.binding_transform(placement.instance_id))
+            .unwrap_or_else(|| Affine::from_transform(st.transform));
+        let key = InstanceKey::new(q0rg_id, placement.instance_id);
+        let composed = Affine::compose(parent, scene.effective_affine(key, authored));
+        let (child_frame, child_scene) = match placement.target {
+            Target::Q0rg(cid) if cid != q0rg_id => {
+                let fb = resolve_child_frame(
+                    project,
+                    cache,
+                    cid,
+                    local_frame,
+                    st.playback_start_frame,
+                    st.fx.q0rg_playback,
+                );
+                let (cf, cs) = scene.child_context(key, fb);
+                (Some(cf), cs)
+            }
+            Target::Asset(_) => (None, scene),
+            Target::Q0rg(_) => continue,
+        };
+        let rect = target_screen_bounds_with_fx(
+            project,
+            cache,
+            placement.target,
+            child_frame,
+            composed,
+            st.fx,
+            view,
+            child_scene,
+            depth + 1,
+        )?;
+        combined = Some(match combined {
+            Some(existing) => existing.union(rect),
+            None => rect,
+        });
+    }
+    let scale = parent.uniform_scale().abs() * view.scale.abs();
+    combined.map(|rect| expand_rect_for_fx(rect, layer_fx, scale))
+}
+
+fn active_morph(
+    project: &ProjectV2,
+    layer: &q0s_format::v2::Layer,
+    frame: u16,
+    active: &[ActivePlacementState],
+) -> Option<q0s_format::shape_tween::LayerMorph> {
+    active
+        .iter()
+        .any(|state| layer.placements[state.index].tween.is_shape())
+        .then(|| q0s_format::shape_tween::project_layer_morph(project, layer, frame))
+        .flatten()
 }
 
 /// Meshes for the in-between shapes of a shape tween. They change every
@@ -760,7 +1633,7 @@ fn collect_solid_q0rg(
     cache: &mut TextureCache,
     scene: &RuntimeSceneState,
     color: q0glblend::ColorTransform,
-    meshes: &mut Vec<Mesh>,
+    meshes: &mut Vec<VectorGroupPrimitive>,
 ) -> bool {
     if depth > Q0RG_RECURSION_LIMIT {
         return false;
@@ -774,13 +1647,18 @@ fn collect_solid_q0rg(
         return false;
     }
     let frame = frame % q.frame_count.max(1);
-    let pose = q0s_format::parenting::merge_into(project, owner, frame, None);
+    let pose = parenting_pose(project, owner, frame, None);
     for layer in &q.layers {
         let look = scene.layer_look(project, owner, layer.layer_id);
         if !look.visible || look.alpha <= 0.0 {
             continue;
         }
-        if look.alpha < 1.0 {
+        if look.alpha < 1.0
+            || !project
+                .layer_metadata(owner, layer.layer_id)
+                .fx
+                .is_identity()
+        {
             return false;
         }
         let parent = look.shift(parent);
@@ -794,8 +1672,9 @@ fn collect_solid_q0rg(
         {
             return false;
         }
-        let shape_morph = q0s_format::shape_tween::project_layer_morph(project, layer, frame);
-        for active in active_states(project, cache, owner, layer, frame) {
+        let active = active_states(project, cache, owner, layer, frame);
+        let shape_morph = active_morph(project, layer, frame, &active);
+        for active in active {
             let placement = &layer.placements[active.index];
             let mut visual = active.fx;
             visual.tint = None;
@@ -818,7 +1697,11 @@ fn collect_solid_q0rg(
                 .as_ref()
                 .and_then(|morph| morph.for_placement(active.index))
             {
-                meshes.extend(morphed_meshes(shapes, transform, view, color, 1.0));
+                meshes.extend(
+                    morphed_meshes(shapes, transform, view, color, 1.0)
+                        .into_iter()
+                        .map(VectorGroupPrimitive::Solid),
+                );
                 continue;
             }
             match placement.target {
@@ -832,7 +1715,7 @@ fn collect_solid_q0rg(
                     {
                         return false;
                     }
-                    meshes.extend(solid_meshes(
+                    meshes.extend(vector_primitives(
                         vector, appearance, transform, view, cache, color,
                     ));
                 }
@@ -931,6 +1814,7 @@ fn paint_fx_placement(
                 texture,
                 crop: [crop.x, crop.y, crop.width, crop.height],
                 blend_mode: fx.blend_mode,
+                scene_snapshot: None,
             },
         );
     }
@@ -983,6 +1867,7 @@ fn paint_q0rg(
     scene_state: &RuntimeSceneState,
     inherited_color: q0glblend::ColorTransform,
     three: &mut q0glblend::Stage3d,
+    batch: &mut GradientBatch,
 ) {
     if depth > Q0RG_RECURSION_LIMIT {
         return;
@@ -1004,7 +1889,7 @@ fn paint_q0rg(
     });
     // Parent links alone still leave the GPU masks usable; a rig does not.
     let rigged = rig_pose.is_some();
-    let rig_pose = q0s_format::parenting::merge_into(project, q0rg_id, local_frame, rig_pose);
+    let rig_pose = parenting_pose(project, q0rg_id, local_frame, rig_pose);
     // Lights shine on the root timeline, after its light layer.
     let stage_rect = Rect::from_min_size(
         view.origin,
@@ -1039,6 +1924,7 @@ fn paint_q0rg(
     for layer in &q.layers {
         if let Some(paint) = lighting.as_ref().filter(|_| !lit) {
             if previous_layer.is_some() && previous_layer == paint.lighting.layer_id {
+                batch.flush(painter);
                 three.flush(painter);
                 q0glblend::paint_lighting(painter, stage_rect, paint.clone());
                 lit = true;
@@ -1059,12 +1945,62 @@ fn paint_q0rg(
         if is_mask_layer(project, q0rg_id, layer.layer_id) {
             continue;
         }
-        // Scripts move and fade whole layers (q0.layer).
+        // Authored and scripted opacity both apply after the layer is composed.
+        let mut layer_fx = project.layer_metadata(q0rg_id, layer.layer_id).fx.visual();
+        let opacity = (look.alpha * layer_fx.opacity).clamp(0.0, 1.0);
+        layer_fx.opacity = opacity;
+        if opacity <= 1.0e-6 {
+            continue;
+        }
         let parent = look.shift(parent);
-        let fade_from = (look.alpha < 1.0).then(|| painter.add(Shape::Noop));
+        let active = active_states(project, cache, q0rg_id, layer, local_frame);
+        if active.is_empty() {
+            continue;
+        }
+        let opacity_group = if !layer_fx.is_identity() && q0glblend::supports_gpu_group_fx(layer_fx)
+        {
+            let layer_rect = if !rigged {
+                layer_screen_bounds_with_fx(
+                    project,
+                    cache,
+                    q0rg_id,
+                    layer,
+                    &active,
+                    local_frame,
+                    rig_pose.as_ref(),
+                    parent,
+                    layer_fx,
+                    view,
+                    scene_state,
+                    depth,
+                )
+                .unwrap_or_else(|| painter.clip_rect())
+            } else {
+                painter.clip_rect()
+            };
+            let visible_layer = layer_rect.intersect(painter.clip_rect());
+            if !visible_layer.is_finite() || !visible_layer.is_positive() {
+                continue;
+            }
+            batch.flush(painter);
+            three.flush(painter);
+            q0glblend::begin_group_effects_in_rect(
+                painter,
+                visible_layer,
+                layer_fx,
+                view.scale * parent.uniform_scale(),
+            )
+        } else if opacity < 1.0 {
+            batch.flush(painter);
+            three.flush(painter);
+            q0glblend::begin_layer_opacity(painter, opacity)
+        } else {
+            None
+        };
         if !rigged
             && !active_clipping_masks(project, q, layer.layer_id, local_frame, cache).is_empty()
         {
+            batch.flush(painter);
             three.flush(painter);
             if let Some((masks, placements)) = collect_masked_layer(
                 project,
@@ -1085,13 +2021,13 @@ fn paint_q0rg(
                     painter, masks, placements,
                 );
             }
-            if let Some(from) = fade_from {
-                fade_shapes_since(painter, from, look.alpha);
-            }
             continue;
         }
-        let shape_morph = q0s_format::shape_tween::project_layer_morph(project, layer, local_frame);
-        for active in active_states(project, cache, q0rg_id, layer, local_frame) {
+        let shape_morph = active_morph(project, layer, local_frame, &active);
+        for active in active {
+            if active.fx.opacity <= 1.0e-6 {
+                continue;
+            }
             let Some(placement) = layer.placements.get(active.index) else {
                 continue;
             };
@@ -1105,12 +2041,151 @@ fn paint_q0rg(
             // as authored/rig transforms, so the crisp GUI renderer and the
             // shared raster renderer cannot disagree about where an instance is.
             let composed = Affine::compose(parent, local_affine);
+            if q0glblend::supports_gpu_group_fx(active.fx)
+                && active.fx.three.is_none()
+                && !active.fx.is_identity()
+            {
+                if let Target::Q0rg(child_id) = placement.target {
+                    if child_id != q0rg_id
+                        && (active.fx.outline.is_some()
+                            || cache.index(project).q0rgs_with_layer_fx.contains(&child_id))
+                    {
+                        let child_frame = resolve_child_frame(
+                            project,
+                            cache,
+                            child_id,
+                            local_frame,
+                            active.playback_start_frame,
+                            active.fx.q0rg_playback,
+                        );
+                        let (child_frame, child_scene) =
+                            scene_state.child_context(key, child_frame);
+                        let group_rect = target_screen_bounds_with_fx(
+                            project,
+                            cache,
+                            placement.target,
+                            Some(child_frame),
+                            composed,
+                            active.fx,
+                            view,
+                            child_scene,
+                            depth,
+                        )
+                        .unwrap_or_else(|| painter.clip_rect());
+                        let visible_group = group_rect.intersect(painter.clip_rect());
+                        if !visible_group.is_finite() || !visible_group.is_positive() {
+                            continue;
+                        }
+                        batch.flush(painter);
+                        three.flush(painter);
+                        let _effects = q0glblend::begin_group_effects_in_rect(
+                            painter,
+                            visible_group,
+                            active.fx,
+                            view.scale * composed.uniform_scale(),
+                        );
+                        let child_rig = if child_scene.rig_overrides.is_empty() {
+                            rig_overrides
+                        } else {
+                            &child_scene.rig_overrides
+                        };
+                        let last_lit = std::mem::replace(&mut three.inside_lit, layer_lit_flat);
+                        paint_q0rg(
+                            painter,
+                            ctx,
+                            project,
+                            child_id,
+                            child_frame,
+                            composed,
+                            view,
+                            depth + 1,
+                            cache,
+                            child_rig,
+                            child_scene,
+                            inherited_color,
+                            three,
+                            batch,
+                        );
+                        batch.flush(painter);
+                        three.flush(painter);
+                        three.inside_lit = last_lit;
+                        continue;
+                    }
+                }
+                if let Target::Asset(id) = placement.target {
+                    if active.fx.outline.is_some() {
+                        if let Some(asset) = find_asset(project, cache, id) {
+                            if !matches!(asset, Asset::Model(_) | Asset::Rig(_)) {
+                                let group_rect = if shape_morph
+                                    .as_ref()
+                                    .and_then(|morph| morph.for_placement(active.index))
+                                    .is_none()
+                                {
+                                    target_screen_bounds_with_fx(
+                                        project,
+                                        cache,
+                                        placement.target,
+                                        None,
+                                        composed,
+                                        active.fx,
+                                        view,
+                                        scene_state,
+                                        depth,
+                                    )
+                                    .unwrap_or_else(|| painter.clip_rect())
+                                } else {
+                                    painter.clip_rect()
+                                };
+                                let visible_group = group_rect.intersect(painter.clip_rect());
+                                if !visible_group.is_finite() || !visible_group.is_positive() {
+                                    continue;
+                                }
+                                batch.flush(painter);
+                                three.flush(painter);
+                                let _effects = q0glblend::begin_group_effects_in_rect(
+                                    painter,
+                                    visible_group,
+                                    active.fx,
+                                    view.scale * composed.uniform_scale(),
+                                );
+                                if let Some(shapes) = shape_morph
+                                    .as_ref()
+                                    .and_then(|morph| morph.for_placement(active.index))
+                                {
+                                    for mesh in
+                                        morphed_meshes(shapes, composed, view, inherited_color, 1.0)
+                                    {
+                                        painter.add(Shape::Mesh(mesh));
+                                    }
+                                } else {
+                                    paint_asset(
+                                        painter,
+                                        ctx,
+                                        asset,
+                                        project.asset_appearances.get(&id),
+                                        composed,
+                                        view,
+                                        cache,
+                                        local_frame.saturating_sub(active.playback_start_frame),
+                                        project.meta.fps,
+                                        inherited_color,
+                                        batch,
+                                    );
+                                }
+                                batch.flush(painter);
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
             if three.active() {
                 let target_asset = match placement.target {
                     Target::Asset(id) => find_asset(project, cache, id),
                     Target::Q0rg(_) => None,
                 };
                 if three.takes(target_asset, &active.fx, layer_lit_flat) {
+                    batch.flush(painter);
                     three.push(
                         project,
                         q0rg_id,
@@ -1130,6 +2205,7 @@ fn paint_q0rg(
                 plain.tint = None;
                 let walks_into = matches!(placement.target, Target::Q0rg(_)) && plain.is_identity();
                 if !walks_into {
+                    batch.flush(painter);
                     three.flush(painter);
                 }
             }
@@ -1145,6 +2221,7 @@ fn paint_q0rg(
                 .as_ref()
                 .and_then(|morph| morph.for_placement(active.index))
             {
+                batch.flush(painter);
                 // In-between shapes carry tint and opacity; other placement
                 // effects apply to the two authored keyframes only.
                 for mesh in
@@ -1155,15 +2232,34 @@ fn paint_q0rg(
                 continue;
             }
             if !visual_fx.is_identity() {
-                let mut plain_group = visual_fx;
-                plain_group.opacity = 1.0;
-                plain_group.blend_mode = BlendMode::Normal;
-                if plain_group.is_identity() {
+                let has_shadow = visual_fx
+                    .shadow
+                    .is_some_and(|s| s.strength > 1.0e-6 && s.color.a > 0);
+                let has_outline = visual_fx
+                    .outline
+                    .is_some_and(|o| o.width > 0.0 && o.color.a > 0);
+                let zero_radius_glow = visual_fx.glow.is_some_and(|g| {
+                    g.strength > 1.0e-6
+                        && g.color.a > 0
+                        && g.radius_x <= 1.0e-6
+                        && g.radius_y <= 1.0e-6
+                });
+                let blur = visual_fx
+                    .blur
+                    .filter(|b| b.radius_x > 1.0e-6 || b.radius_y > 1.0e-6);
+                let glow = visual_fx.glow.filter(|g| {
+                    g.strength > 1.0e-6
+                        && g.color.a > 0
+                        && (g.radius_x > 1.0e-6 || g.radius_y > 1.0e-6)
+                });
+                let vector_group_eligible = !has_shadow && !has_outline && !zero_radius_glow;
+                if vector_group_eligible {
                     let mut meshes = Vec::new();
                     let collected = match placement.target {
                         Target::Q0rg(id) => {
-                            let fallback = q0s_format::v2::resolve_q0rg_playback_frame(
+                            let fallback = resolve_child_frame(
                                 project,
+                                cache,
                                 id,
                                 local_frame,
                                 active.playback_start_frame,
@@ -1190,7 +2286,7 @@ fn paint_q0rg(
                                 if solid_appearance(appearance)
                                     && (vector.stroke.is_none() || similarity(composed))
                                 {
-                                    meshes = solid_meshes(
+                                    meshes = vector_primitives(
                                         vector,
                                         appearance,
                                         composed,
@@ -1208,19 +2304,270 @@ fn paint_q0rg(
                         }
                     };
                     if collected {
-                        let rect = meshes
-                            .iter()
-                            .fold(Rect::NOTHING, |rect, mesh| rect.union(mesh.calc_bounds()));
-                        q0glblend::paint_solid_mesh_group_with_opacity_on_opaque_backdrop(
-                            painter,
-                            rect,
-                            meshes,
-                            active.fx.blend_mode,
-                            active.fx.opacity,
-                        );
+                        if blur.is_none() && glow.is_none() {
+                            // A single non-overlapping primitive with Normal or Add
+                            // blends identically without an offscreen FBO or backdrop
+                            // blit (hundreds of particles/sparks per frame).
+                            if meshes.len() == 1
+                                && matches!(
+                                    visual_fx.blend_mode,
+                                    BlendMode::Normal | BlendMode::Add
+                                )
+                            {
+                                q0glblend::fade_primitives(&mut meshes, visual_fx.opacity);
+                                if visual_fx.blend_mode == BlendMode::Add {
+                                    q0glblend::make_primitives_additive(&mut meshes);
+                                }
+                                paint_primitive(
+                                    painter,
+                                    batch,
+                                    meshes.pop().expect("one primitive"),
+                                );
+                            } else {
+                                batch.flush(painter);
+                                q0glblend::paint_vector_group_on_opaque_backdrop(
+                                    painter,
+                                    meshes,
+                                    visual_fx.blend_mode,
+                                    visual_fx.opacity,
+                                );
+                            }
+                        } else {
+                            let filter_scale = composed.uniform_scale().abs() * view.scale.abs();
+                            let gpu_fx = q0glblend::VectorGroupFx {
+                                blur_radius_points: blur
+                                    .map(|b| [b.radius_x * filter_scale, b.radius_y * filter_scale])
+                                    .unwrap_or([0.0, 0.0]),
+                                blur_quality: blur.map_or(1, |b| b.quality),
+                                glow_radius_points: glow
+                                    .map(|g| [g.radius_x * filter_scale, g.radius_y * filter_scale])
+                                    .unwrap_or([0.0, 0.0]),
+                                glow_quality: glow.map_or(1, |g| g.quality),
+                                glow_color: glow
+                                    .map(|g| inherited_color.apply(rgba_to_color32(g.color)))
+                                    .unwrap_or(Color32::TRANSPARENT),
+                                glow_strength: glow.map_or(0.0, |g| g.strength),
+                            };
+                            batch.flush(painter);
+                            q0glblend::paint_vector_group_fx_cached_on_opaque_backdrop(
+                                painter,
+                                meshes,
+                                visual_fx.blend_mode,
+                                visual_fx.opacity,
+                                gpu_fx,
+                            );
+                        }
                         continue;
                     }
+                    if blur.is_none()
+                        && glow.is_none()
+                        && visual_fx.blend_mode == BlendMode::Normal
+                        && !three.active()
+                    {
+                        if let Target::Q0rg(child_id) = placement.target {
+                            if child_id != q0rg_id {
+                                let child_frame = resolve_child_frame(
+                                    project,
+                                    cache,
+                                    child_id,
+                                    local_frame,
+                                    active.playback_start_frame,
+                                    active.fx.q0rg_playback,
+                                );
+                                let (child_frame, child_scene) =
+                                    scene_state.child_context(key, child_frame);
+                                let supports_masks = cache.index(project).rigs.is_empty()
+                                    || gpu_masks_supported(
+                                        project,
+                                        child_id,
+                                        child_frame,
+                                        composed,
+                                        depth + 1,
+                                        cache,
+                                        child_scene,
+                                    );
+                                let group_rect = target_screen_bounds_with_fx(
+                                    project,
+                                    cache,
+                                    placement.target,
+                                    Some(child_frame),
+                                    composed,
+                                    visual_fx,
+                                    view,
+                                    child_scene,
+                                    depth,
+                                )
+                                .unwrap_or_else(|| painter.clip_rect());
+                                let visible_group = group_rect.intersect(painter.clip_rect());
+                                if !visible_group.is_finite() || !visible_group.is_positive() {
+                                    continue;
+                                }
+                                if supports_masks {
+                                    batch.flush(painter);
+                                    if let Some(_group) = q0glblend::begin_group_effects_in_rect(
+                                        painter,
+                                        visible_group,
+                                        PlacementFx {
+                                            opacity: visual_fx.opacity,
+                                            ..PlacementFx::default()
+                                        },
+                                        1.0,
+                                    ) {
+                                        let child_rig = if child_scene.rig_overrides.is_empty() {
+                                            rig_overrides
+                                        } else {
+                                            &child_scene.rig_overrides
+                                        };
+                                        paint_q0rg(
+                                            painter,
+                                            ctx,
+                                            project,
+                                            child_id,
+                                            child_frame,
+                                            composed,
+                                            view,
+                                            depth + 1,
+                                            cache,
+                                            child_rig,
+                                            child_scene,
+                                            color_transform,
+                                            three,
+                                            batch,
+                                        );
+                                        batch.flush(painter);
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
+                if q0glblend::supports_gpu_group_fx(active.fx) && active.fx.three.is_none() {
+                    match placement.target {
+                        Target::Q0rg(child_id) if child_id != q0rg_id => {
+                            let child_frame = resolve_child_frame(
+                                project,
+                                cache,
+                                child_id,
+                                local_frame,
+                                active.playback_start_frame,
+                                active.fx.q0rg_playback,
+                            );
+                            let (child_frame, child_scene) =
+                                scene_state.child_context(key, child_frame);
+                            let supports_masks = cache.index(project).rigs.is_empty()
+                                || gpu_masks_supported(
+                                    project,
+                                    child_id,
+                                    child_frame,
+                                    composed,
+                                    depth + 1,
+                                    cache,
+                                    child_scene,
+                                );
+                            if supports_masks {
+                                let group_rect = target_screen_bounds_with_fx(
+                                    project,
+                                    cache,
+                                    placement.target,
+                                    Some(child_frame),
+                                    composed,
+                                    active.fx,
+                                    view,
+                                    child_scene,
+                                    depth,
+                                )
+                                .unwrap_or_else(|| painter.clip_rect());
+                                let visible_group = group_rect.intersect(painter.clip_rect());
+                                if !visible_group.is_finite() || !visible_group.is_positive() {
+                                    continue;
+                                }
+                                batch.flush(painter);
+                                three.flush(painter);
+                                let _effects = q0glblend::begin_group_effects_in_rect(
+                                    painter,
+                                    visible_group,
+                                    active.fx,
+                                    view.scale * composed.uniform_scale(),
+                                );
+                                let child_rig = if child_scene.rig_overrides.is_empty() {
+                                    rig_overrides
+                                } else {
+                                    &child_scene.rig_overrides
+                                };
+                                let last_lit =
+                                    std::mem::replace(&mut three.inside_lit, layer_lit_flat);
+                                paint_q0rg(
+                                    painter,
+                                    ctx,
+                                    project,
+                                    child_id,
+                                    child_frame,
+                                    composed,
+                                    view,
+                                    depth + 1,
+                                    cache,
+                                    child_rig,
+                                    child_scene,
+                                    inherited_color,
+                                    three,
+                                    batch,
+                                );
+                                batch.flush(painter);
+                                three.flush(painter);
+                                three.inside_lit = last_lit;
+                                continue;
+                            }
+                        }
+                        Target::Asset(id) => {
+                            if let Some(asset) = find_asset(project, cache, id) {
+                                if !matches!(asset, Asset::Model(_) | Asset::Rig(_)) {
+                                    let group_rect = target_screen_bounds_with_fx(
+                                        project,
+                                        cache,
+                                        placement.target,
+                                        None,
+                                        composed,
+                                        active.fx,
+                                        view,
+                                        scene_state,
+                                        depth,
+                                    )
+                                    .unwrap_or_else(|| painter.clip_rect());
+                                    let visible_group = group_rect.intersect(painter.clip_rect());
+                                    if !visible_group.is_finite() || !visible_group.is_positive() {
+                                        continue;
+                                    }
+                                    batch.flush(painter);
+                                    three.flush(painter);
+                                    let _effects = q0glblend::begin_group_effects_in_rect(
+                                        painter,
+                                        visible_group,
+                                        active.fx,
+                                        view.scale * composed.uniform_scale(),
+                                    );
+                                    paint_asset(
+                                        painter,
+                                        ctx,
+                                        asset,
+                                        project.asset_appearances.get(&id),
+                                        composed,
+                                        view,
+                                        cache,
+                                        local_frame.saturating_sub(active.playback_start_frame),
+                                        project.meta.fps,
+                                        inherited_color,
+                                        batch,
+                                    );
+                                    batch.flush(painter);
+                                    continue;
+                                }
+                            }
+                        }
+                        Target::Q0rg(_) => {}
+                    }
+                }
+                batch.flush(painter);
                 paint_fx_placement(
                     painter,
                     ctx,
@@ -1240,6 +2587,14 @@ fn paint_q0rg(
             }
             match placement.target {
                 Target::Asset(asset_id) => {
+                    if let Some(local) = asset_local_bounds(project, cache, asset_id) {
+                        if let Some(screen_bounds) = transform_rect_to_screen(local, composed, view)
+                        {
+                            if !screen_bounds.intersects(painter.clip_rect()) {
+                                continue;
+                            }
+                        }
+                    }
                     if let Some(asset) = find_asset(project, cache, asset_id) {
                         paint_asset(
                             painter,
@@ -1252,12 +2607,14 @@ fn paint_q0rg(
                             local_frame.saturating_sub(active.playback_start_frame),
                             project.meta.fps,
                             color_transform,
+                            batch,
                         );
                     }
                 }
                 Target::Q0rg(child_id) if child_id != q0rg_id => {
-                    let child_frame = q0s_format::v2::resolve_q0rg_playback_frame(
+                    let child_frame = resolve_child_frame(
                         project,
+                        cache,
                         child_id,
                         local_frame,
                         active.playback_start_frame,
@@ -1284,39 +2641,22 @@ fn paint_q0rg(
                         child_scene,
                         color_transform,
                         three,
+                        batch,
                     );
                     three.inside_lit = was_lit;
                 }
                 _ => {}
             }
         }
-        if let Some(from) = fade_from {
-            fade_shapes_since(painter, from, look.alpha);
+        if opacity_group.is_some() {
+            batch.flush(painter);
+            three.flush(painter);
         }
     }
     if let Some(paint) = lighting.filter(|_| !lit) {
+        batch.flush(painter);
         three.flush(painter);
         q0glblend::paint_lighting(painter, stage_rect, paint);
-    }
-}
-
-/// Fades everything painted after `from` to `alpha`, the way a faded layer
-/// looks. Shapes drawn by the GPU's own callbacks keep their colours.
-fn fade_shapes_since(painter: &Painter, from: egui::layers::ShapeIdx, alpha: f32) {
-    let mut painted = Vec::new();
-    let mut index = 0;
-    painter.for_each_shape(|clipped| {
-        if index > from.0 {
-            painted.push((index, clipped.clip_rect, clipped.shape.clone()));
-        }
-        index += 1;
-    });
-    for (index, clip, mut shape) in painted {
-        egui::epaint::shape_transform::adjust_colors(&mut shape, &|color| {
-            *color = color.gamma_multiply(alpha);
-        });
-        Painter::new(painter.ctx().clone(), painter.layer_id(), clip)
-            .set(egui::layers::ShapeIdx(index), shape);
     }
 }
 
@@ -1348,7 +2688,9 @@ fn bitmap_texture(
 }
 
 /// The texture of the video frame `elapsed_host_frames` into the clip, with
-/// the clip's size.
+/// the clip's size. Reuses one GPU texture per clip (`glTexSubImage2D`) and
+/// prefetches the next 2 frames on a background thread so PNG decoding never
+/// stalls playback.
 fn video_frame_texture(
     cache: &mut TextureCache,
     ctx: &Context,
@@ -1359,46 +2701,108 @@ fn video_frame_texture(
     let source = std::sync::Arc::as_ptr(&v.bytes) as usize;
     if let std::collections::hash_map::Entry::Vacant(entry) = cache.q0v_media.entry(source) {
         let media = q0video::q0v::Q0vFile::parse_shared(std::sync::Arc::clone(&v.bytes)).ok()?;
-        entry.insert(media);
+        entry.insert(std::sync::Arc::new(media));
     }
-    let media = cache.q0v_media.get(&source)?;
+    let media = std::sync::Arc::clone(cache.q0v_media.get(&source)?);
     let frame_index = media
         .spec
         .video_frame_for_host_frame(u32::from(elapsed_host_frames), u32::from(host_fps.max(1)))?;
     let size = (media.spec.width as f32, media.spec.height as f32);
-    let key = (source, frame_index as u32);
-    if let std::collections::hash_map::Entry::Vacant(entry) = cache.by_q0v_frame.entry(key) {
-        let rgba = media.decode_frame_rgba(frame_index).ok()?;
-        let image = ColorImage::from_rgba_unmultiplied(
-            [media.spec.width as usize, media.spec.height as usize],
-            &rgba,
-        );
-        let bytes = image.pixels.len() * std::mem::size_of::<Color32>();
-        let texture = ctx.load_texture(
-            format!("q0player_q0v_{}_{}", source, frame_index),
-            image,
-            TextureOptions::LINEAR,
-        );
-        entry.insert(VideoTexture {
-            texture,
-            bytes,
-            last_used: ctx.frame_nr(),
-        });
+    let frame_nr = ctx.frame_nr();
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let prefetch = cache.q0v_prefetch.get_or_insert_with(Q0vPrefetcher::spawn);
+        prefetch.enqueue(source, frame_index + 1, &media);
+        prefetch.enqueue(source, frame_index + 2, &media);
     }
-    let cached = cache.by_q0v_frame.get_mut(&key)?;
-    cached.last_used = ctx.frame_nr();
-    let texture = cached.texture.clone();
-    let mut bytes: usize = cache.by_q0v_frame.values().map(|frame| frame.bytes).sum();
-    while bytes > 128 * 1024 * 1024 || cache.by_q0v_frame.len() > 64 {
+
+    // Reuse one texture handle per clip across sequential frames; only split
+    // into a separate slot if two placements show different frames of the same
+    // clip during the exact same paint pass.
+    let slot_key = match cache.by_q0v_clip.get(&source) {
+        Some(existing) if existing.last_used == frame_nr && existing.frame_index != frame_index => {
+            source ^ frame_index.wrapping_mul(0x9e37_79b9)
+        }
+        _ => source,
+    };
+
+    if let Some(cached) = cache.by_q0v_clip.get_mut(&slot_key) {
+        cached.last_used = frame_nr;
+        if cached.frame_index == frame_index {
+            return Some((cached.texture.clone(), size.0, size.1));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let prefetched = cache
+            .q0v_prefetch
+            .as_ref()
+            .and_then(|prefetch| prefetch.take(source, frame_index));
+        #[cfg(target_arch = "wasm32")]
+        let prefetched: Option<ColorImage> = None;
+
+        let image = match prefetched {
+            Some(image) => image,
+            None => {
+                let rgba = media.decode_frame_rgba(frame_index).ok()?;
+                ColorImage::from_rgba_unmultiplied(
+                    [media.spec.width as usize, media.spec.height as usize],
+                    &rgba,
+                )
+            }
+        };
+        let bytes = image.pixels.len() * std::mem::size_of::<Color32>();
+        let cached = cache.by_q0v_clip.get_mut(&slot_key)?;
+        cached.texture.set(image, TextureOptions::LINEAR);
+        cached.frame_index = frame_index;
+        cached.bytes = bytes;
+        cached.last_used = frame_nr;
+        return Some((cached.texture.clone(), size.0, size.1));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let prefetched = cache
+        .q0v_prefetch
+        .as_ref()
+        .and_then(|prefetch| prefetch.take(source, frame_index));
+    #[cfg(target_arch = "wasm32")]
+    let prefetched: Option<ColorImage> = None;
+
+    let image = match prefetched {
+        Some(image) => image,
+        None => {
+            let rgba = media.decode_frame_rgba(frame_index).ok()?;
+            ColorImage::from_rgba_unmultiplied(
+                [media.spec.width as usize, media.spec.height as usize],
+                &rgba,
+            )
+        }
+    };
+    let bytes = image.pixels.len() * std::mem::size_of::<Color32>();
+    let texture = ctx.load_texture(
+        format!("q0player_q0v_clip_{slot_key}"),
+        image,
+        TextureOptions::LINEAR,
+    );
+    cache.by_q0v_clip.insert(
+        slot_key,
+        ActiveVideoTexture {
+            frame_index,
+            texture: texture.clone(),
+            bytes,
+            last_used: frame_nr,
+        },
+    );
+    let mut total_bytes: usize = cache.by_q0v_clip.values().map(|frame| frame.bytes).sum();
+    while total_bytes > 128 * 1024 * 1024 || cache.by_q0v_clip.len() > 32 {
         let oldest = cache
-            .by_q0v_frame
+            .by_q0v_clip
             .iter()
-            .filter(|(_, frame)| frame.last_used != ctx.frame_nr())
+            .filter(|(_, frame)| frame.last_used != frame_nr)
             .min_by_key(|(_, frame)| frame.last_used)
             .map(|(key, _)| *key);
         let Some(oldest) = oldest else { break };
-        if let Some(frame) = cache.by_q0v_frame.remove(&oldest) {
-            bytes = bytes.saturating_sub(frame.bytes);
+        if let Some(frame) = cache.by_q0v_clip.remove(&oldest) {
+            total_bytes = total_bytes.saturating_sub(frame.bytes);
         }
     }
     Some((texture, size.0, size.1))
@@ -1474,10 +2878,14 @@ fn collect_solid_placement(
     cache: &mut TextureCache,
     scene_state: &RuntimeSceneState,
     color: q0glblend::ColorTransform,
-    meshes: &mut Vec<Mesh>,
+    meshes: &mut Vec<VectorGroupPrimitive>,
 ) -> bool {
     if let Some(shapes) = morph.and_then(|morph| morph.for_placement(active.index)) {
-        meshes.extend(morphed_meshes(shapes, transform, view, color, 1.0));
+        meshes.extend(
+            morphed_meshes(shapes, transform, view, color, 1.0)
+                .into_iter()
+                .map(VectorGroupPrimitive::Solid),
+        );
         return true;
     }
     match placement.target {
@@ -1490,14 +2898,15 @@ fn collect_solid_placement(
             {
                 return false;
             }
-            meshes.extend(solid_meshes(
+            meshes.extend(vector_primitives(
                 vector, appearance, transform, view, cache, color,
             ));
             true
         }
         Target::Q0rg(id) => {
-            let fallback = q0s_format::v2::resolve_q0rg_playback_frame(
+            let fallback = resolve_child_frame(
                 project,
+                cache,
                 id,
                 local_frame,
                 active.playback_start_frame,
@@ -1564,7 +2973,14 @@ fn raster_mask_placement(
         affine_bits: affine_bits(transform),
     };
     if !scene.is_empty() || !rigs.is_empty() {
-        cache.fx_placement_textures.remove(&key);
+        let unchanged_scene = rigs.is_empty()
+            && cache
+                .fx_placement_textures
+                .get(&key)
+                .is_some_and(|cached| cached.scene_snapshot.as_ref() == Some(scene));
+        if !unchanged_scene {
+            cache.fx_placement_textures.remove(&key);
+        }
     }
     if !cache.fx_placement_textures.contains_key(&key) {
         if cache.fx_placement_textures.len() >= 64 {
@@ -1589,6 +3005,7 @@ fn raster_mask_placement(
                 texture,
                 crop: [crop.x, crop.y, crop.width, crop.height],
                 blend_mode: BlendMode::Normal,
+                scene_snapshot: (!scene.is_empty() && rigs.is_empty()).then(|| scene.clone()),
             },
         );
     }
@@ -1648,15 +3065,23 @@ fn collect_masked_layer(
     };
 
     let mut masks = Vec::new();
+    let mut mask_opacity = 1.0;
     for mask_id in active_clipping_masks(project, q, layer.layer_id, local_frame, cache) {
         let mask_layer = q.layers.iter().find(|layer| layer.layer_id == mask_id)?;
         if !project.layer_is_visible(q0rg_id, mask_id) || !is_mask_layer(project, q0rg_id, mask_id)
         {
             return None;
         }
-        let morph = q0s_format::shape_tween::project_layer_morph(project, mask_layer, local_frame);
+        mask_opacity *= project
+            .layer_metadata(q0rg_id, mask_id)
+            .fx
+            .filters
+            .opacity
+            .clamp(0.0, 1.0);
+        let active = active_states(project, cache, q0rg_id, mask_layer, local_frame);
+        let morph = active_morph(project, mask_layer, local_frame, &active);
         let mut primitives = Vec::new();
-        for active in active_states(project, cache, q0rg_id, mask_layer, local_frame) {
+        for active in active {
             let mut meshes = Vec::new();
             let placement = mask_layer.placements.get(active.index)?;
             let mut visual = active.fx;
@@ -1697,19 +3122,16 @@ fn collect_masked_layer(
                     primitives.push(primitive);
                 }
             } else {
-                primitives.extend(
-                    meshes
-                        .into_iter()
-                        .map(q0glblend::VectorGroupPrimitive::Solid),
-                );
+                primitives.extend(meshes);
             }
         }
         masks.push(primitives);
     }
 
-    let morph = q0s_format::shape_tween::project_layer_morph(project, layer, local_frame);
+    let active = active_states(project, cache, q0rg_id, layer, local_frame);
+    let morph = active_morph(project, layer, local_frame, &active);
     let mut placements = Vec::new();
-    for active in active_states(project, cache, q0rg_id, layer, local_frame) {
+    for active in active {
         let placement = layer.placements.get(active.index)?;
         // Opacity/blending stay on the GPU; only unsupported symbol contents
         // are rasterized, in their own bounded tile.
@@ -1773,11 +3195,7 @@ fn collect_masked_layer(
                         &mut meshes,
                     )
                 {
-                    primitives.extend(
-                        meshes
-                            .into_iter()
-                            .map(q0glblend::VectorGroupPrimitive::Solid),
-                    );
+                    primitives.extend(meshes);
                 } else if let Some(primitive) = raster_mask_placement(
                     project,
                     ctx,
@@ -1805,7 +3223,7 @@ fn collect_masked_layer(
         placements.push(q0glblend::VectorMaskedPlacement {
             primitives,
             blend_mode: active.fx.blend_mode,
-            opacity: active.fx.opacity.clamp(0.0, 1.0),
+            opacity: active.fx.opacity.clamp(0.0, 1.0) * mask_opacity,
         });
     }
     Some((masks, placements))
@@ -1901,15 +3319,18 @@ fn paint_asset(
     elapsed_host_frames: u16,
     host_fps: u16,
     color_transform: q0glblend::ColorTransform,
+    batch: &mut GradientBatch,
 ) {
     match asset {
         Asset::Bitmap(b) => {
+            batch.flush(painter);
             let texture = bitmap_texture(cache, ctx, b);
             let (w, h) = (f32::from(b.width), f32::from(b.height));
             let mesh = image_quad(texture.id(), w, h, transform, view);
             q0glblend::paint_mesh_color(painter, mesh, color_transform);
         }
         Asset::Q0v(v) => {
+            batch.flush(painter);
             let Some((texture, w, h)) =
                 video_frame_texture(cache, ctx, v, elapsed_host_frames, host_fps)
             else {
@@ -1918,86 +3339,193 @@ fn paint_asset(
             let mesh = image_quad(texture.id(), w, h, transform, view);
             q0glblend::paint_mesh_color(painter, mesh, color_transform);
         }
+        Asset::Raster(raster) => {
+            batch.flush(painter);
+            let screen_scale = transform.uniform_scale() * view.scale;
+            let meshes = cache.raster.meshes(
+                ctx,
+                raster,
+                |p| stage_to_screen(transform.apply(p), view),
+                screen_scale,
+                Color32::WHITE,
+                Some(ctx.screen_rect()),
+            );
+            for mesh in meshes {
+                q0glblend::paint_mesh_color(painter, mesh, color_transform);
+            }
+        }
         // Models are drawn by the 3D pass.
         Asset::Rig(_) | Asset::Model(_) => {}
         Asset::Vector(v) => {
-            if solid_appearance(appearance) && (v.stroke.is_none() || similarity(transform)) {
-                for mesh in solid_meshes(v, appearance, transform, view, cache, color_transform) {
-                    painter.add(Shape::Mesh(mesh));
+            if solid_appearance(appearance) {
+                for primitive in
+                    vector_primitives(v, appearance, transform, view, cache, color_transform)
+                {
+                    paint_primitive(painter, batch, primitive);
                 }
                 return;
+            }
+            if let Some(appearance) = appearance {
+                if let q0s_format::v2::VectorMaterial::SoftHalo { radius, opacity } =
+                    appearance.material
+                {
+                    if appearance.erase_mask.is_empty()
+                        && appearance.clip_mask.is_empty()
+                        && appearance.material_source.is_empty()
+                        && v.stroke.is_none()
+                    {
+                        if let Some(fill) = v.fill {
+                            let primitives = vector_primitives(
+                                v,
+                                Some(appearance),
+                                transform,
+                                view,
+                                cache,
+                                color_transform,
+                            );
+                            if !primitives.is_empty() {
+                                let fill_color = color_transform.apply(rgba_to_color32(fill));
+                                let [r, g, b, a] = fill_color.to_srgba_unmultiplied();
+                                let glow_radius = (radius.max(0.0)
+                                    * transform.uniform_scale().abs()
+                                    * view.scale.abs())
+                                .max(0.0);
+                                let gpu_fx = q0glblend::VectorGroupFx {
+                                    blur_radius_points: [0.0, 0.0],
+                                    blur_quality: 1,
+                                    glow_radius_points: [glow_radius, glow_radius],
+                                    glow_quality: 3,
+                                    glow_color: Color32::from_rgb(r, g, b),
+                                    glow_strength: (f32::from(a) / 255.0) * opacity.clamp(0.0, 1.0),
+                                };
+                                batch.flush(painter);
+                                q0glblend::paint_vector_group_fx_cached_on_opaque_backdrop(
+                                    painter,
+                                    primitives,
+                                    BlendMode::Normal,
+                                    1.0,
+                                    gpu_fx,
+                                );
+                                return;
+                            }
+                        }
+                    }
+                }
+                if v.fill.is_some()
+                    && (!appearance.erase_mask.is_empty()
+                        || !appearance.clip_mask.is_empty()
+                        || !appearance.material_source.is_empty()
+                        || !matches!(appearance.material, q0s_format::v2::VectorMaterial::Solid))
+                {
+                    let field_transform = Affine::compose(transform, appearance.field_transform);
+                    let desired_ppu = (field_transform.uniform_scale().abs()
+                        * view.scale.abs()
+                        * ctx.pixels_per_point())
+                    .clamp(0.5, 8.0);
+                    let quantized = (desired_ppu * 2.0).ceil().clamp(1.0, 16.0) as u16;
+                    let key = (v.asset_id, quantized);
+                    if !cache.appearance_textures.contains_key(&key) {
+                        if cache.appearance_textures.len() >= 128 {
+                            cache.appearance_textures.clear();
+                        }
+                        if let Some(tile) = q0s_format::raster::rasterize_vector_appearance_local(
+                            v,
+                            appearance,
+                            f32::from(quantized) * 0.5,
+                        ) {
+                            let image = ColorImage::from_rgba_unmultiplied(
+                                [tile.width as usize, tile.height as usize],
+                                &tile.rgba,
+                            );
+                            let texture = ctx.load_texture(
+                                format!("q0player_appearance_{}_{}", v.asset_id, quantized),
+                                image,
+                                TextureOptions::LINEAR,
+                            );
+                            cache.appearance_textures.insert(
+                                key,
+                                CachedAppearanceTexture {
+                                    texture,
+                                    local_min: tile.local_min,
+                                    local_size: Vec2::new(
+                                        tile.width as f32 / tile.pixels_per_unit,
+                                        tile.height as f32 / tile.pixels_per_unit,
+                                    ),
+                                },
+                            );
+                        }
+                    }
+                    if let Some(cached) = cache.appearance_textures.get(&key) {
+                        batch.flush(painter);
+                        let local_min = cached.local_min;
+                        let local_max = Vec2::new(
+                            local_min.x + cached.local_size.x,
+                            local_min.y + cached.local_size.y,
+                        );
+                        let mut mesh = Mesh::with_texture(cached.texture.id());
+                        for (corner, uv) in [
+                            (local_min, pos2(0.0, 0.0)),
+                            (Vec2::new(local_max.x, local_min.y), pos2(1.0, 0.0)),
+                            (local_max, pos2(1.0, 1.0)),
+                            (Vec2::new(local_min.x, local_max.y), pos2(0.0, 1.0)),
+                        ] {
+                            mesh.vertices.push(Vertex {
+                                pos: stage_to_screen(field_transform.apply(corner), view),
+                                uv,
+                                color: Color32::WHITE,
+                            });
+                        }
+                        mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+                        q0glblend::paint_mesh_color(painter, mesh, color_transform);
+                        return;
+                    }
+                }
             }
             // Fill every closed contour in one tessellation pass. A vector asset
             // can contain an exterior plus oppositely-wound hole contours; filling
             // each PathShape independently destroys those holes. egui 0.27 also
             // assumes PathShape fills are convex, which produces the old giant
             // diagonal "lasso" fans for concave brush graphics.
-            let local_contours: Vec<Vec<Pos2>> = v
-                .paths
-                .iter()
-                .filter(|path| path.closed)
-                .map(|path| {
-                    flatten_path(path, BEZIER_SAMPLES)
+            if let Some(primitive) =
+                gradient_primitive(v, appearance, transform, view, cache, color_transform)
+            {
+                paint_primitive(painter, batch, primitive);
+                batch.flush(painter);
+            } else {
+                batch.flush(painter);
+                let contours = |map_point: &dyn Fn(Vec2) -> Pos2| -> Vec<Vec<Pos2>> {
+                    v.paths
                         .iter()
-                        .map(|point| Pos2::new(point.x, point.y))
+                        .filter(|path| path.closed)
+                        .map(|path| {
+                            flatten_path(path, BEZIER_SAMPLES)
+                                .into_iter()
+                                .map(map_point)
+                                .collect()
+                        })
                         .collect()
-                })
-                .collect();
-            if let Some(appearance) = appearance {
-                if let Some(gradient) = appearance.fill_gradient.as_ref() {
+                };
+                if let Some(appearance) =
+                    appearance.filter(|appearance| appearance.fill_gradient.is_some())
+                {
                     paint_complex_gradient_color(
                         painter,
-                        &local_contours,
-                        gradient,
+                        &contours(&|point| pos2(point.x, point.y)),
+                        appearance.fill_gradient.as_ref().unwrap(),
                         appearance.field_transform,
                         transform,
                         view,
                         color_transform,
                     );
-                } else {
-                    let fill_color = v
-                        .fill
-                        .map(|color| color_transform.apply(rgba_to_color32(color)))
-                        .unwrap_or(Color32::TRANSPARENT);
-                    if fill_color != Color32::TRANSPARENT {
-                        let contours: Vec<Vec<Pos2>> = local_contours
-                            .iter()
-                            .map(|contour| {
-                                contour
-                                    .iter()
-                                    .map(|point| {
-                                        stage_to_screen(
-                                            transform.apply(Vec2::new(point.x, point.y)),
-                                            view,
-                                        )
-                                    })
-                                    .collect()
-                            })
-                            .collect();
-                        paint_complex_fill(painter, &contours, fill_color);
+                } else if let Some(fill) = v.fill {
+                    let color = color_transform.apply(rgba_to_color32(fill));
+                    if color != Color32::TRANSPARENT {
+                        paint_complex_fill(
+                            painter,
+                            &contours(&|point| stage_to_screen(transform.apply(point), view)),
+                            color,
+                        );
                     }
-                }
-            } else {
-                let fill_color = v
-                    .fill
-                    .map(|color| color_transform.apply(rgba_to_color32(color)))
-                    .unwrap_or(Color32::TRANSPARENT);
-                if fill_color != Color32::TRANSPARENT {
-                    let contours: Vec<Vec<Pos2>> = local_contours
-                        .iter()
-                        .map(|contour| {
-                            contour
-                                .iter()
-                                .map(|point| {
-                                    stage_to_screen(
-                                        transform.apply(Vec2::new(point.x, point.y)),
-                                        view,
-                                    )
-                                })
-                                .collect()
-                        })
-                        .collect();
-                    paint_complex_fill(painter, &contours, fill_color);
                 }
             }
 
@@ -2005,7 +3533,11 @@ fn paint_asset(
             // composed transform's area scale so a 2× scaled placement
             // shows 2×-thick outlines, then by view.scale for the
             // stage→screen mapping.
-            let parent_scale = transform.uniform_scale();
+            let Some(stroke) = v.stroke else { return };
+            let width = stroke.width * transform.uniform_scale() * view.scale;
+            if width <= 0.0 {
+                return;
+            }
             for path in &v.paths {
                 let mut polyline_local = flatten_path(path, BEZIER_SAMPLES);
                 if path.closed {
@@ -2018,31 +3550,23 @@ fn paint_asset(
                     .iter()
                     .map(|p| stage_to_screen(transform.apply(*p), view))
                     .collect();
-                let stroke = match &v.stroke {
-                    Some(s) => Stroke::new(
-                        s.width * parent_scale * view.scale,
-                        rgba_to_color32(s.color),
-                    ),
-                    None => Stroke::NONE,
-                };
-                let shape = v.stroke.map_or(
-                    (
-                        q0s_format::geom::CapShape::Round,
-                        q0s_format::geom::JoinShape::Bevel,
-                    ),
-                    |s| (s.cap, s.join),
-                );
-                if stroke != Stroke::NONE {
-                    if let Some(mesh) = styled_stroke_mesh(
-                        &polyline_screen,
-                        stroke.width,
-                        path.closed,
-                        stroke.color,
-                        shape.0,
-                        shape.1,
-                    ) {
-                        q0glblend::paint_mesh_color(painter, mesh, color_transform);
+                if let Some(mut mesh) = styled_stroke_mesh(
+                    &polyline_screen,
+                    width,
+                    path.closed,
+                    rgba_to_color32(stroke.color),
+                    stroke.cap,
+                    stroke.join,
+                ) {
+                    if !path.closed && matches!(stroke.cap, q0s_format::geom::CapShape::Round) {
+                        append_round_caps(
+                            &mut mesh,
+                            &polyline_screen,
+                            width,
+                            rgba_to_color32(stroke.color),
+                        );
                     }
+                    q0glblend::paint_mesh_color(painter, mesh, color_transform);
                 }
             }
         }
@@ -2273,6 +3797,7 @@ pub fn paint_live_draws(
                     rotation: style.rotation,
                     ..q0s_format::v2::Transform2D::IDENTITY
                 });
+                let mut batch = GradientBatch::default();
                 match target {
                     Target::Asset(id) => {
                         if let Some(asset) = find_asset(project, cache, id) {
@@ -2287,6 +3812,7 @@ pub fn paint_live_draws(
                                 0,
                                 project.meta.fps.max(1),
                                 q0glblend::ColorTransform::default(),
+                                &mut batch,
                             );
                         }
                     }
@@ -2304,8 +3830,10 @@ pub fn paint_live_draws(
                         scene_state,
                         q0glblend::ColorTransform::default(),
                         &mut q0glblend::Stage3d::off(),
+                        &mut batch,
                     ),
                 }
+                batch.flush(painter);
             }
             look => {
                 painter.add(Shape::Mesh(particle_mesh(
@@ -2702,6 +4230,97 @@ mod tests {
     }
 
     #[test]
+    fn radial_gradient_reuses_plain_fill_geometry_when_moved_and_scaled() {
+        use q0s_format::v2::{
+            Anchor, GradientKind, GradientStop, Path, VectorAsset, VectorMaterial,
+        };
+        let vector = VectorAsset {
+            asset_id: 1,
+            paths: vec![Path {
+                anchors: [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+                    .into_iter()
+                    .map(|(x, y)| Anchor {
+                        point: Vec2::new(x, y),
+                        in_handle: None,
+                        out_handle: None,
+                    })
+                    .collect(),
+                closed: true,
+            }],
+            fill: None,
+            stroke: None,
+        };
+        let appearance = VectorAppearance {
+            material: VectorMaterial::Solid,
+            erase_mask: Vec::new(),
+            material_source: Vec::new(),
+            clip_mask: Vec::new(),
+            field_transform: Affine {
+                tx: 0.5,
+                ..Affine::IDENTITY
+            },
+            fill_gradient: Some(GradientFill {
+                kind: GradientKind::Radial,
+                stops: vec![
+                    GradientStop {
+                        position: 0.0,
+                        color: Rgba::default(),
+                    },
+                    GradientStop {
+                        position: 1.0,
+                        color: Rgba {
+                            a: 255,
+                            ..Rgba::default()
+                        },
+                    },
+                ],
+                transform: Affine::IDENTITY,
+            }),
+        };
+        let view = StageView {
+            origin: Pos2::ZERO,
+            scale: 3.0,
+        };
+        let mut cache = TextureCache::default();
+        let first = gradient_primitive(
+            &vector,
+            Some(&appearance),
+            Affine::IDENTITY,
+            &view,
+            &mut cache,
+            Default::default(),
+        )
+        .unwrap();
+        let moved = Affine {
+            tx: 2.0,
+            ..Affine::IDENTITY
+        };
+        let second = gradient_primitive(
+            &vector,
+            Some(&appearance),
+            moved,
+            &view,
+            &mut cache,
+            Default::default(),
+        )
+        .unwrap();
+        let (
+            VectorGroupPrimitive::Gradient { mesh: first, .. },
+            VectorGroupPrimitive::Gradient {
+                mesh: second,
+                paint,
+            },
+        ) = (first, second)
+        else {
+            panic!("radial gradients use a shader");
+        };
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+        assert_eq!(second.indices.len(), 6);
+        assert_eq!(paint.transform.target_origin, pos2(6.0, 0.0));
+        assert_eq!(paint.gradient_inverse, [1.0, 0.0, 0.0, 1.0, -0.5, 0.0]);
+    }
+
+    #[test]
     fn radial_gradient_mesh_subdivides_and_samples_transparent_interior() {
         let gradient = GradientFill {
             kind: q0s_format::v2::GradientKind::Radial,
@@ -2891,6 +4510,7 @@ mod tests {
             let context = Context::default();
             let target = Rect::from_min_size(Pos2::ZERO, egui::vec2(64.0, 64.0));
             let mut cache = TextureCache::default();
+            FLUSHED_RUN_BOUNDS.with(|bounds| bounds.borrow_mut().clear());
             let output = context.run(
                 egui::RawInput {
                     screen_rect: Some(target),
@@ -2915,14 +4535,21 @@ mod tests {
                     );
                 },
             );
-            output
+            let mesh_min = output
                 .shapes
                 .iter()
                 .flat_map(|clipped| match &clipped.shape {
                     Shape::Mesh(mesh) => mesh.vertices.iter().map(|vertex| vertex.pos.x).collect(),
                     _ => Vec::new(),
                 })
-                .fold(f32::INFINITY, f32::min)
+                .fold(f32::INFINITY, f32::min);
+            FLUSHED_RUN_BOUNDS.with(|bounds| {
+                bounds
+                    .borrow()
+                    .iter()
+                    .map(|rect| rect.min.x)
+                    .fold(mesh_min, f32::min)
+            })
         };
 
         let authored = RuntimeSceneState::new();
@@ -3165,6 +4792,49 @@ mod tests {
                 "frame {frame}: reference visibility"
             );
         }
+
+        // Fading the whole masked symbol must preserve the mask without
+        // producing a new software texture for each opacity.
+        let mut placement = project.q0rgs[0].layers[0].placements[0].clone();
+        placement.target = Target::Q0rg(1);
+        placement.fx.opacity = 0.5;
+        project.q0rgs.push(Q0rg {
+            q0rg_id: 3,
+            name: "fade".into(),
+            frame_count: 8,
+            script: String::new(),
+            layers: vec![Layer {
+                layer_id: 3,
+                timeline_frame_count: None,
+                name: "art".into(),
+                explicit_keyframes: Vec::new(),
+                placements: vec![placement],
+            }],
+        });
+        let mut cache = TextureCache::default();
+        let output = context.run(
+            egui::RawInput {
+                screen_rect: Some(target),
+                ..Default::default()
+            },
+            |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                paint_v2_frame(&painter, ctx, &project, 3, 0, target, &mut cache, false);
+            },
+        );
+        assert!(cache
+            .fx_placement_textures
+            .keys()
+            .all(|key| key.host_q0rg_id != 3));
+        assert_eq!(
+            output
+                .shapes
+                .iter()
+                .filter(|shape| matches!(shape.shape, Shape::Callback(_)))
+                .count(),
+            3,
+            "opacity begin, masked content, opacity composite"
+        );
     }
 
     #[test]
@@ -3212,5 +4882,250 @@ mod tests {
             Affine::IDENTITY,
             "nested/local q0rg previews must not receive the project camera twice"
         );
+    }
+
+    #[test]
+    fn offscreen_vector_asset_is_culled_before_gpu_batch() {
+        use q0s_format::v2::{
+            Anchor, Layer, Path as VPath, Placement, ProjectMeta, Q0rg, Transform2D, Tween,
+            VectorAsset,
+        };
+
+        let corner = |x: f32, y: f32| Anchor {
+            point: Vec2::new(x, y),
+            in_handle: None,
+            out_handle: None,
+        };
+        let square = VPath {
+            closed: true,
+            anchors: vec![
+                corner(0.0, 0.0),
+                corner(10.0, 0.0),
+                corner(10.0, 10.0),
+                corner(0.0, 10.0),
+            ],
+        };
+        let project = ProjectV2 {
+            meta: ProjectMeta {
+                name: "cull-test".into(),
+                fps: 24,
+                stage_width: 100,
+                stage_height: 100,
+                background_color: Rgba {
+                    r: 255,
+                    g: 255,
+                    b: 255,
+                    a: 255,
+                },
+                entry_q0rg_id: 1,
+            },
+            assets: vec![Asset::Vector(VectorAsset {
+                asset_id: 1,
+                paths: vec![square],
+                fill: Some(Rgba {
+                    r: 255,
+                    g: 0,
+                    b: 0,
+                    a: 255,
+                }),
+                stroke: None,
+            })],
+            asset_names: Default::default(),
+            asset_appearances: Default::default(),
+            layer_metadata: Default::default(),
+            audio_clips: Vec::new(),
+            runtime: Default::default(),
+            q0rgs: vec![Q0rg {
+                q0rg_id: 1,
+                name: "root".into(),
+                frame_count: 1,
+                script: String::new(),
+                layers: vec![Layer {
+                    layer_id: 1,
+                    timeline_frame_count: None,
+                    name: "art".into(),
+                    explicit_keyframes: vec![0],
+                    placements: vec![Placement {
+                        instance_id: 1,
+                        pivot: None,
+                        frame: 0,
+                        target: Target::Asset(1),
+                        transform: Transform2D {
+                            tx: 500.0,
+                            ty: 500.0,
+                            ..Transform2D::IDENTITY
+                        },
+                        tween: Tween::None,
+                        fx: PlacementFx::default(),
+                    }],
+                }],
+            }],
+        };
+        let context = Context::default();
+        let target = Rect::from_min_size(Pos2::ZERO, egui::vec2(100.0, 100.0));
+        let mut cache = TextureCache::default();
+        FLUSHED_RUN_BOUNDS.with(|bounds| bounds.borrow_mut().clear());
+        let output = context.run(
+            egui::RawInput {
+                screen_rect: Some(target),
+                ..Default::default()
+            },
+            |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                paint_v2_frame(&painter, ctx, &project, 1, 0, target, &mut cache, false);
+            },
+        );
+        assert!(FLUSHED_RUN_BOUNDS.with(|bounds| bounds.borrow().is_empty()));
+        assert!(output.shapes.is_empty());
+    }
+
+    #[test]
+    fn soft_halo_and_erase_mask_match_editor_render_paths() {
+        use q0s_format::v2::{
+            Anchor, Layer, Path as VPath, Placement, ProjectMeta, Q0rg, Transform2D, Tween,
+            VectorAsset, VectorMaterial,
+        };
+
+        let corner = |x: f32, y: f32| Anchor {
+            point: Vec2::new(x, y),
+            in_handle: None,
+            out_handle: None,
+        };
+        let rect_path = |x0: f32, y0: f32, x1: f32, y1: f32| VPath {
+            closed: true,
+            anchors: vec![
+                corner(x0, y0),
+                corner(x1, y0),
+                corner(x1, y1),
+                corner(x0, y1),
+            ],
+        };
+        let mut project = ProjectV2 {
+            meta: ProjectMeta {
+                name: "appearance-test".into(),
+                fps: 24,
+                stage_width: 100,
+                stage_height: 100,
+                background_color: Rgba {
+                    r: 255,
+                    g: 255,
+                    b: 255,
+                    a: 255,
+                },
+                entry_q0rg_id: 1,
+            },
+            assets: vec![
+                Asset::Vector(VectorAsset {
+                    asset_id: 1,
+                    paths: vec![rect_path(10.0, 10.0, 40.0, 40.0)],
+                    fill: Some(Rgba {
+                        r: 255,
+                        g: 100,
+                        b: 0,
+                        a: 255,
+                    }),
+                    stroke: None,
+                }),
+                Asset::Vector(VectorAsset {
+                    asset_id: 2,
+                    paths: vec![rect_path(50.0, 10.0, 80.0, 40.0)],
+                    fill: Some(Rgba {
+                        r: 0,
+                        g: 120,
+                        b: 255,
+                        a: 255,
+                    }),
+                    stroke: None,
+                }),
+            ],
+            asset_names: Default::default(),
+            asset_appearances: Default::default(),
+            layer_metadata: Default::default(),
+            audio_clips: Vec::new(),
+            runtime: Default::default(),
+            q0rgs: vec![Q0rg {
+                q0rg_id: 1,
+                name: "root".into(),
+                frame_count: 1,
+                script: String::new(),
+                layers: vec![Layer {
+                    layer_id: 1,
+                    timeline_frame_count: None,
+                    name: "art".into(),
+                    explicit_keyframes: vec![0],
+                    placements: vec![
+                        Placement {
+                            instance_id: 1,
+                            pivot: None,
+                            frame: 0,
+                            target: Target::Asset(1),
+                            transform: Transform2D::IDENTITY,
+                            tween: Tween::None,
+                            fx: PlacementFx::default(),
+                        },
+                        Placement {
+                            instance_id: 2,
+                            pivot: None,
+                            frame: 0,
+                            target: Target::Asset(2),
+                            transform: Transform2D::IDENTITY,
+                            tween: Tween::None,
+                            fx: PlacementFx::default(),
+                        },
+                    ],
+                }],
+            }],
+        };
+        project.asset_appearances.insert(
+            1,
+            VectorAppearance {
+                material: VectorMaterial::SoftHalo {
+                    radius: 8.0,
+                    opacity: 0.7,
+                },
+                fill_gradient: None,
+                field_transform: Affine::IDENTITY,
+                erase_mask: Vec::new(),
+                clip_mask: Vec::new(),
+                material_source: Vec::new(),
+            },
+        );
+        project.asset_appearances.insert(
+            2,
+            VectorAppearance {
+                material: VectorMaterial::Solid,
+                fill_gradient: None,
+                field_transform: Affine::IDENTITY,
+                erase_mask: vec![rect_path(55.0, 15.0, 75.0, 35.0)],
+                clip_mask: Vec::new(),
+                material_source: Vec::new(),
+            },
+        );
+
+        let context = Context::default();
+        let target = Rect::from_min_size(Pos2::ZERO, egui::vec2(100.0, 100.0));
+        let mut cache = TextureCache::default();
+        let output = context.run(
+            egui::RawInput {
+                screen_rect: Some(target),
+                ..Default::default()
+            },
+            |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                paint_v2_frame(&painter, ctx, &project, 1, 0, target, &mut cache, false);
+            },
+        );
+        // Asset 1 (SoftHalo) stays on GPU callback, never entering CPU appearance cache.
+        assert!(cache.appearance_textures.keys().all(|(id, _)| *id != 1));
+        assert!(output
+            .shapes
+            .iter()
+            .any(|shape| matches!(shape.shape, Shape::Callback(_))));
+        // Asset 2 (erase_mask) caches and renders its masked appearance texture.
+        assert!(cache.appearance_textures.keys().any(|(id, _)| *id == 2));
+        assert!(output
+            .shapes
+            .iter()
+            .any(|shape| matches!(shape.shape, Shape::Mesh(_))));
     }
 }

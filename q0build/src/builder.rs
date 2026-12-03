@@ -106,7 +106,9 @@ pub fn today() -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-/// The movie as it goes into the bundle.
+/// The movie as it goes into the bundle. Supports newest `.q0s` (v2..v42
+/// packed with body up to v51), `.q1s` (v2..v51 / v900 packed, converted to
+/// packed `.q0s`), legacy v1 `.q0s`/`.q1s`, and `.q0v` media.
 pub fn movie_bytes(
     profile: &Profile,
     report: &mut dyn FnMut(Level, String),
@@ -116,30 +118,124 @@ pub fn movie_bytes(
         .as_ref()
         .ok_or("choose a movie on the Project page")?;
     let bytes = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    // Older formats go in as they are: the runtime reads them all.
-    if !profile.repack || q0s_format::v2::parse(&bytes).is_err() {
-        return Ok(bytes);
+    prepare_movie_bytes(&bytes, profile.repack, report)
+}
+
+pub fn prepare_movie_bytes(
+    bytes: &[u8],
+    repack: bool,
+    report: &mut dyn FnMut(Level, String),
+) -> Result<Vec<u8>, String> {
+    if bytes.starts_with(b"Q0S\0") {
+        if q0s_format::is_q0s_v2(bytes) {
+            let project = q0s_format::parse_q0s_v2(bytes)
+                .map_err(|error| format!("the q0s movie could not be read: {error}"))?;
+            warn_external_dependencies(&project, report);
+            if !repack {
+                return Ok(bytes.to_vec());
+            }
+            return match q0s_format::write_q0s_v2(&project) {
+                Ok(packed) if packed.len() < bytes.len() => {
+                    report(
+                        Level::Info,
+                        format!(
+                            "re-packed the movie: {} → {}",
+                            size(bytes.len() as u64),
+                            size(packed.len() as u64)
+                        ),
+                    );
+                    Ok(packed)
+                }
+                Ok(_) => Ok(bytes.to_vec()),
+                Err(error) => {
+                    report(
+                        Level::Warn,
+                        format!("the movie could not be re-packed ({error}); it goes in as it is"),
+                    );
+                    Ok(bytes.to_vec())
+                }
+            };
+        }
+        if bytes.get(4..6) == Some(&1_u16.to_le_bytes()) {
+            q0s_format::parse_q0s(bytes)
+                .map_err(|error| format!("legacy q0s movie could not be read: {error}"))?;
+            report(
+                Level::Info,
+                "legacy q0s v1 bitmap movie: it goes in as it is".to_string(),
+            );
+            return Ok(bytes.to_vec());
+        }
+        let version = bytes
+            .get(4..6)
+            .map(|raw| u16::from_le_bytes([raw[0], raw[1]]))
+            .unwrap_or(0);
+        return Err(format!("unsupported q0s movie version v{version}"));
     }
-    match q0s_format::v2::parse(&bytes).and_then(|project| q0s_format::v2::write_packed(&project)) {
-        Ok(packed) if packed.len() < bytes.len() => {
+
+    if bytes.starts_with(b"Q1S\0") {
+        if bytes.get(4..6) == Some(&1_u16.to_le_bytes()) {
+            let project = q0s_format::parse_q1s(bytes)
+                .map_err(|error| format!("legacy q1s project could not be read: {error}"))?;
+            let q0s = q0s_format::q1s_to_q0s_bytes(&project)
+                .map_err(|error| format!("could not convert legacy q1s to q0s: {error}"))?;
             report(
                 Level::Info,
                 format!(
-                    "re-packed the movie: {} → {}",
+                    "converted legacy q1s v1 to q0s: {} → {}",
                     size(bytes.len() as u64),
-                    size(packed.len() as u64)
+                    size(q0s.len() as u64)
                 ),
             );
-            Ok(packed)
+            return Ok(q0s);
         }
-        Ok(_) => Ok(bytes),
-        Err(error) => {
-            report(
-                Level::Warn,
-                format!("the movie could not be re-packed ({error}); it goes in as it is"),
-            );
-            Ok(bytes)
-        }
+        let project = q0s_format::v2::parse(bytes)
+            .map_err(|error| format!("the q1s project could not be read: {error}"))?;
+        warn_external_dependencies(&project, report);
+        let q0s = q0s_format::write_q0s_v2(&project)
+            .map_err(|error| format!("could not pack q1s as q0s: {error}"))?;
+        report(
+            Level::Info,
+            format!(
+                "packed q1s ({}) as q0s: {} → {}",
+                crate::inspect::format_label(bytes),
+                size(bytes.len() as u64),
+                size(q0s.len() as u64)
+            ),
+        );
+        return Ok(q0s);
+    }
+
+    if bytes.starts_with(b"Q0V\0") {
+        report(Level::Info, "q0v media: it goes in as it is".to_string());
+        return Ok(bytes.to_vec());
+    }
+
+    Err("the selected file is not a recognized q0s, q1s or q0v movie".into())
+}
+
+fn warn_external_dependencies(
+    project: &q0s_format::v2::ProjectV2,
+    report: &mut dyn FnMut(Level, String),
+) {
+    let external = project
+        .runtime
+        .project_graph
+        .nodes
+        .iter()
+        .filter(|node| {
+            matches!(
+                node.source,
+                q0s_format::v2::ProjectDependencySource::External(_)
+            )
+        })
+        .count();
+    if external > 0 {
+        report(
+            Level::Warn,
+            format!(
+                "{external} external project link(s) are not bundled inside the movie; embed them in q0editor so the app stays self-contained"
+            ),
+        );
     }
 }
 
@@ -185,12 +281,6 @@ fn run(profile: &Profile, report: &mut Report) -> Result<Vec<Artifact>, String> 
 
     report.progress(0.03, "reading the movie");
     let movie = movie_bytes(profile, &mut |level, text| report.log(level, text))?;
-    if q0s_format::v2::parse(&movie).is_err() {
-        report.log(
-            Level::Info,
-            "the movie is in an older q0s format: it goes in as it is",
-        );
-    }
     report.progress(0.08, "preparing the icon");
     let icon = app_icon(profile)?;
     for note in &icon.notes {
@@ -496,5 +586,89 @@ mod tests {
         assert_eq!(size(512), "512 B");
         assert_eq!(size(4096), "4 KB");
         assert_eq!(size(5 << 20), "5.0 MB");
+    }
+
+    #[test]
+    fn prepare_movie_packs_latest_v51_q1s_and_q0s_into_valid_q0s() {
+        let mut raster = q0s_format::pixels::RasterAsset::new(1);
+        raster.put(
+            q0s_format::pixels::PixelRect::new(0, 0, 4, 4),
+            &[255; 4 * 4 * 4],
+        );
+        let project = q0s_format::v2::ProjectV2 {
+            meta: q0s_format::v2::ProjectMeta {
+                name: "PackTest".into(),
+                fps: 24,
+                stage_width: 200,
+                stage_height: 200,
+                background_color: q0s_format::v2::Rgba {
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                    a: 255,
+                },
+                entry_q0rg_id: 1,
+            },
+            assets: vec![q0s_format::v2::Asset::Raster(raster)],
+            asset_names: Default::default(),
+            asset_appearances: Default::default(),
+            layer_metadata: [(
+                q0s_format::v2::LayerKey::new(1, 1),
+                q0s_format::v2::LayerMetadata {
+                    raster: true,
+                    fx: q0s_format::v2::LayerFx {
+                        outline: Some(q0s_format::v2::Outline2d {
+                            width: 1.0,
+                            color: q0s_format::v2::Rgba {
+                                r: 255,
+                                g: 0,
+                                b: 0,
+                                a: 255,
+                            },
+                        }),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+            audio_clips: Vec::new(),
+            runtime: Default::default(),
+            q0rgs: vec![q0s_format::v2::Q0rg {
+                q0rg_id: 1,
+                name: "Stage".into(),
+                frame_count: 1,
+                script: String::new(),
+                layers: vec![q0s_format::v2::Layer {
+                    layer_id: 1,
+                    timeline_frame_count: None,
+                    name: "Raster".into(),
+                    explicit_keyframes: vec![0],
+                    placements: vec![q0s_format::v2::Placement {
+                        pivot: None,
+                        instance_id: 1,
+                        frame: 0,
+                        target: q0s_format::v2::Target::Asset(1),
+                        transform: q0s_format::v2::Transform2D::IDENTITY,
+                        tween: q0s_format::v2::Tween::None,
+                        fx: Default::default(),
+                    }],
+                }],
+            }],
+        };
+
+        let q1s = q0s_format::v2::write_packed(&project).unwrap();
+        let mut logs = Vec::new();
+        let out_from_q1s =
+            prepare_movie_bytes(&q1s, true, &mut |_, msg| logs.push(msg)).expect("pack q1s");
+        assert!(out_from_q1s.starts_with(b"Q0S\0"));
+        assert!(q0s_format::parse_q0s_v2(&out_from_q1s).is_ok());
+
+        let q0s = q0s_format::write_q0s_v2(&project).unwrap();
+        let out_from_q0s =
+            prepare_movie_bytes(&q0s, true, &mut |_, msg| logs.push(msg)).expect("pack q0s");
+        assert!(out_from_q0s.starts_with(b"Q0S\0"));
+        assert!(q0s_format::parse_q0s_v2(&out_from_q0s).is_ok());
     }
 }

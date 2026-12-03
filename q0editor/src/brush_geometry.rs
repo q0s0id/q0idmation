@@ -65,6 +65,14 @@ pub(crate) struct BoundarySources {
 
 impl BoundarySources {
     pub(crate) fn new<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Self {
+        Self::build(paths, false)
+    }
+
+    pub(crate) fn new_including_open<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Self {
+        Self::build(paths, true)
+    }
+
+    fn build<'a>(paths: impl IntoIterator<Item = &'a Path>, include_open: bool) -> Self {
         let mut result = Self {
             segments: Vec::new(),
             edges: Vec::new(),
@@ -76,15 +84,17 @@ impl BoundarySources {
         let mut min = [f64::INFINITY; 2];
         let mut max = [f64::NEG_INFINITY; 2];
         for path in paths {
-            if !path.closed {
+            if (!path.closed && !include_open) || path.anchors.len() < 2 {
                 continue;
             }
-            for (a, b) in path
-                .anchors
-                .iter()
-                .zip(path.anchors.iter().cycle().skip(1))
-                .take(path.anchors.len())
-            {
+            let count = if path.closed {
+                path.anchors.len()
+            } else {
+                path.anchors.len() - 1
+            };
+            for i in 0..count {
+                let a = &path.anchors[i];
+                let b = &path.anchors[(i + 1) % path.anchors.len()];
                 let segment = result.segments.len();
                 result.segments.push(Segment {
                     start: a.clone(),

@@ -282,6 +282,49 @@ impl AudioWaveformCache {
     }
 }
 
+/// Split or stop a specific audio clip at `frame`.
+/// `continue_audio == true` splits into two clips preserving the source
+/// position; `continue_audio == false` stops/trims the clip at `frame`.
+pub fn keyframe_audio_clip(
+    project: &mut ProjectV2,
+    clip_idx: usize,
+    frame: u16,
+    continue_audio: bool,
+) -> bool {
+    let Some(reference) = audio_clip_ref(project, clip_idx) else {
+        return false;
+    };
+    if frame < reference.start_frame || frame >= reference.end_frame_exclusive {
+        return false;
+    }
+    let source = project.audio_clips[clip_idx];
+    if frame == source.start_frame {
+        if continue_audio {
+            return false;
+        }
+        project.audio_clips.remove(clip_idx);
+    } else {
+        let elapsed = u64::from(frame) * u64::from(EDITOR_AUDIO_SAMPLE_RATE)
+            / u64::from(project.meta.fps.max(1))
+            - u64::from(source.start_frame) * u64::from(EDITOR_AUDIO_SAMPLE_RATE)
+                / u64::from(project.meta.fps.max(1));
+        let left = &mut project.audio_clips[clip_idx];
+        left.duration_frames = Some(frame - source.start_frame);
+        if continue_audio {
+            left.fade_out_ms = 0;
+            let mut right = source;
+            right.start_frame = frame;
+            right.source_offset_samples = right.source_offset_samples.saturating_add(elapsed);
+            right.duration_frames = source
+                .duration_frames
+                .map(|dur| dur.saturating_sub(frame - source.start_frame).max(1));
+            right.fade_in_ms = 0;
+            project.audio_clips.push(right);
+        }
+    }
+    true
+}
+
 /// Split at a timeline key. F6 preserves the source position in the new clip;
 /// a blank key stops the left clip without discarding the source recording.
 pub fn keyframe_audio(
@@ -294,39 +337,9 @@ pub fn keyframe_audio(
     let Some(reference) = audio_clip_at_frame(project, q0rg_id, layer_id, frame) else {
         return false;
     };
-    let source = project.audio_clips[reference.clip_idx];
-    if frame == source.start_frame {
-        if continue_audio {
-            return false;
-        }
-        project.audio_clips.remove(reference.clip_idx);
-    } else {
-        let elapsed = u64::from(frame) * u64::from(EDITOR_AUDIO_SAMPLE_RATE)
-            / u64::from(project.meta.fps.max(1))
-            - u64::from(source.start_frame) * u64::from(EDITOR_AUDIO_SAMPLE_RATE)
-                / u64::from(project.meta.fps.max(1));
-        let left = &mut project.audio_clips[reference.clip_idx];
-        left.duration_frames = Some(frame - source.start_frame);
-        if continue_audio {
-            left.fade_out_ms = 0;
-            let mut right = source;
-            right.start_frame = frame;
-            right.source_offset_samples = right.source_offset_samples.saturating_add(elapsed);
-            right.duration_frames = Some(reference.end_frame_exclusive - frame);
-            right.fade_in_ms = 0;
-            project.audio_clips.push(right);
-        }
-    }
-    if let Some(layer) = project
-        .q0rgs
-        .iter_mut()
-        .find(|q| q.q0rg_id == q0rg_id)
-        .and_then(|q| q.layers.iter_mut().find(|l| l.layer_id == layer_id))
-    {
-        layer.ensure_explicit_keyframe(frame);
-    }
-    true
+    keyframe_audio_clip(project, reference.clip_idx, frame, continue_audio)
 }
+
 pub fn audio_clip_ref(project: &ProjectV2, clip_idx: usize) -> Option<AudioClipRef> {
     let clip = *project.audio_clips.get(clip_idx)?;
     let end_frame_exclusive = q0s_format::v2::audio_clip_end_frame(project, clip)?;
@@ -338,20 +351,141 @@ pub fn audio_clip_ref(project: &ProjectV2, clip_idx: usize) -> Option<AudioClipR
     })
 }
 
-pub fn audio_clip_at_frame(
+/// All audio clips active at `(q0rg_id, layer_id, frame)` (including overlapping
+/// clips), ordered deterministically by `(start_frame, clip_idx)`.
+pub fn audio_clips_at_frame(
     project: &ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
     frame: u16,
-) -> Option<AudioClipRef> {
-    project
+) -> Vec<AudioClipRef> {
+    let mut clips: Vec<AudioClipRef> = project
         .audio_clips
         .iter()
         .enumerate()
         .filter(|(_, clip)| clip.q0rg_id == q0rg_id && clip.layer_id == layer_id)
         .filter_map(|(clip_idx, _)| audio_clip_ref(project, clip_idx))
         .filter(|clip| clip.start_frame <= frame && frame < clip.end_frame_exclusive)
-        .max_by_key(|clip| clip.start_frame)
+        .collect();
+    clips.sort_by_key(|clip| (clip.start_frame, clip.clip_idx));
+    clips
+}
+
+fn audio_clip_end_frame_from_spec(
+    fps: u16,
+    clip: q0s_format::v2::AudioClip,
+    audio_sample_rate: u32,
+    audio_samples_per_channel: u64,
+) -> Option<u16> {
+    let source_samples = audio_samples_per_channel
+        .saturating_mul(48_000)
+        .div_ceil(u64::from(audio_sample_rate.max(1)));
+    let remaining = source_samples.checked_sub(clip.source_offset_samples)?;
+    if remaining == 0 {
+        return None;
+    }
+    let frames = remaining
+        .saturating_mul(u64::from(fps.max(1)))
+        .div_ceil(48_000)
+        .max(1);
+    let duration = clip
+        .duration_frames
+        .map(u64::from)
+        .unwrap_or(frames)
+        .min(frames);
+    let end = u64::from(clip.start_frame).saturating_add(duration);
+    Some(end.min(u64::from(u16::MAX)) as u16)
+}
+
+/// Packs all clips on `(q0rg_id, layer_id)` into non-overlapping horizontal
+/// visual sub-lanes for timeline drawing and hit-testing. Non-overlapping layers
+/// use 1 lane (full row height); overlapping clips split the row cleanly.
+pub fn audio_clip_lanes_for_layer(
+    project: &ProjectV2,
+    q0rg_id: u16,
+    layer_id: u16,
+    max_frame: u16,
+) -> (Vec<(AudioClipRef, usize)>, usize) {
+    let mut matching_indices = Vec::new();
+    let mut needed_assets = std::collections::HashSet::new();
+    for (clip_idx, clip) in project.audio_clips.iter().enumerate() {
+        if clip.q0rg_id == q0rg_id && clip.layer_id == layer_id {
+            matching_indices.push(clip_idx);
+            needed_assets.insert(clip.asset_id);
+        }
+    }
+    if matching_indices.is_empty() {
+        return (Vec::new(), 1);
+    }
+    let mut specs: std::collections::HashMap<u16, (u32, u64)> =
+        std::collections::HashMap::with_capacity(needed_assets.len());
+    for asset in &project.assets {
+        if let Asset::Q0v(media) = asset {
+            if needed_assets.contains(&media.asset_id) {
+                if let Ok(header) = q0video::q0v::probe_header(&media.bytes) {
+                    if header.spec.audio && !header.spec.video {
+                        specs.insert(
+                            media.asset_id,
+                            (
+                                header.spec.audio_sample_rate,
+                                header.audio_samples_per_channel,
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let mut clips: Vec<AudioClipRef> = matching_indices
+        .into_iter()
+        .filter_map(|clip_idx| {
+            let clip = *project.audio_clips.get(clip_idx)?;
+            let &(sample_rate, samples_per_channel) = specs.get(&clip.asset_id)?;
+            let end_frame_exclusive = audio_clip_end_frame_from_spec(
+                project.meta.fps,
+                clip,
+                sample_rate,
+                samples_per_channel,
+            )?;
+            (end_frame_exclusive.min(max_frame) > clip.start_frame).then_some(AudioClipRef {
+                clip_idx,
+                asset_id: clip.asset_id,
+                start_frame: clip.start_frame,
+                end_frame_exclusive,
+            })
+        })
+        .collect();
+    clips.sort_by_key(|clip| (clip.start_frame, clip.clip_idx));
+    let mut lane_ends: Vec<u16> = Vec::new();
+    let mut placed = Vec::with_capacity(clips.len());
+    for clip in clips {
+        let end = clip.end_frame_exclusive.min(max_frame);
+        let lane = if let Some(lane) = lane_ends
+            .iter()
+            .position(|&lane_end| lane_end <= clip.start_frame)
+        {
+            lane_ends[lane] = end;
+            lane
+        } else {
+            let lane = lane_ends.len();
+            lane_ends.push(end);
+            lane
+        };
+        placed.push((clip, lane));
+    }
+    let lane_count = lane_ends.len().max(1);
+    (placed, lane_count)
+}
+
+pub fn audio_clip_at_frame(
+    project: &ProjectV2,
+    q0rg_id: u16,
+    layer_id: u16,
+    frame: u16,
+) -> Option<AudioClipRef> {
+    audio_clips_at_frame(project, q0rg_id, layer_id, frame)
+        .into_iter()
+        .max_by_key(|clip| (clip.start_frame, clip.clip_idx))
 }
 
 pub fn audio_range_intersects(
@@ -456,21 +590,23 @@ const PLAYBACK_CHUNK_SAMPLE_FRAMES: usize = EDITOR_AUDIO_SAMPLE_RATE as usize / 
 const PLAYBACK_QUEUE_CHUNKS: usize = 3;
 
 pub fn has_audible_timeline_audio(project: &ProjectV2, q0rg_id: u16) -> bool {
-    project
+    let needed: std::collections::HashSet<u16> = project
         .audio_clips
         .iter()
         .filter(|clip| clip.q0rg_id == q0rg_id && !clip.muted && clip.gain > 0.0)
-        .any(|clip| {
-            project
-                .assets
-                .iter()
-                .find(|asset| asset.id() == clip.asset_id)
-                .and_then(|asset| match asset {
-                    Asset::Q0v(media) => q0video::q0v::probe_header(&media.bytes).ok(),
-                    _ => None,
-                })
+        .map(|clip| clip.asset_id)
+        .collect();
+    if needed.is_empty() {
+        return false;
+    }
+    project.assets.iter().any(|asset| match asset {
+        Asset::Q0v(media) if needed.contains(&media.asset_id) => {
+            q0video::q0v::probe_header(&media.bytes)
+                .ok()
                 .is_some_and(|header| header.spec.audio && !header.spec.video)
-        })
+        }
+        _ => false,
+    })
 }
 
 fn timeline_total_sample_frames(project: &ProjectV2, q0rg_id: u16) -> Option<u64> {
@@ -554,48 +690,73 @@ fn mix_timeline_audio_chunk_inner(
     let q0rg = project.q0rgs.iter().find(|q0rg| q0rg.q0rg_id == q0rg_id)?;
     let host_fps = u64::from(project.meta.fps.max(1));
     let total_sample_frames = timeline_total_sample_frames(project, q0rg_id)?;
-    let mut output =
-        vec![0.0_f32; sample_frames.saturating_mul(usize::from(EDITOR_AUDIO_CHANNELS))];
-    let mut found_audio = false;
+    let chunk_end = start_sample_frame.saturating_add(sample_frames as u64);
 
+    let mut active_clips = Vec::new();
+    let mut needed_assets = std::collections::HashSet::new();
     for clip in project
         .audio_clips
         .iter()
         .filter(|clip| clip.q0rg_id == q0rg_id && !clip.muted && clip.gain > 0.0)
     {
-        let Some(Asset::Q0v(media)) = project
-            .assets
-            .iter()
-            .find(|asset| asset.id() == clip.asset_id)
-        else {
-            continue;
-        };
-        let Ok(view) = q0video::q0v::audio_view_shared(&media.bytes) else {
-            continue;
-        };
-        if view.spec.video || !view.spec.audio {
-            continue;
-        }
-        found_audio = true;
         let clip_start = u64::from(clip.start_frame)
             .saturating_mul(u64::from(EDITOR_AUDIO_SAMPLE_RATE))
             / host_fps;
-        let boundary_frame =
-            q0s_format::v2::audio_clip_end_frame(project, *clip).unwrap_or(q0rg.frame_count);
+        if !looped && clip_start >= chunk_end {
+            continue;
+        }
+        active_clips.push((*clip, clip_start));
+        needed_assets.insert(clip.asset_id);
+    }
+    if active_clips.is_empty() {
+        return None;
+    }
+
+    let mut views_by_asset: std::collections::HashMap<u16, q0video::q0v::Q0vAudioView<'_>> =
+        std::collections::HashMap::with_capacity(needed_assets.len());
+    for asset in &project.assets {
+        if let Asset::Q0v(media) = asset {
+            if needed_assets.contains(&media.asset_id) {
+                if let Ok(view) = q0video::q0v::audio_view_shared(&media.bytes) {
+                    if view.spec.audio && !view.spec.video {
+                        views_by_asset.insert(media.asset_id, view);
+                    }
+                }
+            }
+        }
+    }
+    if views_by_asset.is_empty() {
+        return None;
+    }
+
+    let mut output =
+        vec![0.0_f32; sample_frames.saturating_mul(usize::from(EDITOR_AUDIO_CHANNELS))];
+    let mut found_audio = false;
+
+    for (clip, clip_start) in active_clips {
+        let Some(view) = views_by_asset.get(&clip.asset_id) else {
+            continue;
+        };
+        found_audio = true;
+        let boundary_frame = audio_clip_end_frame_from_spec(
+            project.meta.fps,
+            clip,
+            view.spec.audio_sample_rate,
+            view.samples_per_channel,
+        )
+        .unwrap_or(q0rg.frame_count);
         let boundary_sample = u64::from(boundary_frame)
             .saturating_mul(u64::from(EDITOR_AUDIO_SAMPLE_RATE))
             / host_fps;
         let clip_end = clip_start
             .saturating_add(
-                audio_view_duration_at_editor_rate(&view)
-                    .saturating_sub(clip.source_offset_samples),
+                audio_view_duration_at_editor_rate(view).saturating_sub(clip.source_offset_samples),
             )
             .min(boundary_sample)
             .min(total_sample_frames);
         if clip_end <= clip_start {
             continue;
         }
-        let chunk_end = start_sample_frame.saturating_add(sample_frames as u64);
         let (first, last) = if looped {
             let overlaps = sample_frames as u64 >= total_sample_frames
                 || (start_sample_frame < clip_end
@@ -607,6 +768,9 @@ fn mix_timeline_audio_chunk_inner(
             }
             (0, sample_frames)
         } else {
+            if clip_end <= start_sample_frame || clip_start >= chunk_end {
+                continue;
+            }
             (
                 clip_start
                     .saturating_sub(start_sample_frame)
@@ -630,11 +794,11 @@ fn mix_timeline_audio_chunk_inner(
             let base = output_frame * usize::from(EDITOR_AUDIO_CHANNELS);
             for channel in 0..EDITOR_AUDIO_CHANNELS {
                 output[base + usize::from(channel)] += sample_audio_view_at_editor_frame(
-                    &view,
+                    view,
                     local_frame + clip.source_offset_samples,
                     channel,
                 ) * q0s_format::v2::audio_clip_channel_gain(
-                    *clip,
+                    clip,
                     local_frame,
                     clip_end - clip_start,
                     EDITOR_AUDIO_SAMPLE_RATE,

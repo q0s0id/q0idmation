@@ -8,7 +8,44 @@ use egui::{pos2, Color32, Mesh, PaintCallback, Painter, Pos2, Rect, Shape, Textu
 use glow::HasContext as _;
 use q0s_format::v2::{BlendMode, GradientKind, GradientStop};
 
+#[cfg(not(target_arch = "wasm32"))]
+mod group_effects;
+#[cfg(not(target_arch = "wasm32"))]
+mod layer_opacity;
 mod lighting;
+#[cfg(not(target_arch = "wasm32"))]
+use layer_opacity::draw_framebuffer;
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_arch = "wasm32"))]
+pub use layer_opacity::{
+    begin_group_effects, begin_group_effects_in_rect, begin_layer_masks, begin_layer_masks_in_rect,
+    begin_layer_opacity,
+};
+pub const GPU_LAYER_OPACITY: bool = !cfg!(target_arch = "wasm32");
+
+/// Whether `begin_group_effects` / `begin_group_effects_in_rect` can render
+/// `fx` entirely on the GPU on the current target.
+pub fn supports_gpu_group_fx(fx: q0s_format::v2::PlacementFx) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = fx;
+        true
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let no_shadow = fx
+            .shadow
+            .is_none_or(|shadow| shadow.strength <= 1.0e-6 || shadow.color.a == 0);
+        let no_outline = fx
+            .outline
+            .is_none_or(|outline| outline.width <= 0.0 || outline.color.a == 0);
+        no_shadow && no_outline
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub use web_mask::{begin_group_effects, begin_group_effects_in_rect, begin_layer_opacity};
+pub mod raster_tiles;
 mod three;
 pub use three::paint_frame3d;
 mod stage3d;
@@ -45,6 +82,7 @@ fn mark_gl_unavailable(context_key: usize, error: &str) {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PaintDiagnostics {
     pub callbacks: u64,
+    pub layer_opacity_groups: u64,
     pub filtered_callbacks: u64,
     pub blur_passes: u64,
     pub glow_passes: u64,
@@ -55,7 +93,7 @@ pub struct PaintDiagnostics {
     pub max_filter_region_pixels: u64,
 }
 
-/// Asynchronous timing results for filtered vector-group paint callbacks.
+/// Asynchronous timing results for filtered GPU paint callbacks.
 /// GPU samples come from OpenGL timer queries and can arrive a frame later.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GpuCallbackTiming {
@@ -88,7 +126,7 @@ pub struct GpuCallbackTiming {
     pub filtered_cache_misses: u64,
 }
 
-/// Timer queries sample one of every sixteen filtered vector-group callbacks.
+/// Timer queries sample one of every sixteen filtered GPU callbacks.
 pub const GPU_FILTER_SAMPLE_STRIDE: u64 = 16;
 
 thread_local! {
@@ -230,6 +268,16 @@ fn record_paint_callback(painter: &Painter, rect: Rect, fx: Option<VectorGroupFx
         0
     };
     let filter_passes = blur_passes.saturating_add(glow_passes);
+    record_filter_work(painter, rect, blur_passes, glow_passes, filter_passes);
+}
+
+fn record_filter_work(
+    painter: &Painter,
+    rect: Rect,
+    blur_passes: u64,
+    glow_passes: u64,
+    filter_passes: u64,
+) {
     let clipped = rect.intersect(painter.clip_rect());
     let region_pixels = if clipped.is_positive() {
         (clipped.width().ceil().max(0.0) as u64)
@@ -469,9 +517,12 @@ struct GlResources {
     backdrop_size: (i32, i32),
     source_uniform: Option<glow::UniformLocation>,
     backdrop_uniform: Option<glow::UniformLocation>,
+    backdrop_uv_min_uniform: Option<glow::UniformLocation>,
     backdrop_uv_max_uniform: Option<glow::UniformLocation>,
     mode_uniform: Option<glow::UniformLocation>,
     passthrough_uniform: Option<glow::UniformLocation>,
+    source_mask_uniform: Option<glow::UniformLocation>,
+    source_mask_enabled_uniform: Option<glow::UniformLocation>,
     source_srgb_uniform: Option<glow::UniformLocation>,
     source_opacity_uniform: Option<glow::UniformLocation>,
     source_uv_min_uniform: Option<glow::UniformLocation>,
@@ -548,7 +599,6 @@ struct GlResources {
     mask_apply_program: glow::Program,
     mask_apply_source_uniform: Option<glow::UniformLocation>,
     mask_apply_mask_uniform: Option<glow::UniformLocation>,
-    mask_apply_size_uniform: Option<glow::UniformLocation>,
     filter_program: glow::Program,
     filter_source_uniform: Option<glow::UniformLocation>,
     filter_uv_max_uniform: Option<glow::UniformLocation>,
@@ -683,7 +733,7 @@ pub fn paint_solid_mesh_group_with_opacity_on_opaque_backdrop(
                 let Some(resources) = resources.get_mut(&context_key) else {
                     return;
                 };
-                resources.target_framebuffer = glow_painter.intermediate_fbo();
+                resources.target_framebuffer = draw_framebuffer(glow_painter);
                 unsafe {
                     resources.paint_solid_group(
                         gl,
@@ -904,7 +954,7 @@ pub fn paint_cached_mesh_affine_color(
                 let Some(resources) = resources.get_mut(&context_key) else {
                     return;
                 };
-                resources.target_framebuffer = glow_painter.intermediate_fbo();
+                resources.target_framebuffer = draw_framebuffer(glow_painter);
                 unsafe {
                     resources.paint_cached_mesh(
                         gl,
@@ -1506,7 +1556,7 @@ pub fn paint_vector_masked_placements_on_opaque_backdrop(
                 let Some(resources) = resources.get_mut(&context_key) else {
                     return;
                 };
-                resources.target_framebuffer = glow_painter.intermediate_fbo();
+                resources.target_framebuffer = draw_framebuffer(glow_painter);
                 unsafe {
                     resources.paint_vector_masked_placements(
                         glow_painter,
@@ -1560,17 +1610,8 @@ fn paint_vector_group_fx_impl(
 
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = (fx, cache_active);
-        web_mask::paint(
-            painter,
-            rect,
-            Vec::new(),
-            vec![VectorMaskedPlacement {
-                primitives,
-                blend_mode,
-                opacity,
-            }],
-        );
+        let _ = cache_active;
+        web_mask::paint_fx(painter, rect, primitives, blend_mode, opacity, fx);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1610,7 +1651,7 @@ fn paint_vector_group_fx_impl(
                 let Some(resources) = resources.get_mut(&context_key) else {
                     return;
                 };
-                resources.target_framebuffer = glow_painter.intermediate_fbo();
+                resources.target_framebuffer = draw_framebuffer(glow_painter);
                 unsafe {
                     resources.paint_vector_group(
                         glow_painter,
@@ -1687,7 +1728,7 @@ pub fn paint_gradient_mesh(
                 let Some(resources) = resources.get_mut(&context_key) else {
                     return;
                 };
-                resources.target_framebuffer = glow_painter.intermediate_fbo();
+                resources.target_framebuffer = draw_framebuffer(glow_painter);
                 unsafe {
                     resources.paint_gradient(
                         gl,
@@ -1724,9 +1765,7 @@ pub fn paint_gradient_mesh_run(painter: &Painter, items: Vec<(Arc<Mesh>, Gradien
 
     #[cfg(target_arch = "wasm32")]
     {
-        for (mesh, paint) in items {
-            paint_gradient_mesh(painter, rect, mesh, paint);
-        }
+        web_mask::gradient_run(painter, rect, items);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1763,7 +1802,7 @@ pub fn paint_gradient_mesh_run(painter: &Painter, items: Vec<(Arc<Mesh>, Gradien
                 let Some(resources) = resources.get_mut(&context_key) else {
                     return;
                 };
-                resources.target_framebuffer = glow_painter.intermediate_fbo();
+                resources.target_framebuffer = draw_framebuffer(glow_painter);
                 unsafe {
                     resources.begin_screen_gradients(
                         gl,
@@ -1865,7 +1904,7 @@ fn paint_texture_impl(
                 let Some(resources) = resources.get_mut(&context_key) else {
                     return;
                 };
-                resources.target_framebuffer = glow_painter.intermediate_fbo();
+                resources.target_framebuffer = draw_framebuffer(glow_painter);
                 unsafe {
                     if fixed_opaque {
                         resources.paint_opaque_fixed(
@@ -1875,6 +1914,7 @@ fn paint_texture_impl(
                             region,
                             resources.source_srgb,
                             1.0,
+                            None,
                         );
                     } else {
                         resources.paint(
@@ -1884,6 +1924,7 @@ fn paint_texture_impl(
                             region,
                             resources.source_srgb,
                             1.0,
+                            None,
                         );
                     }
                 }
@@ -1912,14 +1953,12 @@ fn blend_mode_tag(mode: BlendMode) -> i32 {
 
 /// The part of a reusable target a pass reads: its first `region` texels,
 /// in that texture's own UV space.
-#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct SampleWindow {
     uv_max: [f32; 2],
     texel: [f32; 2],
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl SampleWindow {
     fn of(region: CallbackRegion, texture_size: (i32, i32)) -> Self {
         let width = texture_size.0.max(1) as f32;
@@ -1931,7 +1970,6 @@ impl SampleWindow {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn grown_target_capacity(current: (i32, i32), needed: (i32, i32)) -> (i32, i32) {
     const BLOCK: i32 = 256;
     let grow = |have: i32, need: i32| {
@@ -1943,31 +1981,46 @@ fn grown_target_capacity(current: (i32, i32), needed: (i32, i32)) -> (i32, i32) 
     };
     (grow(current.0, needed.0), grow(current.1, needed.1))
 }
-#[cfg(not(target_arch = "wasm32"))]
-fn gaussian_box_radii(support_radius_px: f32, passes: usize) -> ([i32; 15], usize) {
+/// Continuous (fractional) box-blur half-widths matching a Gaussian of
+/// Continuous fractional radius for a discrete symmetric box kernel with `2r + 1`
+/// unit taps and two symmetric edge taps weighted by `frac = radius - r` at `±(r + 1)`,
+/// solved in closed form so its discrete variance equals `target_variance` exactly.
+fn discrete_box_radius_for_variance(target_variance: f32) -> f32 {
+    if !target_variance.is_finite() || target_variance <= 0.0 {
+        return 0.0;
+    }
+    // At integer radius r (frac = 0), variance = r * (r + 1) / 3.
+    let r = ((((12.0 * target_variance + 1.0).sqrt() - 1.0) * 0.5).floor() as i32).max(0);
+    let rf = r as f32;
+    let base_var = rf * (rf + 1.0) / 3.0;
+    let next_edge_sq = (rf + 1.0) * (rf + 1.0);
+    let denom = 2.0 * (next_edge_sq - target_variance);
+    let frac = if denom > 1.0e-6 {
+        ((2.0 * rf + 1.0) * (target_variance - base_var) / denom).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    rf + frac
+}
+
+/// `sigma = support_radius_px / 3.5` across `passes` passes.
+///
+/// Unlike integer-only box radii, solving exact discrete kernel variance per pass
+/// keeps small glows accurate and smooth across zoom levels (no disappearing small
+/// glows at 50–80% zoom and no discrete stair-steps) and is intentionally unclamped
+/// so wide zoomed-in kernels can downsample proportionally instead of shrinking past
+/// 128 px.
+fn gaussian_box_radii_f32(support_radius_px: f32, passes: usize) -> ([f32; 15], usize) {
     let passes = passes.clamp(1, 15);
-    let mut radii = [0; 15];
-    if support_radius_px <= 0.5 {
+    let mut radii = [0.0_f32; 15];
+    if !support_radius_px.is_finite() || support_radius_px <= 1.0e-4 {
         return (radii, passes);
     }
-    let sigma = (support_radius_px / 3.5).max(0.45);
-    let passes_f = passes as f32;
-    let ideal = ((12.0 * sigma * sigma / passes_f) + 1.0).sqrt();
-    let mut lower = ideal.floor() as i32;
-    if lower % 2 == 0 {
-        lower -= 1;
-    }
-    lower = lower.max(1);
-    let upper = lower + 2;
-    let numerator = 12.0 * sigma * sigma
-        - passes_f * (lower * lower) as f32
-        - 4.0 * passes_f * lower as f32
-        - 3.0 * passes_f;
-    let denominator = (-4 * lower - 4) as f32;
-    let lower_count = (numerator / denominator).round().clamp(0.0, passes_f) as usize;
-    for (index, radius) in radii.iter_mut().take(passes).enumerate() {
-        let width = if index < lower_count { lower } else { upper };
-        *radius = ((width - 1) / 2).clamp(0, 128);
+    let sigma = support_radius_px / 3.5;
+    let variance_per_pass = (sigma * sigma) / (passes as f32);
+    let radius = discrete_box_radius_for_variance(variance_per_pass);
+    for slot in radii.iter_mut().take(passes) {
+        *slot = radius;
     }
     (radii, passes)
 }
@@ -1983,9 +2036,12 @@ impl GlResources {
         let backdrop_fbo = gl.create_framebuffer().map_err(|error| error.to_string())?;
         let source_uniform = gl.get_uniform_location(program, "u_source");
         let backdrop_uniform = gl.get_uniform_location(program, "u_backdrop");
+        let backdrop_uv_min_uniform = gl.get_uniform_location(program, "u_backdrop_uv_min");
         let backdrop_uv_max_uniform = gl.get_uniform_location(program, "u_backdrop_uv_max");
         let mode_uniform = gl.get_uniform_location(program, "u_mode");
         let passthrough_uniform = gl.get_uniform_location(program, "u_passthrough");
+        let source_mask_uniform = gl.get_uniform_location(program, "u_source_mask");
+        let source_mask_enabled_uniform = gl.get_uniform_location(program, "u_source_mask_enabled");
         let source_srgb_uniform = gl.get_uniform_location(program, "u_source_srgb");
         let source_opacity_uniform = gl.get_uniform_location(program, "u_opacity");
         let source_uv_min_uniform = gl.get_uniform_location(program, "u_source_uv_min");
@@ -2116,7 +2172,6 @@ impl GlResources {
         let mask_apply_program = create_mask_apply_program(gl)?;
         let mask_apply_source_uniform = gl.get_uniform_location(mask_apply_program, "u_source");
         let mask_apply_mask_uniform = gl.get_uniform_location(mask_apply_program, "u_mask");
-        let mask_apply_size_uniform = gl.get_uniform_location(mask_apply_program, "u_texture_size");
         let filter_program = create_filter_program(gl)?;
         let filter_source_uniform = gl.get_uniform_location(filter_program, "u_source");
         let filter_uv_max_uniform = gl.get_uniform_location(filter_program, "u_uv_max");
@@ -2150,9 +2205,12 @@ impl GlResources {
             backdrop_size: (0, 0),
             source_uniform,
             backdrop_uniform,
+            backdrop_uv_min_uniform,
             backdrop_uv_max_uniform,
             mode_uniform,
             passthrough_uniform,
+            source_mask_uniform,
+            source_mask_enabled_uniform,
             source_srgb_uniform,
             source_opacity_uniform,
             source_uv_min_uniform,
@@ -2222,7 +2280,6 @@ impl GlResources {
             mask_apply_program,
             mask_apply_source_uniform,
             mask_apply_mask_uniform,
-            mask_apply_size_uniform,
             filter_program,
             filter_source_uniform,
             filter_uv_max_uniform,
@@ -2840,6 +2897,36 @@ impl GlResources {
         gl.draw_elements(glow::TRIANGLES, index_count, glow::UNSIGNED_INT, 0);
     }
 
+    /// Clear the 1-texel border immediately outside `(w, h)` inside a larger
+    /// reusable framebuffer so linear downsampling / upsampling never bleeds
+    /// stale pixels from an earlier, larger frame.
+    pub(crate) unsafe fn clear_region_border(
+        gl: &glow::Context,
+        fbo: glow::Framebuffer,
+        w: i32,
+        h: i32,
+        capacity: (i32, i32),
+    ) {
+        if w >= capacity.0 && h >= capacity.1 {
+            return;
+        }
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+        gl.enable(glow::SCISSOR_TEST);
+        gl.color_mask(true, true, true, true);
+        gl.clear_color(0.0, 0.0, 0.0, 0.0);
+        if w < capacity.0 {
+            let strip_h = (h + 1).min(capacity.1);
+            gl.scissor(w, 0, 1, strip_h);
+            gl.clear(glow::COLOR_BUFFER_BIT);
+        }
+        if h < capacity.1 {
+            let strip_w = (w + 1).min(capacity.0);
+            gl.scissor(0, h, strip_w, 1);
+            gl.clear(glow::COLOR_BUFFER_BIT);
+        }
+        gl.disable(glow::SCISSOR_TEST);
+    }
+
     /// One blur pass. `source_size` is the size `source` was allocated at.
     /// The group and filter targets grow separately (a masked layer grows
     /// the filter ones to the whole screen), and reading one by the size of
@@ -2853,7 +2940,7 @@ impl GlResources {
         destination_fbo: glow::Framebuffer,
         region: CallbackRegion,
         direction: [f32; 2],
-        radius: i32,
+        radius: f32,
     ) {
         gl.bind_framebuffer(glow::FRAMEBUFFER, Some(destination_fbo));
         gl.viewport(0, 0, region.width, region.height);
@@ -2882,7 +2969,10 @@ impl GlResources {
             direction[0],
             direction[1],
         );
-        gl.uniform_1_i32(self.filter_radius_uniform.as_ref(), radius.clamp(0, 128));
+        gl.uniform_1_f32(
+            self.filter_radius_uniform.as_ref(),
+            radius.clamp(0.0, 128.0),
+        );
         gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
     }
 
@@ -2890,19 +2980,127 @@ impl GlResources {
     unsafe fn blur_group_texture(
         &mut self,
         gl: &glow::Context,
+        source_fbo: glow::Framebuffer,
         source: glow::Texture,
         source_size: (i32, i32),
         radius_points: [f32; 2],
         quality: u8,
         region: CallbackRegion,
         pixels_per_point: f32,
-    ) -> glow::Texture {
+    ) -> (glow::Texture, CallbackRegion) {
         let passes = usize::from(quality.clamp(1, 15));
-        let (radii_x, _) = gaussian_box_radii(radius_points[0].max(0.0) * pixels_per_point, passes);
-        let (radii_y, _) = gaussian_box_radii(radius_points[1].max(0.0) * pixels_per_point, passes);
+        let radius_px_x = radius_points[0].max(0.0) * pixels_per_point;
+        let radius_px_y = radius_points[1].max(0.0) * pixels_per_point;
+        let (mut radii_x, _) = gaussian_box_radii_f32(radius_px_x, passes);
+        let (mut radii_y, _) = gaussian_box_radii_f32(radius_px_y, passes);
+        let max_radius_x = radii_x[..passes].iter().copied().fold(0.0_f32, f32::max);
+        let max_radius_y = radii_y[..passes].iter().copied().fold(0.0_f32, f32::max);
+
+        // Downsample wide screen-space kernels per axis so zoomed-in glows stay
+        // O(1) fast and never hit the 128-tap hardware clamp. Bounce only between
+        // slots 0 and 1 so slot 2 (which may hold glow_mask when blur + glow are
+        // both active) is never clobbered, and finish in slot 1 so the first
+        // horizontal pass into slot 0 never aliases its own input.
+        const MAX_TAPS_RADIUS: f32 = 16.0;
+        let (width, height) = (region.width, region.height);
+        let mut steps = 0_usize;
+        let (mut sim_w, mut sim_h) = (width, height);
+        loop {
+            let next_w =
+                if sim_w > 1 && max_radius_x * (sim_w as f32) > MAX_TAPS_RADIUS * (width as f32) {
+                    (sim_w + 1) / 2
+                } else {
+                    sim_w
+                };
+            let next_h =
+                if sim_h > 1 && max_radius_y * (sim_h as f32) > MAX_TAPS_RADIUS * (height as f32) {
+                    (sim_h + 1) / 2
+                } else {
+                    sim_h
+                };
+            if (next_w, next_h) == (sim_w, sim_h) {
+                break;
+            }
+            (sim_w, sim_h) = (next_w, next_h);
+            steps += 1;
+        }
+        let (mut w, mut h) = (width, height);
+        let mut input_fbo = source_fbo;
+        let mut input_texture = source;
+        let mut input_size = source_size;
+        let mut slot = if steps % 2 == 1 { 0_usize } else { 1_usize };
+        for _ in 0..steps {
+            let next_w = if w > 1 && max_radius_x * (w as f32) > MAX_TAPS_RADIUS * (width as f32) {
+                (w + 1) / 2
+            } else {
+                w
+            };
+            let next_h = if h > 1 && max_radius_y * (h as f32) > MAX_TAPS_RADIUS * (height as f32) {
+                (h + 1) / 2
+            } else {
+                h
+            };
+            Self::clear_region_border(gl, input_fbo, w, h, input_size);
+            slot = 1 - slot;
+            let destination = self.filter_fbos[slot];
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(input_fbo));
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(destination));
+            gl.disable(glow::SCISSOR_TEST);
+            gl.blit_framebuffer(
+                0,
+                0,
+                w,
+                h,
+                0,
+                0,
+                next_w,
+                next_h,
+                glow::COLOR_BUFFER_BIT,
+                glow::LINEAR,
+            );
+            (w, h) = (next_w, next_h);
+            input_fbo = destination;
+            input_texture = self.filter_textures[slot];
+            input_size = self.filter_size;
+        }
+
+        if (w, h) != (width, height) {
+            let factor_x = w as f32 / width as f32;
+            let factor_y = h as f32 / height as f32;
+            (radii_x, _) = gaussian_box_radii_f32(radius_px_x * factor_x, passes);
+            (radii_y, _) = gaussian_box_radii_f32(radius_px_y * factor_y, passes);
+        }
+        let blur_region = CallbackRegion {
+            width: w,
+            height: h,
+            ..region
+        };
+        let texture = self.box_blur_group_texture(
+            gl,
+            input_texture,
+            input_size,
+            blur_region,
+            &radii_x[..passes],
+            &radii_y[..passes],
+        );
+        if (w, h) != (width, height) {
+            Self::clear_region_border(gl, self.filter_fbos[1], w, h, self.filter_size);
+        }
+        (texture, blur_region)
+    }
+
+    unsafe fn box_blur_group_texture(
+        &mut self,
+        gl: &glow::Context,
+        source: glow::Texture,
+        source_size: (i32, i32),
+        region: CallbackRegion,
+        radii_x: &[f32],
+        radii_y: &[f32],
+    ) -> glow::Texture {
         let mut current = source;
         let mut current_size = source_size;
-        for index in 0..passes {
+        for (&x, &y) in radii_x.iter().zip(radii_y) {
             self.run_filter_pass(
                 gl,
                 current,
@@ -2910,7 +3108,7 @@ impl GlResources {
                 self.filter_fbos[0],
                 region,
                 [1.0, 0.0],
-                radii_x[index],
+                x,
             );
             current = self.filter_textures[0];
             current_size = self.filter_size;
@@ -2921,7 +3119,7 @@ impl GlResources {
                 self.filter_fbos[1],
                 region,
                 [0.0, 1.0],
-                radii_y[index],
+                y,
             );
             current = self.filter_textures[1];
         }
@@ -2940,6 +3138,7 @@ impl GlResources {
             glow::DRAW_FRAMEBUFFER,
             Some(self.filter_fbos[destination_slot]),
         );
+        gl.disable(glow::SCISSOR_TEST);
         gl.blit_framebuffer(
             0,
             0,
@@ -2955,14 +3154,17 @@ impl GlResources {
     }
 
     /// `glow_mask` is always a filter target; `body` is one too or the
-    /// group target, so each is sampled by its own size.
+    /// group target, so each is sampled by its own size and region (which may
+    /// be downsampled for wide blur/glow kernels).
     #[allow(clippy::too_many_arguments)]
     unsafe fn combine_body_and_glow(
         &mut self,
         gl: &glow::Context,
         body: glow::Texture,
         body_size: (i32, i32),
+        body_region: CallbackRegion,
         glow_mask: glow::Texture,
+        glow_region: CallbackRegion,
         destination_fbo: glow::Framebuffer,
         fx: VectorGroupFx,
         region: CallbackRegion,
@@ -2981,13 +3183,13 @@ impl GlResources {
         gl.active_texture(glow::TEXTURE1);
         gl.bind_texture(glow::TEXTURE_2D, Some(glow_mask));
         gl.uniform_1_i32(self.combine_glow_uniform.as_ref(), 1);
-        let body_window = SampleWindow::of(region, body_size);
+        let body_window = SampleWindow::of(body_region, body_size);
         gl.uniform_2_f32(
             self.combine_body_uv_max_uniform.as_ref(),
             body_window.uv_max[0],
             body_window.uv_max[1],
         );
-        let glow_window = SampleWindow::of(region, self.filter_size);
+        let glow_window = SampleWindow::of(glow_region, self.filter_size);
         gl.uniform_2_f32(
             self.combine_glow_uv_max_uniform.as_ref(),
             glow_window.uv_max[0],
@@ -3114,6 +3316,7 @@ impl GlResources {
             return;
         }
         gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(source_framebuffer));
+        gl.disable(glow::SCISSOR_TEST);
         gl.blit_framebuffer(
             0,
             0,
@@ -3198,9 +3401,9 @@ impl GlResources {
                     ..region
                 };
                 if fixed_opaque {
-                    self.paint_opaque_fixed(gl, texture, mode, cached_region, false, opacity);
+                    self.paint_opaque_fixed(gl, texture, mode, cached_region, false, opacity, None);
                 } else {
-                    self.paint(gl, texture, mode, cached_region, false, opacity);
+                    self.paint(gl, texture, mode, cached_region, false, opacity, None);
                 }
                 if let Some(started) = callback_cpu_started {
                     let nanoseconds = started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
@@ -3540,13 +3743,16 @@ impl GlResources {
         let mut source_texture = self.group_texture;
         let mut source_size = self.group_size;
         let mut source_framebuffer = self.group_fbo;
+        let mut source_region = region;
         let has_glow = fx.has_glow();
         let has_blur = fx.has_blur();
 
         let filter_started = std::time::Instant::now();
+        let mut glow_region = region;
         if has_glow {
-            let glow_result = self.blur_group_texture(
+            let (glow_result, blurred_region) = self.blur_group_texture(
                 gl,
+                self.group_fbo,
                 self.group_texture,
                 self.group_size,
                 fx.glow_radius_points,
@@ -3555,14 +3761,25 @@ impl GlResources {
                 pixels_per_point,
             );
             debug_assert_eq!(glow_result, self.filter_textures[1]);
+            glow_region = blurred_region;
             if has_blur {
-                self.copy_filter_result_to_slot(gl, 1, 2, region);
+                self.copy_filter_result_to_slot(gl, 1, 2, glow_region);
+                if (glow_region.width, glow_region.height) != (region.width, region.height) {
+                    Self::clear_region_border(
+                        gl,
+                        self.filter_fbos[2],
+                        glow_region.width,
+                        glow_region.height,
+                        self.filter_size,
+                    );
+                }
             }
         }
 
         if has_blur {
-            source_texture = self.blur_group_texture(
+            let (blurred_texture, blurred_region) = self.blur_group_texture(
                 gl,
+                self.group_fbo,
                 self.group_texture,
                 self.group_size,
                 fx.blur_radius_points,
@@ -3570,8 +3787,10 @@ impl GlResources {
                 region,
                 pixels_per_point,
             );
+            source_texture = blurred_texture;
             source_size = self.filter_size;
             source_framebuffer = self.filter_fbos[1];
+            source_region = blurred_region;
         }
 
         if has_glow {
@@ -3585,7 +3804,9 @@ impl GlResources {
                     gl,
                     source_texture,
                     source_size,
+                    source_region,
                     glow_mask,
+                    glow_region,
                     self.group_fbo,
                     fx,
                     region,
@@ -3593,12 +3814,15 @@ impl GlResources {
                 source_texture = self.group_texture;
                 source_size = self.group_size;
                 source_framebuffer = self.group_fbo;
+                source_region = region;
             } else {
                 self.combine_body_and_glow(
                     gl,
                     self.group_texture,
                     self.group_size,
+                    region,
                     glow_mask,
+                    glow_region,
                     self.filter_fbos[0],
                     fx,
                     region,
@@ -3606,6 +3830,7 @@ impl GlResources {
                 source_texture = self.filter_textures[0];
                 source_size = self.filter_size;
                 source_framebuffer = self.filter_fbos[0];
+                source_region = region;
             }
         }
         let filter_ns = filter_started
@@ -3615,14 +3840,16 @@ impl GlResources {
 
         let composite_started = std::time::Instant::now();
         if let Some(signature) = cache_store_signature {
-            self.store_filtered_group(
-                gl,
-                signature,
-                source_framebuffer,
-                region,
-                read_framebuffer,
-                draw_framebuffer,
-            );
+            if (source_region.width, source_region.height) == (region.width, region.height) {
+                self.store_filtered_group(
+                    gl,
+                    signature,
+                    source_framebuffer,
+                    region,
+                    read_framebuffer,
+                    draw_framebuffer,
+                );
+            }
         }
         gl.bind_framebuffer(glow::READ_FRAMEBUFFER, read_framebuffer);
         gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, draw_framebuffer);
@@ -3630,15 +3857,15 @@ impl GlResources {
         let group_region = CallbackRegion {
             source_uv_min: [0.0, 0.0],
             source_uv_max: [
-                region.width as f32 / source_size.0 as f32,
-                region.height as f32 / source_size.1 as f32,
+                source_region.width as f32 / source_size.0 as f32,
+                source_region.height as f32 / source_size.1 as f32,
             ],
             ..region
         };
         if fixed_opaque {
-            self.paint_opaque_fixed(gl, source_texture, mode, group_region, false, opacity);
+            self.paint_opaque_fixed(gl, source_texture, mode, group_region, false, opacity, None);
         } else {
-            self.paint(gl, source_texture, mode, group_region, false, opacity);
+            self.paint(gl, source_texture, mode, group_region, false, opacity, None);
         }
         if let Some(index) = gpu_timer_query {
             self.gpu_filter_timer.end_sample(gl, index);
@@ -3730,11 +3957,6 @@ impl GlResources {
         gl.active_texture(glow::TEXTURE1);
         gl.bind_texture(glow::TEXTURE_2D, Some(mask));
         gl.uniform_1_i32(self.mask_apply_mask_uniform.as_ref(), 1);
-        gl.uniform_2_f32(
-            self.mask_apply_size_uniform.as_ref(),
-            self.filter_size.0 as f32,
-            self.filter_size.1 as f32,
-        );
         gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
         gl.disable(glow::SCISSOR_TEST);
     }
@@ -3835,6 +4057,7 @@ impl GlResources {
                     filtered_region,
                     false,
                     placement.opacity,
+                    None,
                 );
             } else {
                 self.paint(
@@ -3844,6 +4067,7 @@ impl GlResources {
                     filtered_region,
                     false,
                     placement.opacity,
+                    None,
                 );
             }
         }
@@ -3967,9 +4191,25 @@ impl GlResources {
             ..region
         };
         if fixed_opaque {
-            self.paint_opaque_fixed(gl, self.group_texture, mode, group_region, false, opacity);
+            self.paint_opaque_fixed(
+                gl,
+                self.group_texture,
+                mode,
+                group_region,
+                false,
+                opacity,
+                None,
+            );
         } else {
-            self.paint(gl, self.group_texture, mode, group_region, false, opacity);
+            self.paint(
+                gl,
+                self.group_texture,
+                mode,
+                group_region,
+                false,
+                opacity,
+                None,
+            );
         }
     }
 
@@ -3982,6 +4222,7 @@ impl GlResources {
         region: CallbackRegion,
         source_srgb: bool,
         opacity: f32,
+        mask: Option<glow::Texture>,
     ) {
         debug_assert!(
             mode == blend_mode_tag(BlendMode::Normal)
@@ -3989,6 +4230,10 @@ impl GlResources {
                 || mode == blend_mode_tag(BlendMode::Screen)
         );
         gl.viewport(region.left, region.bottom, region.width, region.height);
+        gl.disable(glow::SCISSOR_TEST);
+        gl.disable(glow::DEPTH_TEST);
+        gl.disable(glow::CULL_FACE);
+        gl.color_mask(true, true, true, true);
         gl.enable(glow::BLEND);
         gl.blend_equation_separate(glow::FUNC_ADD, glow::FUNC_ADD);
         match mode {
@@ -4019,6 +4264,13 @@ impl GlResources {
         gl.uniform_1_i32(self.source_uniform.as_ref(), 0);
         gl.uniform_1_i32(self.passthrough_uniform.as_ref(), 1);
         gl.uniform_1_i32(self.source_srgb_uniform.as_ref(), i32::from(source_srgb));
+        gl.active_texture(glow::TEXTURE2);
+        gl.bind_texture(glow::TEXTURE_2D, mask);
+        gl.uniform_1_i32(self.source_mask_uniform.as_ref(), 2);
+        gl.uniform_1_i32(
+            self.source_mask_enabled_uniform.as_ref(),
+            i32::from(mask.is_some()),
+        );
         gl.uniform_1_f32(
             self.source_opacity_uniform.as_ref(),
             opacity.clamp(0.0, 1.0),
@@ -4033,8 +4285,10 @@ impl GlResources {
             region.source_uv_max[0],
             region.source_uv_max[1],
         );
+        gl.uniform_2_f32(self.backdrop_uv_min_uniform.as_ref(), 0.0, 0.0);
         gl.uniform_2_f32(self.backdrop_uv_max_uniform.as_ref(), 1.0, 1.0);
         gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+        gl.active_texture(glow::TEXTURE0);
     }
     #[allow(clippy::too_many_arguments)]
     unsafe fn paint(
@@ -4045,12 +4299,26 @@ impl GlResources {
         region: CallbackRegion,
         source_srgb: bool,
         opacity: f32,
+        mask: Option<glow::Texture>,
     ) {
         let read_framebuffer = self.target_framebuffer;
         let draw_framebuffer = self.target_framebuffer;
 
-        let backdrop_capacity =
-            grown_target_capacity(self.backdrop_size, (region.width, region.height));
+        // OpenGL ES 3 requires matching source and destination coordinates when
+        // resolving a multisampled framebuffer, so keep the backdrop in screen
+        // coordinates on ES and compact at (0, 0) on desktop GL.
+        let preserve_coords = gl.version().is_embedded;
+        let (dst_left, dst_bottom, needed_size) = if preserve_coords {
+            (
+                region.left,
+                region.bottom,
+                (region.left + region.width, region.bottom + region.height),
+            )
+        } else {
+            (0, 0, (region.width, region.height))
+        };
+
+        let backdrop_capacity = grown_target_capacity(self.backdrop_size, needed_size);
         if self.backdrop_size != backdrop_capacity {
             gl.active_texture(glow::TEXTURE1);
             gl.bind_texture(glow::TEXTURE_2D, Some(self.backdrop_texture));
@@ -4096,6 +4364,15 @@ impl GlResources {
             self.backdrop_size = backdrop_capacity;
         }
 
+        // Disable scissor before blitting into backdrop_fbo: egui_glow leaves
+        // SCISSOR_TEST enabled at the stage clip rect, which would clip writes
+        // to (0, 0, width, height) in backdrop_fbo on cache hits and paint
+        // stale backdrop pixels from other placements!
+        gl.disable(glow::SCISSOR_TEST);
+        gl.disable(glow::DEPTH_TEST);
+        gl.disable(glow::CULL_FACE);
+        gl.color_mask(true, true, true, true);
+
         // Resolve/copy only the placement rectangle. This is the key difference
         // from the old whole-stage fallback and also works with MSAA framebuffers.
         gl.bind_framebuffer(glow::READ_FRAMEBUFFER, read_framebuffer);
@@ -4105,10 +4382,10 @@ impl GlResources {
             region.bottom,
             region.left + region.width,
             region.bottom + region.height,
-            0,
-            0,
-            region.width,
-            region.height,
+            dst_left,
+            dst_bottom,
+            dst_left + region.width,
+            dst_bottom + region.height,
             glow::COLOR_BUFFER_BIT,
             glow::NEAREST,
         );
@@ -4128,12 +4405,24 @@ impl GlResources {
         gl.uniform_1_i32(self.backdrop_uniform.as_ref(), 1);
         gl.uniform_1_i32(self.mode_uniform.as_ref(), mode);
         gl.uniform_2_f32(
+            self.backdrop_uv_min_uniform.as_ref(),
+            dst_left as f32 / self.backdrop_size.0 as f32,
+            dst_bottom as f32 / self.backdrop_size.1 as f32,
+        );
+        gl.uniform_2_f32(
             self.backdrop_uv_max_uniform.as_ref(),
             region.width as f32 / self.backdrop_size.0 as f32,
             region.height as f32 / self.backdrop_size.1 as f32,
         );
         gl.uniform_1_i32(self.passthrough_uniform.as_ref(), 0);
         gl.uniform_1_i32(self.source_srgb_uniform.as_ref(), i32::from(source_srgb));
+        gl.active_texture(glow::TEXTURE2);
+        gl.bind_texture(glow::TEXTURE_2D, mask);
+        gl.uniform_1_i32(self.source_mask_uniform.as_ref(), 2);
+        gl.uniform_1_i32(
+            self.source_mask_enabled_uniform.as_ref(),
+            i32::from(mask.is_some()),
+        );
         gl.uniform_1_f32(
             self.source_opacity_uniform.as_ref(),
             opacity.clamp(0.0, 1.0),
@@ -4149,6 +4438,7 @@ impl GlResources {
             region.source_uv_max[1],
         );
         gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+        gl.active_texture(glow::TEXTURE0);
     }
 }
 
@@ -4177,6 +4467,8 @@ uniform sampler2D u_source;
 uniform sampler2D u_backdrop;
 uniform int u_mode;
 uniform int u_passthrough;
+uniform sampler2D u_source_mask;
+uniform int u_source_mask_enabled;
 uniform int u_source_srgb;
 uniform float u_opacity;
 in vec2 v_source_uv;
@@ -4225,7 +4517,9 @@ vec3 blend_rgb(vec3 back, vec3 src) {
 
 void main() {
     vec4 source = source_straight_gamma();
-    float sa = source.a * clamp(u_opacity, 0.0, 1.0);
+    float mask_alpha = u_source_mask_enabled == 0 ? 1.0
+        : texelFetch(u_source_mask, ivec2(gl_FragCoord.xy), 0).a;
+    float sa = source.a * clamp(u_opacity, 0.0, 1.0) * mask_alpha;
     if (sa <= 0.00001) discard;
     vec3 src = source.rgb;
     vec4 src_premul = vec4(src * sa, sa);
@@ -4604,7 +4898,6 @@ void main() {
     Ok(program)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 unsafe fn create_filter_program(gl: &glow::Context) -> Result<glow::Program, String> {
     const VERTEX: &str = r#"#version 140
 out vec2 v_uv;
@@ -4623,18 +4916,20 @@ uniform sampler2D u_source;
 uniform vec2 u_uv_max;
 uniform vec2 u_texel;
 uniform vec2 u_direction;
-uniform int u_radius;
+uniform float u_radius;
 in vec2 v_uv;
 out vec4 out_color;
 void main() {
     vec2 center = v_uv * u_uv_max;
+    int r = int(floor(u_radius));
+    float frac = u_radius - float(r);
     vec4 sum = vec4(0.0);
-    for (int i = -u_radius; i <= u_radius; i += 2) {
+    for (int i = -r; i <= r; i += 2) {
         vec2 first_uv = center + u_direction * float(i) * u_texel;
         bool first_valid = first_uv.x >= 0.0 && first_uv.y >= 0.0
             && first_uv.x <= u_uv_max.x && first_uv.y <= u_uv_max.y;
         int second_offset = i + 1;
-        if (second_offset <= u_radius) {
+        if (second_offset <= r) {
             vec2 second_uv = center + u_direction * float(second_offset) * u_texel;
             bool second_valid = second_uv.x >= 0.0 && second_uv.y >= 0.0
                 && second_uv.x <= u_uv_max.x && second_uv.y <= u_uv_max.y;
@@ -4651,7 +4946,18 @@ void main() {
             sum += texture(u_source, first_uv);
         }
     }
-    float count = float(u_radius * 2 + 1);
+    if (frac > 0.0001) {
+        float edge = float(r + 1);
+        vec2 neg_uv = center - u_direction * edge * u_texel;
+        vec2 pos_uv = center + u_direction * edge * u_texel;
+        if (neg_uv.x >= 0.0 && neg_uv.y >= 0.0 && neg_uv.x <= u_uv_max.x && neg_uv.y <= u_uv_max.y) {
+            sum += texture(u_source, neg_uv) * frac;
+        }
+        if (pos_uv.x >= 0.0 && pos_uv.y >= 0.0 && pos_uv.x <= u_uv_max.x && pos_uv.y <= u_uv_max.y) {
+            sum += texture(u_source, pos_uv) * frac;
+        }
+    }
+    float count = u_radius * 2.0 + 1.0;
     out_color = sum / count;
 }
 "#;
@@ -4672,19 +4978,17 @@ void main() {
     const FRAGMENT: &str = r#"#version 140
 uniform sampler2D u_source;
 uniform sampler2D u_mask;
-uniform vec2 u_texture_size;
 out vec4 out_color;
 void main() {
-    vec2 uv = gl_FragCoord.xy / u_texture_size;
-    vec4 content = texture(u_source, uv);
-    float mask_alpha = texture(u_mask, uv).a;
+    ivec2 pixel = ivec2(gl_FragCoord.xy);
+    vec4 content = texelFetch(u_source, pixel, 0);
+    float mask_alpha = texelFetch(u_mask, pixel, 0).a;
     out_color = content * mask_alpha;
 }
 "#;
     create_fullscreen_program(gl, VERTEX, FRAGMENT)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 unsafe fn create_filter_combine_program(gl: &glow::Context) -> Result<glow::Program, String> {
     const VERTEX: &str = r#"#version 140
 out vec2 v_uv;
@@ -5144,5 +5448,76 @@ mod tests {
         assert_eq!(blend_mode_tag(BlendMode::Screen), 2);
         assert_eq!(blend_mode_tag(BlendMode::Add), 3);
         assert_eq!(blend_mode_tag(BlendMode::Overlay), 4);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn discrete_fractional_box_radius_matches_exact_variance_and_is_smooth() {
+        fn kernel_variance(radius: f32) -> f32 {
+            let r = radius.floor() as i32;
+            let frac = radius - r as f32;
+            let mut weight_sum = 0.0_f32;
+            let mut second_moment = 0.0_f32;
+            for i in -r..=r {
+                weight_sum += 1.0;
+                second_moment += (i * i) as f32;
+            }
+            if frac > 0.0 {
+                let edge = (r + 1) as f32;
+                weight_sum += 2.0 * frac;
+                second_moment += 2.0 * frac * edge * edge;
+            }
+            second_moment / weight_sum
+        }
+
+        let mut prev_radius = -1.0_f32;
+        for &variance in &[
+            0.01_f32,
+            0.05,
+            0.17,
+            0.5,
+            2.0 / 3.0 - 1e-4,
+            2.0 / 3.0 + 1e-4,
+            1.5,
+            2.0,
+            5.0,
+            25.0,
+            200.0,
+        ] {
+            let radius = discrete_box_radius_for_variance(variance);
+            assert!(
+                radius > prev_radius,
+                "radius must be strictly monotonic with variance: v={variance}, r={radius}, prev={prev_radius}"
+            );
+            prev_radius = radius;
+            let actual = kernel_variance(radius);
+            assert!(
+                (actual - variance).abs() < 1.0e-3 * variance.max(1.0),
+                "variance mismatch for v={variance}: radius={radius}, actual={actual}"
+            );
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn gaussian_box_radii_f32_stays_smooth_at_small_and_large_zoom() {
+        let mut prev = 0.0_f32;
+        for &support_px in &[0.25_f32, 0.5, 1.0, 1.75, 2.5, 5.0, 12.5, 40.0, 600.0] {
+            let (radii, passes) = gaussian_box_radii_f32(support_px, 3);
+            assert_eq!(passes, 3);
+            assert!(
+                radii[0] > prev,
+                "radii must not vanish or plateau at support_px={support_px}: got {}, prev={prev}",
+                radii[0]
+            );
+            prev = radii[0];
+        }
+        // Large zoomed-in kernels must remain unclamped so downsampling preserves their width.
+        let (huge, _) = gaussian_box_radii_f32(1000.0, 1);
+        assert!(
+            huge[0] > 128.0,
+            "expected unclamped radius > 128, got {}",
+            huge[0]
+        );
     }
 }

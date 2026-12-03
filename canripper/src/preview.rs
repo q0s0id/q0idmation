@@ -155,6 +155,25 @@ pub fn node_bytes<'a>(
                             format!("bitmap pixels • {}×{} RGBA", bitmap.width, bitmap.height),
                         )
                     }
+                    Some(Asset::Raster(raster)) => {
+                        if let Some(rect) = raster.exact_bounds() {
+                            return (
+                                Cow::Owned(raster.compose_straight(rect)),
+                                0,
+                                format!(
+                                    "raster pixels • {}×{} RGBA ({} tiles)",
+                                    rect.width(),
+                                    rect.height(),
+                                    raster.tiles.len()
+                                ),
+                            );
+                        }
+                    }
+                    Some(Asset::Model(model)) => {
+                        if let Ok(bytes) = q0s_format::three::wire::model_to_bytes(&model.data) {
+                            return (Cow::Owned(bytes), 0, "q0model".to_string());
+                        }
+                    }
                     Some(Asset::Q0v(media)) => {
                         return (Cow::Owned(media.bytes.to_vec()), 0, "q0v media".to_string())
                     }
@@ -336,6 +355,22 @@ fn preview_project_asset(
         .find(|asset| asset.id() == asset_id)
         .ok_or_else(|| format!("asset {asset_id} is missing"))?;
     match asset {
+        Asset::Raster(raster) => match raster.exact_bounds() {
+            Some(rect) => Ok(PreviewContent::Image {
+                width: rect.width() as usize,
+                height: rect.height() as usize,
+                rgba: raster.compose_straight(rect),
+                caption: format!(
+                    "raster drawing #{asset_id} • {}×{}",
+                    rect.width(),
+                    rect.height()
+                ),
+            }),
+            None => Ok(PreviewContent::Text {
+                text: format!("raster drawing #{asset_id}\nempty"),
+                caption: "raster drawing".to_string(),
+            }),
+        },
         Asset::Bitmap(bitmap) => Ok(PreviewContent::Image {
             width: usize::from(bitmap.width),
             height: usize::from(bitmap.height),

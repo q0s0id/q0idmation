@@ -80,6 +80,12 @@ const MAX_PACKED_BODY: usize = 1 << 30;
 /// Serialise a `ProjectV2` as the current vector `.q0s` bytes: the `.q1s`
 /// body with packed paths, deflated behind a q0s header.
 pub fn write_q0s_v2(project: &ProjectV2) -> Result<Vec<u8>, Error> {
+    write_q0s_v2_with_level(project, 8)
+}
+
+/// Same as [`write_q0s_v2`] with an explicit deflate compression level (`0`
+/// writes valid stored deflate blocks at memcpy speed for disposable previews).
+pub fn write_q0s_v2_with_level(project: &ProjectV2, level: u8) -> Result<Vec<u8>, Error> {
     let body = v2::write_with(project, true)?;
     if body.len() < 6 {
         return Err(Error::Validation("v2 writer returned a short buffer"));
@@ -89,7 +95,7 @@ pub fn write_q0s_v2(project: &ProjectV2) -> Result<Vec<u8>, Error> {
     if raw.len() > MAX_PACKED_BODY {
         return Err(Error::Overflow("q0s body exceeds 1 GiB"));
     }
-    let packed = miniz_oxide::deflate::compress_to_vec(raw, 8);
+    let packed = miniz_oxide::deflate::compress_to_vec(raw, level.min(10));
     let mut out = Vec::with_capacity(12 + packed.len());
     out.extend_from_slice(&Q0S_V2_MAGIC);
     out.extend_from_slice(&Q0S_VERSION_PACKED.to_le_bytes());
@@ -763,6 +769,15 @@ mod tests {
                 offset_y: 3.0,
                 strength: 0.75,
             }),
+            outline: Some(v2::Outline2d {
+                width: 2.5,
+                color: v2::Rgba {
+                    r: 11,
+                    g: 22,
+                    b: 33,
+                    a: 240,
+                },
+            }),
             audio_gain: 1.0,
             audio_muted: false,
             q0rg_playback: Default::default(),
@@ -1173,6 +1188,8 @@ mod tests {
                 hidden: false,
                 locked: false,
                 mask_preview: false,
+                raster: false,
+                fx: Default::default(),
             },
         );
         project.layer_metadata.insert(
@@ -1185,6 +1202,8 @@ mod tests {
                 hidden: false,
                 locked: false,
                 mask_preview: false,
+                raster: false,
+                fx: Default::default(),
             },
         );
 
@@ -1630,5 +1649,17 @@ mod tests {
         assert!(is_q0s_v2(&bytes));
         assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), Q0S_VERSION_PACKED);
         assert_eq!(parse_q0s_v2(&bytes).unwrap(), with_scene_table(&project));
+    }
+
+    #[test]
+    fn fast_preview_level_zero_q0s_roundtrips_through_parse_q0s_v2() {
+        let project = small_project();
+        let bytes = write_q0s_v2_with_level(&project, 0).expect("write level-0 q0s");
+        assert!(is_q0s_v2(&bytes));
+        assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), Q0S_VERSION_PACKED);
+        assert_eq!(
+            parse_q0s_v2(&bytes).expect("parse level-0 q0s"),
+            with_scene_table(&project)
+        );
     }
 }
