@@ -1074,7 +1074,7 @@ fn export_q0v(
     result
 }
 
-#[cfg(any(windows, target_os = "android"))]
+#[cfg(any(windows, unix))]
 fn mp4_render_workers(options: &ExportOptions, total: u32) -> usize {
     let pixels = u64::from(h264_encoded_dimension(options.width))
         * u64::from(h264_encoded_dimension(options.height));
@@ -1096,7 +1096,7 @@ fn mp4_render_workers(options: &ExportOptions, total: u32) -> usize {
 /// Each worker can prepare the frame after its queued result while the
 /// encoder waits for an earlier frame. A slow frame cannot cause an unbounded
 /// backlog, and dropping all receivers releases workers on cancellation or error.
-#[cfg(any(windows, target_os = "android", test))]
+#[cfg(any(windows, unix, test))]
 fn ordered_render_frames<T: Send>(
     range: RangeInclusive<u16>,
     workers: usize,
