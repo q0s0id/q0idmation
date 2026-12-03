@@ -19,7 +19,7 @@ lyon_tessellation = "1"
 q0s-format = { path = "../q0s-format" }
 q0video = { path = "../q0video" }
 q0theme = { path = "../q0theme" }
-rfd = "0.14"
+rfd = { version = "0.14", default-features = false, features = ["gtk3", "common-controls-v6"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 dirs = "5"
