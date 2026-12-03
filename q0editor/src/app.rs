@@ -16640,13 +16640,17 @@ mod tests {
             &Context::default(),
             Action::CreateProject(NewProjectSpec::default()),
         );
-        app.state.file_path = Some(PathBuf::from(r"F:\projects\APPROVED.q1s"));
+        app.state.file_path = Some(PathBuf::from("projects").join("APPROVED.q1s"));
 
         app.handle(
             &Context::default(),
             Action::CreateProject(NewProjectSpec::default()),
         );
-        app.state.file_path = Some(PathBuf::from(r"F:\projects\advanced smoke\smoke-lag.q1s"));
+        app.state.file_path = Some(
+            PathBuf::from("projects")
+                .join("advanced smoke")
+                .join("smoke-lag.q1s"),
+        );
 
         let summaries = app.document_tab_summaries();
         let titles = summaries
@@ -16666,7 +16670,7 @@ mod tests {
                 ..NewProjectSpec::default()
             }),
         );
-        app.state.file_path = Some(PathBuf::from(r"F:\projects\All libraries.q1s"));
+        app.state.file_path = Some(PathBuf::from("projects").join("All libraries.q1s"));
 
         app.handle(
             &Context::default(),

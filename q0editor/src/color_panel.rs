@@ -667,6 +667,7 @@ fn own_drawings(project: &mut ProjectV2, objects: &[(PlacementRef, u16)]) -> Vec
         let copy_id = crate::tools::next_asset_id_pub(project);
         copy.asset_id = copy_id;
         project.assets.push(Asset::Vector(copy));
+        #[cfg(feature = "appearance-mask-eraser")]
         crate::appearance::clone_asset_appearance(project, asset_id, copy_id);
         for reference in references {
             if let Some(placement) = placement_mut(project, reference) {

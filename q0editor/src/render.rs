@@ -17,8 +17,8 @@ use egui::{
     TextureId, TextureOptions,
 };
 #[cfg(feature = "appearance-mask-eraser")]
-use geo::{BooleanOps, MultiPolygon, Point, Polygon};
-use geo::{Buffer, Coord, LineString};
+use geo::{BooleanOps, MultiPolygon};
+use geo::{Buffer, Coord, LineString, Point, Polygon};
 use lyon_path::math::point as lyon_point;
 use lyon_tessellation::geometry_builder::{BuffersBuilder, Positions, VertexBuffers};
 use lyon_tessellation::{
@@ -770,7 +770,6 @@ fn cache_interactive_body_paths(paths: &[VPath]) -> Vec<CachedInteractivePath> {
         .collect()
 }
 
-#[cfg(feature = "appearance-mask-eraser")]
 fn geo_segment_distance_sq(point: Point<f64>, start: Coord<f64>, end: Coord<f64>) -> f64 {
     let dx = end.x - start.x;
     let dy = end.y - start.y;
@@ -788,7 +787,6 @@ fn geo_segment_distance_sq(point: Point<f64>, start: Coord<f64>, end: Coord<f64>
     px * px + py * py
 }
 
-#[cfg(feature = "appearance-mask-eraser")]
 pub(crate) fn polygon_boundary_near_point(
     polygon: &Polygon<f64>,
     point: Vec2,
