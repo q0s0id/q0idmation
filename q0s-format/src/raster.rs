@@ -4003,7 +4003,7 @@ fn rasterize_vector_appearance_local_impl(
     })
 }
 
-fn rasterize_vector_body_local(
+pub fn rasterize_vector_body_local(
     vector: &VectorAsset,
     appearance: &VectorAppearance,
     pixels_per_unit: f32,

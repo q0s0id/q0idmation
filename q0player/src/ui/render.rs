@@ -185,8 +185,9 @@ pub struct TextureCache {
     /// Immutable meshes in artwork coordinates, shared across frames.
     solid_vectors: HashMap<u16, CachedSolidVector>,
     gradient_vectors: HashMap<u16, Option<CachedGradient>>,
-    /// Cached vector appearances with erase/clip masks or non-GPU materials.
-    appearance_textures: HashMap<(u16, u16), CachedAppearanceTexture>,
+    /// Cached vector appearances with erase/clip masks or non-GPU halo materials.
+    /// Keyed by `(asset_id, quantized_ppu, is_halo)`.
+    appearance_textures: HashMap<(u16, u16, bool), CachedAppearanceTexture>,
     /// One reusable GPU texture per active q0v clip (`glTexSubImage2D`).
     by_q0v_clip: HashMap<usize, ActiveVideoTexture>,
     masked_q0rg_frames: HashMap<(u16, u16, u32, u32), TextureHandle>,
@@ -889,12 +890,14 @@ fn affine_bits(affine: Affine) -> [u32; 6] {
 
 /// Whether a vector can be drawn from its cached meshes: plain colour or
 /// gradient fills, without materials or erasing.
+/// Note: `material_source` is only consulted by non-`Solid` materials (such as
+/// `SoftHalo`); a `Solid` vector with a frozen `material_source` (e.g. after
+/// symbol conversion) still renders purely through its own paths and gradient.
 fn solid_appearance(appearance: Option<&VectorAppearance>) -> bool {
     appearance.is_none_or(|appearance| {
         matches!(appearance.material, q0s_format::v2::VectorMaterial::Solid)
             && appearance.erase_mask.is_empty()
             && appearance.clip_mask.is_empty()
-            && appearance.material_source.is_empty()
     })
 }
 
@@ -3365,6 +3368,7 @@ fn paint_asset(
                 }
                 return;
             }
+            let mut body_drawn = false;
             if let Some(appearance) = appearance {
                 if let q0s_format::v2::VectorMaterial::SoftHalo { radius, opacity } =
                     appearance.material
@@ -3410,25 +3414,89 @@ fn paint_asset(
                             }
                         }
                     }
+                    // Fallback halo tile lives in field space (matching raster.rs).
+                    if v.fill.is_some() {
+                        let field_transform =
+                            Affine::compose(transform, appearance.field_transform);
+                        let desired_ppu = (field_transform.uniform_scale().abs()
+                            * view.scale.abs()
+                            * ctx.pixels_per_point())
+                        .clamp(0.5, 8.0);
+                        let quantized = (desired_ppu * 2.0).ceil().clamp(1.0, 16.0) as u16;
+                        let key = (v.asset_id, quantized, true);
+                        if !cache.appearance_textures.contains_key(&key) {
+                            if cache.appearance_textures.len() >= 128 {
+                                cache.appearance_textures.clear();
+                            }
+                            if let Some(tile) = q0s_format::raster::rasterize_vector_halo_local(
+                                v,
+                                appearance,
+                                f32::from(quantized) * 0.5,
+                            ) {
+                                let image = ColorImage::from_rgba_unmultiplied(
+                                    [tile.width as usize, tile.height as usize],
+                                    &tile.rgba,
+                                );
+                                let texture = ctx.load_texture(
+                                    format!("q0player_halo_{}_{}", v.asset_id, quantized),
+                                    image,
+                                    TextureOptions::LINEAR,
+                                );
+                                cache.appearance_textures.insert(
+                                    key,
+                                    CachedAppearanceTexture {
+                                        texture,
+                                        local_min: tile.local_min,
+                                        local_size: Vec2::new(
+                                            tile.width as f32 / tile.pixels_per_unit,
+                                            tile.height as f32 / tile.pixels_per_unit,
+                                        ),
+                                    },
+                                );
+                            }
+                        }
+                        if let Some(cached) = cache.appearance_textures.get(&key) {
+                            batch.flush(painter);
+                            let local_min = cached.local_min;
+                            let local_max = Vec2::new(
+                                local_min.x + cached.local_size.x,
+                                local_min.y + cached.local_size.y,
+                            );
+                            let mut mesh = Mesh::with_texture(cached.texture.id());
+                            for (corner, uv) in [
+                                (local_min, pos2(0.0, 0.0)),
+                                (Vec2::new(local_max.x, local_min.y), pos2(1.0, 0.0)),
+                                (local_max, pos2(1.0, 1.0)),
+                                (Vec2::new(local_min.x, local_max.y), pos2(0.0, 1.0)),
+                            ] {
+                                mesh.vertices.push(Vertex {
+                                    pos: stage_to_screen(field_transform.apply(corner), view),
+                                    uv,
+                                    color: Color32::WHITE,
+                                });
+                            }
+                            mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+                            q0glblend::paint_mesh_color(painter, mesh, color_transform);
+                        }
+                    }
                 }
                 if v.fill.is_some()
-                    && (!appearance.erase_mask.is_empty()
-                        || !appearance.clip_mask.is_empty()
-                        || !appearance.material_source.is_empty()
-                        || !matches!(appearance.material, q0s_format::v2::VectorMaterial::Solid))
+                    && (!appearance.erase_mask.is_empty() || !appearance.clip_mask.is_empty())
                 {
-                    let field_transform = Affine::compose(transform, appearance.field_transform);
-                    let desired_ppu = (field_transform.uniform_scale().abs()
+                    // Masked/clipped body lives in vector local space (`transform`),
+                    // while `rasterize_vector_body_local` maps clip/erase/gradient
+                    // from field space via `appearance.field_transform`.
+                    let desired_ppu = (transform.uniform_scale().abs()
                         * view.scale.abs()
                         * ctx.pixels_per_point())
                     .clamp(0.5, 8.0);
                     let quantized = (desired_ppu * 2.0).ceil().clamp(1.0, 16.0) as u16;
-                    let key = (v.asset_id, quantized);
+                    let key = (v.asset_id, quantized, false);
                     if !cache.appearance_textures.contains_key(&key) {
                         if cache.appearance_textures.len() >= 128 {
                             cache.appearance_textures.clear();
                         }
-                        if let Some(tile) = q0s_format::raster::rasterize_vector_appearance_local(
+                        if let Some(tile) = q0s_format::raster::rasterize_vector_body_local(
                             v,
                             appearance,
                             f32::from(quantized) * 0.5,
@@ -3438,7 +3506,7 @@ fn paint_asset(
                                 &tile.rgba,
                             );
                             let texture = ctx.load_texture(
-                                format!("q0player_appearance_{}_{}", v.asset_id, quantized),
+                                format!("q0player_body_{}_{}", v.asset_id, quantized),
                                 image,
                                 TextureOptions::LINEAR,
                             );
@@ -3470,14 +3538,14 @@ fn paint_asset(
                             (Vec2::new(local_min.x, local_max.y), pos2(0.0, 1.0)),
                         ] {
                             mesh.vertices.push(Vertex {
-                                pos: stage_to_screen(field_transform.apply(corner), view),
+                                pos: stage_to_screen(transform.apply(corner), view),
                                 uv,
                                 color: Color32::WHITE,
                             });
                         }
                         mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
                         q0glblend::paint_mesh_color(painter, mesh, color_transform);
-                        return;
+                        body_drawn = true;
                     }
                 }
             }
@@ -3486,45 +3554,47 @@ fn paint_asset(
             // each PathShape independently destroys those holes. egui 0.27 also
             // assumes PathShape fills are convex, which produces the old giant
             // diagonal "lasso" fans for concave brush graphics.
-            if let Some(primitive) =
-                gradient_primitive(v, appearance, transform, view, cache, color_transform)
-            {
-                paint_primitive(painter, batch, primitive);
-                batch.flush(painter);
-            } else {
-                batch.flush(painter);
-                let contours = |map_point: &dyn Fn(Vec2) -> Pos2| -> Vec<Vec<Pos2>> {
-                    v.paths
-                        .iter()
-                        .filter(|path| path.closed)
-                        .map(|path| {
-                            flatten_path(path, BEZIER_SAMPLES)
-                                .into_iter()
-                                .map(map_point)
-                                .collect()
-                        })
-                        .collect()
-                };
-                if let Some(appearance) =
-                    appearance.filter(|appearance| appearance.fill_gradient.is_some())
+            if !body_drawn {
+                if let Some(primitive) =
+                    gradient_primitive(v, appearance, transform, view, cache, color_transform)
                 {
-                    paint_complex_gradient_color(
-                        painter,
-                        &contours(&|point| pos2(point.x, point.y)),
-                        appearance.fill_gradient.as_ref().unwrap(),
-                        appearance.field_transform,
-                        transform,
-                        view,
-                        color_transform,
-                    );
-                } else if let Some(fill) = v.fill {
-                    let color = color_transform.apply(rgba_to_color32(fill));
-                    if color != Color32::TRANSPARENT {
-                        paint_complex_fill(
+                    paint_primitive(painter, batch, primitive);
+                    batch.flush(painter);
+                } else {
+                    batch.flush(painter);
+                    let contours = |map_point: &dyn Fn(Vec2) -> Pos2| -> Vec<Vec<Pos2>> {
+                        v.paths
+                            .iter()
+                            .filter(|path| path.closed)
+                            .map(|path| {
+                                flatten_path(path, BEZIER_SAMPLES)
+                                    .into_iter()
+                                    .map(map_point)
+                                    .collect()
+                            })
+                            .collect()
+                    };
+                    if let Some(appearance) =
+                        appearance.filter(|appearance| appearance.fill_gradient.is_some())
+                    {
+                        paint_complex_gradient_color(
                             painter,
-                            &contours(&|point| stage_to_screen(transform.apply(point), view)),
-                            color,
+                            &contours(&|point| pos2(point.x, point.y)),
+                            appearance.fill_gradient.as_ref().unwrap(),
+                            appearance.field_transform,
+                            transform,
+                            view,
+                            color_transform,
                         );
+                    } else if let Some(fill) = v.fill {
+                        let color = color_transform.apply(rgba_to_color32(fill));
+                        if color != Color32::TRANSPARENT {
+                            paint_complex_fill(
+                                painter,
+                                &contours(&|point| stage_to_screen(transform.apply(point), view)),
+                                color,
+                            );
+                        }
                     }
                 }
             }
@@ -5116,16 +5186,235 @@ mod tests {
             },
         );
         // Asset 1 (SoftHalo) stays on GPU callback, never entering CPU appearance cache.
-        assert!(cache.appearance_textures.keys().all(|(id, _)| *id != 1));
+        assert!(cache.appearance_textures.keys().all(|(id, _, _)| *id != 1));
         assert!(output
             .shapes
             .iter()
             .any(|shape| matches!(shape.shape, Shape::Callback(_))));
         // Asset 2 (erase_mask) caches and renders its masked appearance texture.
-        assert!(cache.appearance_textures.keys().any(|(id, _)| *id == 2));
+        assert!(cache
+            .appearance_textures
+            .keys()
+            .any(|(id, _, halo)| *id == 2 && !halo));
         assert!(output
             .shapes
             .iter()
             .any(|shape| matches!(shape.shape, Shape::Mesh(_))));
+    }
+
+    #[test]
+    fn solid_gradient_with_material_source_and_clipped_field_transform_both_render() {
+        use q0s_format::v2::{
+            Anchor, Asset, GradientFill, GradientKind, GradientStop, Layer, Path as VPath,
+            Placement, ProjectMeta, ProjectV2, Q0rg, Rgba, Target, Transform2D, Tween,
+            VectorAppearance, VectorAsset, VectorMaterial,
+        };
+        let corner = |x: f32, y: f32| Anchor {
+            point: Vec2::new(x, y),
+            in_handle: None,
+            out_handle: None,
+        };
+        let rect_path = |x0: f32, y0: f32, x1: f32, y1: f32| VPath {
+            anchors: vec![
+                corner(x0, y0),
+                corner(x1, y0),
+                corner(x1, y1),
+                corner(x0, y1),
+            ],
+            closed: true,
+        };
+        let field = Affine {
+            a11: 0.5,
+            a12: 0.0,
+            a21: 0.0,
+            a22: 0.5,
+            tx: -100.0,
+            ty: -150.0,
+        };
+        // Field-space box [200..260, 300..360] maps via `field` to local [0..30, 0..30].
+        let field_box = rect_path(200.0, 300.0, 260.0, 360.0);
+        let local_box = rect_path(0.0, 0.0, 30.0, 30.0);
+        let grad_app = VectorAppearance {
+            material: VectorMaterial::Solid,
+            fill_gradient: Some(GradientFill {
+                kind: GradientKind::Radial,
+                stops: vec![
+                    GradientStop {
+                        position: 0.0,
+                        color: Rgba {
+                            r: 72,
+                            g: 255,
+                            b: 0,
+                            a: 255,
+                        },
+                    },
+                    GradientStop {
+                        position: 1.0,
+                        color: Rgba {
+                            r: 13,
+                            g: 125,
+                            b: 0,
+                            a: 255,
+                        },
+                    },
+                ],
+                transform: Affine {
+                    a11: 30.0,
+                    a12: 0.0,
+                    a21: 0.0,
+                    a22: 30.0,
+                    tx: 230.0,
+                    ty: 330.0,
+                },
+            }),
+            field_transform: field,
+            erase_mask: Vec::new(),
+            clip_mask: Vec::new(),
+            material_source: vec![field_box.clone()],
+        };
+        assert!(
+            solid_appearance(Some(&grad_app)),
+            "Solid gradient with frozen material_source must stay on the GPU gradient path"
+        );
+
+        let clip_app = VectorAppearance {
+            material: VectorMaterial::Solid,
+            fill_gradient: None,
+            field_transform: field,
+            erase_mask: Vec::new(),
+            clip_mask: vec![field_box.clone()],
+            material_source: vec![field_box],
+        };
+        let clipped_vec = VectorAsset {
+            asset_id: 2,
+            paths: vec![local_box.clone()],
+            fill: Some(Rgba {
+                r: 72,
+                g: 255,
+                b: 0,
+                a: 255,
+            }),
+            stroke: None,
+        };
+        let body = q0s_format::raster::rasterize_vector_body_local(&clipped_vec, &clip_app, 2.0)
+            .expect("clipped body tile");
+        assert!(
+            body.rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 200),
+            "clipped body with field_transform must not rasterize empty"
+        );
+        assert!(
+            body.local_min.x < 10.0 && body.local_min.y < 10.0,
+            "body tile must stay in local vector coordinates, got {:?}",
+            body.local_min
+        );
+
+        let mut project = ProjectV2 {
+            meta: ProjectMeta {
+                name: "grad-clip-test".into(),
+                stage_width: 100,
+                stage_height: 100,
+                fps: 24,
+                background_color: Rgba {
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                    a: 255,
+                },
+                entry_q0rg_id: 1,
+            },
+            assets: vec![
+                Asset::Vector(VectorAsset {
+                    asset_id: 1,
+                    paths: vec![local_box],
+                    fill: Some(Rgba {
+                        r: 255,
+                        g: 0,
+                        b: 0,
+                        a: 255,
+                    }),
+                    stroke: None,
+                }),
+                Asset::Vector(clipped_vec),
+            ],
+            asset_names: Default::default(),
+            asset_appearances: Default::default(),
+            layer_metadata: Default::default(),
+            audio_clips: Vec::new(),
+            runtime: Default::default(),
+            q0rgs: vec![Q0rg {
+                q0rg_id: 1,
+                name: "Scene 1".to_string(),
+                frame_count: 1,
+                script: String::new(),
+                layers: vec![Layer {
+                    layer_id: 1,
+                    timeline_frame_count: None,
+                    name: "L".to_string(),
+                    explicit_keyframes: vec![0],
+                    placements: vec![
+                        Placement {
+                            instance_id: 1,
+                            pivot: None,
+                            frame: 0,
+                            target: Target::Asset(1),
+                            transform: Transform2D {
+                                tx: 10.0,
+                                ty: 10.0,
+                                ..Transform2D::IDENTITY
+                            },
+                            tween: Tween::None,
+                            fx: PlacementFx::default(),
+                        },
+                        Placement {
+                            instance_id: 2,
+                            pivot: None,
+                            frame: 0,
+                            target: Target::Asset(2),
+                            transform: Transform2D {
+                                tx: 50.0,
+                                ty: 10.0,
+                                ..Transform2D::IDENTITY
+                            },
+                            tween: Tween::None,
+                            fx: PlacementFx::default(),
+                        },
+                    ],
+                }],
+            }],
+        };
+        project.asset_appearances.insert(1, grad_app);
+        project.asset_appearances.insert(2, clip_app);
+
+        let context = Context::default();
+        let target = Rect::from_min_size(Pos2::ZERO, egui::vec2(100.0, 100.0));
+        let mut cache = TextureCache::default();
+        let output = context.run(
+            egui::RawInput {
+                screen_rect: Some(target),
+                ..Default::default()
+            },
+            |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                paint_v2_frame(&painter, ctx, &project, 1, 0, target, &mut cache, false);
+            },
+        );
+        // Asset 1 stays on GPU gradient cache (never CPU-rasterized).
+        assert!(cache.appearance_textures.keys().all(|(id, _, _)| *id != 1));
+        assert!(cache.gradient_vectors.contains_key(&1));
+        // Asset 2 uses local-space body texture at placement (50, 10), not shifted by field_transform.
+        let body_mesh = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default() => Some(mesh),
+                _ => None,
+            })
+            .expect("clipped body mesh");
+        let bounds = body_mesh.calc_bounds();
+        assert!(
+            bounds.min.x >= 40.0 && bounds.max.x <= 90.0 && bounds.min.y >= 0.0,
+            "clipped body quad should land at placement (50,10), got {:?}",
+            bounds
+        );
     }
 }
