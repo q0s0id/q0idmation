@@ -2603,7 +2603,6 @@ pub(crate) fn capture_clipboard(app: &mut EditorApp) -> ClipboardPayload {
                 {
                     raw_vectors.push(RawVectorClipboard {
                         vector: vector.clone(),
-                        #[cfg(feature = "appearance-mask-eraser")]
                         appearance: app.state.project.asset_appearances.get(&asset_id).cloned(),
                     });
                     continue;
