@@ -538,7 +538,7 @@ mod tests {
             let mut writer = q0video::q0v::Q0vWriter::new(&mut cursor, spec).expect("writer");
             for i in 0..4u8 {
                 let mut rgba = vec![0u8; 16 * 16 * 4];
-                for px in rgba.chunks_exact_mut(4) {
+                for px in rgba.as_chunks_mut::<4>().0 {
                     px[0] = 40 + i * 50;
                     px[1] = 20;
                     px[2] = 10;

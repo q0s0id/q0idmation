@@ -192,11 +192,12 @@ impl VectorMeshBatch {
         stroke_scale_compensation: f32,
         color_transform: q0glblend::ColorTransform,
     ) -> bool {
-        let fill = vector.fill.filter(|_| tint.a() > 0).and_then(|color| {
-            textures
-                .vector_group_fill(vector)
-                .map(|cached| (color, cached))
-        });
+        let fill_color = vector.fill.filter(|_| tint.a() > 0);
+        let fill = if fill_color.is_some() {
+            fill_color.zip(textures.vector_group_fill(vector))
+        } else {
+            None
+        };
         let Some(stroke) =
             self.stroke_part(textures, vector, transform, view, stroke_scale_compensation)
         else {
@@ -19508,7 +19509,7 @@ mod tests {
             }
             inside
         };
-        for tri in mesh.indices.chunks_exact(3) {
+        for tri in mesh.indices.as_chunks::<3>().0 {
             let a = mesh.vertices[tri[0] as usize].pos;
             let b = mesh.vertices[tri[1] as usize].pos;
             let c = mesh.vertices[tri[2] as usize].pos;

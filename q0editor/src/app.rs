@@ -22572,9 +22572,11 @@ mod tests {
 
     #[test]
     fn break_apart_and_selection_validation_handle_dense_particle_multi_selection() {
-        let mut app = EditorApp::default();
-        app.project_active = true;
-        app.show_home = false;
+        let mut app = EditorApp {
+            project_active: true,
+            show_home: false,
+            ..Default::default()
+        };
         let stage_id = app.state.project.meta.entry_q0rg_id;
         let layer_id = app.state.project.q0rgs[0].layers[0].layer_id;
         app.state.project.q0rgs[0].frame_count = 300;
@@ -22590,8 +22592,10 @@ mod tests {
             stroke: None,
             paths: vec![test_square(0.0, 10.0)],
         }));
-        let mut fx = q0s_format::v2::PlacementFx::default();
-        fx.opacity = 0.5;
+        let fx = q0s_format::v2::PlacementFx {
+            opacity: 0.5,
+            ..Default::default()
+        };
         let mut selected = Vec::new();
         let mut next_instance = 1u32;
         for frame in 0..300u16 {

@@ -3060,7 +3060,7 @@ impl Decompiler<'_, '_> {
                     let method = Self::pop(stack)?.text.ok_or(())?;
                     let object = Self::pop(stack)?;
                     let argc = Self::pop(stack)?.number.ok_or(())?;
-                    if !argc.is_finite() || argc < 0.0 || argc > 16.0 || argc.fract() != 0.0 {
+                    if !argc.is_finite() || !(0.0..=16.0).contains(&argc) || argc.fract() != 0.0 {
                         return Err(());
                     }
                     let mut args = Vec::with_capacity(argc as usize);
@@ -3076,7 +3076,7 @@ impl Decompiler<'_, '_> {
                 Action::CallFunction => {
                     let func = Self::pop(stack)?.text.ok_or(())?;
                     let argc = Self::pop(stack)?.number.ok_or(())?;
-                    if !argc.is_finite() || argc < 0.0 || argc > 16.0 || argc.fract() != 0.0 {
+                    if !argc.is_finite() || !(0.0..=16.0).contains(&argc) || argc.fract() != 0.0 {
                         return Err(());
                     }
                     let mut args = Vec::with_capacity(argc as usize);
