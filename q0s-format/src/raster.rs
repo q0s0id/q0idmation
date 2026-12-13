@@ -5136,33 +5136,7 @@ fn gaussian_blur_alpha_xy(
     if source.is_empty() || (support_radius_x <= 0.5 && support_radius_y <= 0.5) {
         return source.to_vec();
     }
-    // For large smooth blurs (e.g. glow radius 54..256 at 2x-4x export scale),
-    // the Gaussian kernel has virtually zero energy above the downsampled
-    // Nyquist frequency. Running the 3-pass box blur at 1/2 or 1/4 resolution
-    // and bilinearly upsampling is visually indistinguishable (< 1/255 diff)
-    // and 10x-16x faster.
-    let min_radius = support_radius_x.min(support_radius_y);
-    let downsample = if min_radius >= 48.0 && width >= 128 && height >= 128 {
-        4_u32
-    } else if min_radius >= 16.0 && width >= 64 && height >= 64 {
-        2_u32
-    } else {
-        1_u32
-    };
-    if downsample > 1 {
-        let sw = width.div_ceil(downsample);
-        let sh = height.div_ceil(downsample);
-        let down = downsample_alpha_box(source, width, height, sw, sh, downsample);
-        let blurred_down = gaussian_blur_alpha_xy_direct(
-            &down,
-            sw,
-            sh,
-            support_radius_x / downsample as f32,
-            support_radius_y / downsample as f32,
-            quality,
-        );
-        return upsample_alpha_bilinear(&blurred_down, sw, sh, width, height, downsample);
-    }
+    // Blur on the full-resolution grid so tile origins cannot change pixels.
     gaussian_blur_alpha_xy_direct(
         source,
         width,
@@ -5171,79 +5145,6 @@ fn gaussian_blur_alpha_xy(
         support_radius_y,
         quality,
     )
-}
-
-fn downsample_alpha_box(source: &[u8], w: u32, h: u32, sw: u32, sh: u32, factor: u32) -> Vec<u8> {
-    let w_usize = w as usize;
-    let h_usize = h as usize;
-    let sw_usize = sw as usize;
-    let sh_usize = sh as usize;
-    let f = factor as usize;
-    let mut out = vec![0u8; sw_usize * sh_usize];
-    for dy in 0..sh_usize {
-        let y0 = dy * f;
-        let y1 = (y0 + f).min(h_usize);
-        let rows = (y1 - y0) as u32;
-        for dx in 0..sw_usize {
-            let x0 = dx * f;
-            let x1 = (x0 + f).min(w_usize);
-            let cols = (x1 - x0) as u32;
-            let mut sum = 0u32;
-            for y in y0..y1 {
-                let row = y * w_usize;
-                for x in x0..x1 {
-                    sum += u32::from(source[row + x]);
-                }
-            }
-            let count = rows * cols;
-            out[dy * sw_usize + dx] = ((sum + count / 2) / count) as u8;
-        }
-    }
-    out
-}
-
-fn upsample_alpha_bilinear(
-    source: &[u8],
-    sw: u32,
-    sh: u32,
-    w: u32,
-    h: u32,
-    factor: u32,
-) -> Vec<u8> {
-    let w_usize = w as usize;
-    let h_usize = h as usize;
-    let sw_usize = sw as usize;
-    let sh_usize = sh as usize;
-    let inv_f = 1.0 / factor as f32;
-    let max_sx = (sw_usize - 1) as f32;
-    let max_sy = (sh_usize - 1) as f32;
-
-    // Precompute horizontal interpolation indices & weights once.
-    let mut x_lut: Vec<(usize, usize, f32)> = Vec::with_capacity(w_usize);
-    for x in 0..w_usize {
-        let sx = ((x as f32 + 0.5) * inv_f - 0.5).clamp(0.0, max_sx);
-        let x0 = sx.floor() as usize;
-        let x1 = (x0 + 1).min(sw_usize - 1);
-        x_lut.push((x0, x1, sx - x0 as f32));
-    }
-
-    let mut out = vec![0u8; w_usize * h_usize];
-    for y in 0..h_usize {
-        let sy = ((y as f32 + 0.5) * inv_f - 0.5).clamp(0.0, max_sy);
-        let y0 = sy.floor() as usize;
-        let y1 = (y0 + 1).min(sh_usize - 1);
-        let fy = sy - y0 as f32;
-        let inv_fy = 1.0 - fy;
-        let row0 = &source[y0 * sw_usize..(y0 + 1) * sw_usize];
-        let row1 = &source[y1 * sw_usize..(y1 + 1) * sw_usize];
-        let dst = &mut out[y * w_usize..(y + 1) * w_usize];
-        for (x, &(x0, x1, fx)) in x_lut.iter().enumerate() {
-            let top = f32::from(row0[x0]) + (f32::from(row0[x1]) - f32::from(row0[x0])) * fx;
-            let bot = f32::from(row1[x0]) + (f32::from(row1[x1]) - f32::from(row1[x0])) * fx;
-            dst[x] = (top * inv_fy + bot * fy + 0.5) as u8;
-        }
-    }
-    out
 }
 
 fn gaussian_blur_alpha_xy_direct(
