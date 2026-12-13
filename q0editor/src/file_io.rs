@@ -409,7 +409,8 @@ pub fn pick_q0lang_save_path(suggested: Option<&Path>) -> Option<PathBuf> {
 }
 
 pub(crate) fn bitmap_import_dialog() -> crate::platform::FileDialog {
-    crate::platform::FileDialog::new().add_filter("bitmap image", &["png", "jpg", "jpeg", "webp"])
+    crate::platform::FileDialog::new()
+        .add_filter("bitmap image", &["png", "jpg", "jpeg", "webp", "bmp"])
 }
 
 pub(crate) fn model_import_dialog() -> crate::platform::FileDialog {
@@ -421,19 +422,29 @@ pub(crate) fn media_import_dialog() -> crate::platform::FileDialog {
         .add_filter(
             "q0editor media",
             &[
-                "png", "jpg", "jpeg", "webp", "wav", "mp3", "ogg", "flac", "mp4", "q0v",
+                "png", "jpg", "jpeg", "webp", "bmp", "gif", "apng", "mp4", "m4v", "webm", "mov",
+                "mkv", "avi", "ogv", "flv", "wmv", "mpg", "mpeg", "ts", "m2ts", "3gp", "q0v",
+                "wav", "mp3", "ogg", "flac", "m4a", "aac", "opus", "aiff", "aif", "wma", "weba",
+                "ac3",
             ],
         )
-        .add_filter("video", &["mp4", "q0v"])
-        .add_filter("audio", &["wav", "mp3", "ogg", "flac"])
-        .add_filter("bitmap image", &["png", "jpg", "jpeg", "webp"])
+        .add_filter(
+            "video & animation",
+            &[
+                "webm", "mp4", "m4v", "mov", "mkv", "avi", "ogv", "flv", "wmv", "mpg", "mpeg",
+                "ts", "m2ts", "3gp", "gif", "apng", "webp", "q0v",
+            ],
+        )
+        .add_filter("audio", q0video::import::SUPPORTED_AUDIO_IMPORT_EXTENSIONS)
+        .add_filter("bitmap image", &["png", "jpg", "jpeg", "webp", "bmp"])
 }
 
 pub fn is_supported_video_import_path(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| {
-            extension.eq_ignore_ascii_case("mp4") || extension.eq_ignore_ascii_case("q0v")
+            extension.eq_ignore_ascii_case("q0v")
+                || q0video::import::is_supported_video_extension(extension)
         })
 }
 

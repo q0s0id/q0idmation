@@ -415,12 +415,37 @@ pub fn clear_baked(project: &mut ProjectV2, q0rg_id: u16, only: Option<u16>) -> 
 }
 
 fn layer_keys(project: &ProjectV2, q0rg_id: u16, layer_id: u16) -> usize {
-    project
+    let Some(layer) = project
         .q0rgs
         .iter()
         .find(|q0rg| q0rg.q0rg_id == q0rg_id)
         .and_then(|q0rg| q0rg.layers.iter().find(|layer| layer.layer_id == layer_id))
-        .map_or(0, |layer| layer.keyframe_frames().len())
+    else {
+        return 0;
+    };
+    // Stack bitset over u16 frame indices: O(N) single pass with zero heap
+    // allocation or sorting even on 65k+ baked particle layers.
+    let mut seen = [0u64; 1024];
+    let mut count = 0usize;
+    for &frame in &layer.explicit_keyframes {
+        let idx = usize::from(frame);
+        let mask = 1u64 << (idx & 63);
+        let word = &mut seen[idx >> 6];
+        if (*word & mask) == 0 {
+            *word |= mask;
+            count += 1;
+        }
+    }
+    for placement in &layer.placements {
+        let idx = usize::from(placement.frame);
+        let mask = 1u64 << (idx & 63);
+        let word = &mut seen[idx >> 6];
+        if (*word & mask) == 0 {
+            *word |= mask;
+            count += 1;
+        }
+    }
+    count
 }
 
 /// What the preview job should bake for particles right now, if anything.
@@ -1313,22 +1338,27 @@ fn followed_name(app: &EditorApp, q0rg_id: u16, instance_id: u32) -> String {
 }
 
 /// Where the object `emitter` follows is on `frame`, and how it is turned.
-fn emitter_anchor(app: &EditorApp, emitter: &ParticleEmitter, frame: u16) -> Option<Follow> {
+fn emitter_anchor_with_cache(
+    project: &ProjectV2,
+    emitter: &ParticleEmitter,
+    frame: u16,
+    cache: Option<&RuntimeBoundsCache>,
+) -> Option<Follow> {
     emitter.follow.and_then(|instance_id| {
         follow_point(
-            &app.state.project,
+            project,
             emitter.q0rg_id,
             frame,
             instance_id,
             &RuntimeSceneState::new(),
-            None,
+            cache,
         )
     })
 }
 
 /// Where the emitter's centre is on the stage on `frame`.
-fn emitter_centre(app: &EditorApp, emitter: &ParticleEmitter, frame: u16) -> [f32; 2] {
-    match emitter_anchor(app, emitter, frame) {
+fn emitter_centre_from_anchor(emitter: &ParticleEmitter, anchor: Option<Follow>) -> [f32; 2] {
+    match anchor {
         Some(anchor) => anchor.place(emitter.position),
         None => emitter.position,
     }
@@ -1339,7 +1369,7 @@ fn emitter_centre(app: &EditorApp, emitter: &ParticleEmitter, frame: u16) -> [f3
 /// Name, look and where it comes from: the same in Simple mode and on the
 /// Pro Emitter page.
 fn render_where(
-    app: &EditorApp,
+    app: &mut EditorApp,
     ui: &mut Ui,
     edit: &mut Edit,
     emitter: &mut ParticleEmitter,
@@ -1350,7 +1380,11 @@ fn render_where(
         f32::from(app.state.project.meta.stage_height.max(1)),
     ];
     let selected = selected_instance(app, emitter.q0rg_id);
-    let area = selection_area(app);
+    let area = if emitter.follow.is_none() {
+        selection_area(app)
+    } else {
+        None
+    };
     egui::Grid::new("particles_where")
         .num_columns(2)
         .spacing([10.0, 6.0])
@@ -1404,10 +1438,12 @@ fn render_where(
                         .clicked()
                     {
                         let frame = app.session.current_frame;
-                        if let Some(anchor) = emitter_anchor(app, emitter, frame) {
+                        let anchor =
+                            emitter_anchor_with_cache(&app.state.project, emitter, frame, None);
+                        if let Some(anchor) = anchor {
                             emitter.direction.value = anchor.turn_degrees(emitter.direction.value);
                         }
-                        emitter.position = emitter_centre(app, emitter, frame);
+                        emitter.position = emitter_centre_from_anchor(emitter, anchor);
                         emitter.follow = None;
                         mark(edit);
                     }
@@ -1484,7 +1520,11 @@ fn particle_items(app: &EditorApp, emitter_q0rg: u16) -> (LibraryChoices, Librar
     let mut symbols: Vec<(String, Target)> = project
         .q0rgs
         .iter()
-        .filter(|q0rg| q0rg.q0rg_id != emitter_q0rg && !project.is_scene_root(q0rg.q0rg_id))
+        .filter(|q0rg| {
+            q0rg.q0rg_id != emitter_q0rg
+                && !project.is_scene_root(q0rg.q0rg_id)
+                && !crate::graphics::is_group_q0rg(q0rg)
+        })
         .map(|q0rg| (q0rg.name.clone(), Target::Q0rg(q0rg.q0rg_id)))
         .collect();
     let mut drawings: Vec<(String, Target)> = project
@@ -1519,7 +1559,10 @@ fn item_name(app: &EditorApp, target: Target) -> String {
             .q0rgs
             .iter()
             .find(|q0rg| q0rg.q0rg_id == id)
-            .map_or_else(|| format!("missing symbol {id}"), |q0rg| q0rg.name.clone()),
+            .map_or_else(
+                || format!("missing symbol {id}"),
+                |q0rg| crate::graphics::display_q0rg_name(q0rg).to_string(),
+            ),
         Target::Asset(id) => project
             .asset_names
             .get(&id)
@@ -1633,7 +1676,7 @@ fn size_unit(emitter: &ParticleEmitter) -> (f64, RangeInclusive<f32>, &'static s
 // -------------------------------------------------------------- Simple mode
 
 fn render_emitter_simple(
-    app: &EditorApp,
+    app: &mut EditorApp,
     ui: &mut Ui,
     edit: &mut Edit,
     emitter: &mut ParticleEmitter,
@@ -1790,7 +1833,7 @@ fn render_emitter_simple(
 // ----------------------------------------------------------------- Pro mode
 
 fn render_pro_emitter(
-    app: &EditorApp,
+    app: &mut EditorApp,
     ui: &mut Ui,
     edit: &mut Edit,
     emitter: &mut ParticleEmitter,
@@ -2131,7 +2174,17 @@ pub fn handle_stage(
         app.session.particles.drag = None;
         return false;
     };
-    let [cx, cy] = emitter_centre(app, &emitter, app.session.current_frame);
+    let frame = app.session.current_frame;
+    let bounds = emitter.follow.and_then(|_| {
+        let rev = (
+            app.active_project_tab_id().unwrap_or(0),
+            app.state.render_revision(),
+        );
+        app.textures
+            .runtime_bounds_cache(&app.state.project, Some(rev))
+    });
+    let anchor = emitter_anchor_with_cache(&app.state.project, &emitter, frame, bounds.as_deref());
+    let [cx, cy] = emitter_centre_from_anchor(&emitter, anchor);
     let centre = view.stage_to_screen(Vec2::new(cx, cy));
     let near = |screen: egui::Pos2| screen.distance(centre) <= 10.0;
     if response.drag_started_by(egui::PointerButton::Primary) {
@@ -2168,7 +2221,7 @@ pub fn handle_stage(
         ];
         // A follower stores where it sits on its object, in the object's
         // own space.
-        let mut position = match emitter_anchor(app, &emitter, app.session.current_frame) {
+        let mut position = match anchor {
             Some(anchor) => anchor.offset_of(centre),
             None => centre,
         };
@@ -2201,6 +2254,11 @@ pub fn paint_stage_overlay(app: &EditorApp, painter: &Painter, view: &StageView)
     let frame = app.session.current_frame;
     let accent = app.settings.theme.accent.to_color32();
     let previewing = crate::sim_preview::particles_simulation(app).is_some();
+    let rev = (
+        app.active_project_tab_id().unwrap_or(0),
+        app.state.render_revision(),
+    );
+    let bounds = app.textures.cached_runtime_bounds(rev);
     for emitter in app
         .state
         .project
@@ -2217,8 +2275,8 @@ pub fn paint_stage_overlay(app: &EditorApp, painter: &Painter, view: &StageView)
             accent.gamma_multiply(0.5)
         };
         let stroke = Stroke::new(if selected { 2.0_f32 } else { 1.0_f32 }, color);
-        let anchor = emitter_anchor(app, emitter, frame);
-        let [cx, cy] = emitter_centre(app, emitter, frame);
+        let anchor = emitter_anchor_with_cache(&app.state.project, emitter, frame, bounds);
+        let [cx, cy] = emitter_centre_from_anchor(emitter, anchor);
         // The shape and aim turn with a followed object.
         let turn = anchor.map_or(Affine::IDENTITY, |anchor| anchor.turn);
         let to_screen = |x: f32, y: f32| {

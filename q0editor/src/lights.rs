@@ -33,6 +33,7 @@ pub struct LightSession {
     pub mode: RigMode,
     pub selected: Option<u16>,
     pub filter: String,
+    last_layer: Option<(u16, u16)>,
     drag: Option<LightDrag>,
 }
 
@@ -46,7 +47,12 @@ enum Grip {
 
 #[derive(Debug, Clone, Copy)]
 struct LightDrag {
+    q0rg_id: u16,
+    frame: u16,
     light_id: u16,
+    object: Option<LampMove>,
+    follow: Option<Follow>,
+    last: (Vec2, bool),
     grip: Grip,
     press: Vec2,
     /// Where the light's centre is on the stage.
@@ -61,13 +67,23 @@ fn rgba(r: u8, g: u8, b: u8) -> Rgba {
 
 /// Where a followed object's middle is on `frame`, and how it is turned.
 fn anchor(project: &ProjectV2, q0rg_id: u16, frame: u16, instance_id: u32) -> Option<Follow> {
+    anchor_with_cache(project, q0rg_id, frame, instance_id, None)
+}
+
+fn anchor_with_cache(
+    project: &ProjectV2,
+    q0rg_id: u16,
+    frame: u16,
+    instance_id: u32,
+    cache: Option<&q0s_format::raster::RuntimeBoundsCache>,
+) -> Option<Follow> {
     q0s_format::raster::runtime_instance_follow(
         project,
         q0rg_id,
         frame,
         instance_id,
         &RuntimeSceneState::new(),
-        None,
+        cache,
     )
 }
 
@@ -79,9 +95,25 @@ fn light_anchor(
     light: &Light,
     frame: u16,
 ) -> Option<Option<Follow>> {
+    light_anchor_with_cache(project, q0rg_id, light, frame, None)
+}
+
+/// What `light` follows on `frame`, reusing `cache` when available.
+fn light_anchor_with_cache(
+    project: &ProjectV2,
+    q0rg_id: u16,
+    light: &Light,
+    frame: u16,
+    cache: Option<&q0s_format::raster::RuntimeBoundsCache>,
+) -> Option<Option<Follow>> {
     light
         .follow
-        .map(|instance_id| anchor(project, q0rg_id, frame, instance_id))
+        .map(|instance_id| anchor_with_cache(project, q0rg_id, frame, instance_id, cache))
+}
+
+/// Where `light`'s centre is on the stage on `frame`.
+fn light_centre(project: &ProjectV2, q0rg_id: u16, light: &Light, frame: u16) -> Option<[f32; 2]> {
+    resolve_light_on_stage(project, q0rg_id, light, frame, None).map(|(centre, _, _)| centre)
 }
 
 /// `light` as it is on `frame`: its keys played into its plain values.
@@ -98,23 +130,30 @@ fn on_frame(light: &Light, frame: u16) -> Light {
     shown
 }
 
-/// Where `light`'s centre is on the stage on `frame`.
-fn light_centre(project: &ProjectV2, q0rg_id: u16, light: &Light, frame: u16) -> Option<[f32; 2]> {
-    let shown = on_frame(light, frame);
-    match light_anchor(project, q0rg_id, light, frame) {
-        Some(anchor) => Some(anchor?.place(shown.position)),
-        None => Some(shown.position),
+/// Resolves a light's stage centre, follow anchor, and turned light state in
+/// one pass instead of querying `runtime_instance_follow` three times.
+fn resolve_light_on_stage(
+    project: &ProjectV2,
+    q0rg_id: u16,
+    light: &Light,
+    frame: u16,
+    cache: Option<&q0s_format::raster::RuntimeBoundsCache>,
+) -> Option<([f32; 2], Option<Follow>, q0s_format::lighting::LightKey)> {
+    let shown = light.animated(frame);
+    let follow = match light_anchor_with_cache(project, q0rg_id, light, frame, cache) {
+        Some(Some(anchor)) => Some(anchor),
+        Some(None) => return None,
+        None => None,
+    };
+    let centre = match follow {
+        Some(anchor) => anchor.place(shown.position),
+        None => shown.position,
+    };
+    let mut staged = shown;
+    if let Some(anchor) = follow {
+        staged.direction = anchor.turn_degrees(staged.direction);
     }
-}
-
-/// `light` on `frame` as the stage shows it: a follower's aim turned with
-/// its object.
-fn on_stage(project: &ProjectV2, q0rg_id: u16, light: &Light, frame: u16) -> Light {
-    let mut shown = on_frame(light, frame);
-    if let Some(Some(anchor)) = light_anchor(project, q0rg_id, light, frame) {
-        shown.direction = anchor.turn_degrees(shown.direction);
-    }
-    shown
+    Some((centre, follow, staged))
 }
 
 /// Stores `light` into `q0rg_id`'s setup. A light with keys keys the
@@ -200,6 +239,7 @@ fn own_layer(project: &ProjectV2, q0rg_id: u16, light: &Light) -> Option<u16> {
         .find(|q0rg| q0rg.q0rg_id == q0rg_id)?
         .layers
         .iter()
+        .rev()
         .find(|layer| {
             layer.placements.iter().any(|placement| {
                 placement.instance_id == instance_id && is_bulb(project, placement)
@@ -458,77 +498,160 @@ fn give_objects(app: &mut EditorApp, q0rg_id: u16) -> bool {
     true
 }
 
-/// Moves `light`'s own object so the light's middle lands on `to` on
-/// `frame`. An object keyed more than once is keyed here first, so moving
-/// it animates it; one keyed once just moves.
-fn move_object(app: &mut EditorApp, q0rg_id: u16, light: &Light, frame: u16, to: [f32; 2]) {
-    let (Some(instance_id), Some(layer_id)) =
-        (light.follow, own_layer(&app.state.project, q0rg_id, light))
+/// Picking a lamp targets its own timeline row, never artwork it rides on.
+fn select_light(app: &mut EditorApp, q0rg_id: u16, light_id: u16) {
+    app.session.lights.selected = Some(light_id);
+    app.session.lights.last_layer = Some((q0rg_id, app.session.current_layer_id));
+    let project = &app.state.project;
+    let Some(layer_id) = project
+        .runtime
+        .lighting
+        .setup(q0rg_id)
+        .and_then(|setup| setup.light(light_id))
+        .and_then(|light| own_layer(project, q0rg_id, light))
     else {
         return;
     };
-    let Some(now) = light_centre(&app.state.project, q0rg_id, light, frame) else {
-        return;
-    };
-    let keyed: std::collections::BTreeSet<u16> = app
-        .state
-        .project
-        .q0rgs
-        .iter()
-        .find(|q0rg| q0rg.q0rg_id == q0rg_id)
-        .and_then(|q0rg| q0rg.layers.iter().find(|layer| layer.layer_id == layer_id))
-        .map(|layer| {
-            layer
-                .placements
-                .iter()
-                .filter(|placement| placement.instance_id == instance_id)
-                .map(|placement| placement.frame)
-                .collect()
-        })
-        .unwrap_or_default();
-    if keyed.len() > 1 && !keyed.contains(&frame) {
-        let _ = crate::tools::materialize_layer_keyframe_for_edit(
-            &mut app.state.project,
-            q0rg_id,
-            layer_id,
-            frame,
-        );
-    }
-    let Some(index) = app
-        .state
-        .project
-        .q0rgs
-        .iter()
-        .find(|q0rg| q0rg.q0rg_id == q0rg_id)
-        .and_then(|q0rg| q0rg.layers.iter().find(|layer| layer.layer_id == layer_id))
-        .and_then(|layer| {
-            crate::render::active_placements_at(layer, frame)
-                .into_iter()
-                .map(|(index, _)| index)
-                .find(|index| {
-                    layer
-                        .placements
-                        .get(*index)
-                        .is_some_and(|placement| placement.instance_id == instance_id)
-                })
-        })
-    else {
-        return;
-    };
-    let Some((mut transform, _)) = crate::tools::placement_transform_for_edit(
-        &app.state.project,
-        q0rg_id,
+    let session = &mut app.session;
+    session.current_layer_id = layer_id;
+    session.lights.last_layer = Some((q0rg_id, layer_id));
+    session.camera_track_selected = false;
+    session.camera_timeline_selection = None;
+    session.timeline_rig_key_selection = None;
+    session.timeline_layer_selection = None;
+    session.timeline_cell_selection = None;
+    session.pending_timeline_frame = None;
+    session.timeline_selection = Some(crate::state::TimelineSelection::single(
         layer_id,
-        index,
-        frame,
-    ) else {
+        session.current_frame,
+    ));
+}
+
+/// When the user switches rows on the main timeline, show that lamp's
+/// controls without altering the frame range selected for a tween.
+fn sync_lamp_from_layer(app: &mut EditorApp) {
+    let row = (app.session.current_q0rg_id, app.session.current_layer_id);
+    if app.session.lights.last_layer == Some(row) {
+        return;
+    }
+    app.session.lights.last_layer = Some(row);
+    let (q0rg_id, layer_id) = row;
+    let project = &app.state.project;
+    let Some(setup) = project.runtime.lighting.setup(q0rg_id) else {
         return;
     };
-    transform.tx += to[0] - now[0];
-    transform.ty += to[1] - now[1];
-    crate::tools::set_placement_transform_for_edit(app, q0rg_id, layer_id, index, transform);
-    app.textures.invalidate();
-    app.state.mark_dirty();
+    let Some(layer) = project
+        .q0rgs
+        .iter()
+        .find(|q| q.q0rg_id == q0rg_id)
+        .and_then(|q| q.layers.iter().find(|l| l.layer_id == layer_id))
+    else {
+        return;
+    };
+    if let Some(lamp) = layer
+        .placements
+        .iter()
+        .find(|p| is_bulb(project, p))
+        .and_then(|p| {
+            setup
+                .lights
+                .iter()
+                .find(|l| l.follow == Some(p.instance_id))
+        })
+    {
+        app.session.lights.selected = Some(lamp.light_id);
+    }
+}
+
+/// Resolve the editable pose just once per gesture. The stored transform is in
+/// stage space, including a parent or rig, just like a regular object drag.
+#[derive(Debug, Clone, Copy)]
+struct LampMove {
+    layer_id: u16,
+    instance_id: u32,
+    index: usize,
+    start: q0s_format::v2::Transform2D,
+}
+
+impl LampMove {
+    fn begin(app: &mut EditorApp, layer_id: u16, instance_id: u32, snapshot: bool) -> Option<Self> {
+        let q0rg_id = app.session.current_q0rg_id;
+        let frame = app.session.current_frame;
+        let project = &app.state.project;
+        if project.layer_is_locked(q0rg_id, layer_id) {
+            return None;
+        }
+        let layer = project
+            .q0rgs
+            .iter()
+            .find(|q| q.q0rg_id == q0rg_id)?
+            .layers
+            .iter()
+            .find(|l| l.layer_id == layer_id)?;
+        let source = q0s_format::raster::active_placement_motion_at(layer, frame)
+            .into_iter()
+            .find(|s| layer.placements[s.index].instance_id == instance_id)?
+            .index;
+        let (start, bound) =
+            crate::tools::placement_transform_for_edit(project, q0rg_id, layer_id, source, frame)?;
+        if snapshot {
+            app.history.snapshot_layers_with_session(
+                project,
+                &app.session,
+                &[(q0rg_id, layer_id)],
+                &[q0rg_id],
+            );
+        }
+        // Editing a hold, including the first hold after frame zero, needs
+        // its own key. In a tween this also preserves both halves and easing.
+        let index = if !bound && layer.placements[source].frame != frame {
+            let mapping = crate::tools::materialize_layer_keyframe_for_edit(
+                &mut app.state.project,
+                q0rg_id,
+                layer_id,
+                frame,
+            )?;
+            app.mark_timeline_render_dirty();
+            *mapping.get(&source)?
+        } else {
+            source
+        };
+        Some(Self {
+            layer_id,
+            instance_id,
+            index,
+            start,
+        })
+    }
+
+    fn translate(&self, app: &mut EditorApp, dx: f32, dy: f32) {
+        let q0rg_id = app.session.current_q0rg_id;
+        let project = &app.state.project;
+        if project.layer_is_locked(q0rg_id, self.layer_id)
+            || !project
+                .q0rgs
+                .iter()
+                .find(|q| q.q0rg_id == q0rg_id)
+                .and_then(|q| q.layers.iter().find(|l| l.layer_id == self.layer_id))
+                .and_then(|layer| layer.placements.get(self.index))
+                .is_some_and(|p| p.instance_id == self.instance_id)
+        {
+            return;
+        }
+        let mut transform = self.start;
+        transform.tx += dx;
+        transform.ty += dy;
+        if crate::tools::set_placement_transform_for_edit(
+            app,
+            q0rg_id,
+            self.layer_id,
+            self.index,
+            transform,
+        ) {
+            app.mark_placement_transforms_changed(&[(q0rg_id, self.layer_id, self.index)]);
+            app.textures.lighting_changed(q0rg_id);
+        }
+    }
 }
 
 /// Gives `q0rg_id` a light layer on top if it has none, so lights shine on
@@ -788,6 +911,8 @@ pub fn apply_preset(name: &str, light: &mut Light) -> bool {
 
 pub fn render_window(app: &mut EditorApp, ctx: &Context) {
     if !app.settings.light_enabled || !app.session.lights.open {
+        app.session.lights.last_layer = None;
+        app.session.lights.drag = None;
         return;
     }
     let mut open = true;
@@ -812,7 +937,9 @@ fn render_contents(app: &mut EditorApp, ui: &mut Ui) {
     if give_objects(app, q0rg_id) {
         app.session.status =
             "lights are objects on the timeline now: key and tween them there".into();
+        app.session.lights.last_layer = None;
     }
+    sync_lamp_from_layer(app);
     ui.horizontal(|ui| {
         ui.label("Mode");
         for mode in RigMode::ALL {
@@ -1059,7 +1186,7 @@ fn render_light_list(app: &mut EditorApp, ui: &mut Ui, q0rg_id: u16, dim: Color3
                     }
                     let selected = app.session.lights.selected == Some(*light_id);
                     if ui.selectable_label(selected, name).clicked() {
-                        app.session.lights.selected = Some(*light_id);
+                        select_light(app, q0rg_id, *light_id);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("Remove").clicked() {
@@ -1137,13 +1264,13 @@ fn add_light(app: &mut EditorApp, q0rg_id: u16) {
     if let Err(error) = give_object(project, q0rg_id, light_id) {
         app.session.status = format!("lights: {error}");
     }
-    app.session.lights.selected = Some(light_id);
+    select_light(app, q0rg_id, light_id);
     app.textures.invalidate();
     app.state.mark_dirty();
 }
 
 fn render_light(
-    app: &EditorApp,
+    app: &mut EditorApp,
     ui: &mut Ui,
     edit: &mut Edit,
     light: &mut Light,
@@ -1168,6 +1295,7 @@ fn render_light(
     });
     ui.add_space(4.0);
     let selected = has_selection_on(app, q0rg_id);
+    let own_id = own_layer(&app.state.project, q0rg_id, light);
     egui::Grid::new(("light_settings", mode == RigMode::Pro))
         .num_columns(2)
         .spacing([10.0, 6.0])
@@ -1214,27 +1342,47 @@ fn render_light(
                     });
                     ui.end_row();
                 }
-                ui.label("Position");
+                ui.label(if own_id.is_none() && light.follow.is_some() { "Offset" } else { "Position" });
                 ui.horizontal(|ui| {
-                    edit.drag(
-                        ui,
-                        &mut light.position[0],
-                        1.0,
-                        -100_000.0..=100_000.0,
-                        " x",
-                    );
-                    edit.drag(
-                        ui,
-                        &mut light.position[1],
-                        1.0,
-                        -100_000.0..=100_000.0,
-                        " y",
-                    );
+                    let coordinates = |ui: &mut Ui, edit: &mut Edit, position: &mut [f32; 2]| {
+                        edit.drag(ui, &mut position[0], 1.0, -100_000.0..=100_000.0, " x");
+                        edit.drag(ui, &mut position[1], 1.0, -100_000.0..=100_000.0, " y");
+                    };
+                    if let (Some(layer_id), Some(id)) = (own_id, light.follow) {
+                        // Show the actual stage coordinates, not the offset on
+                        // the invisible carrier. Edit its ordinary keyframe.
+                        let rev = (app.active_project_tab_id().unwrap_or(0), app.state.render_revision());
+                        let Some((centre, _, _)) = resolve_light_on_stage(
+                            &app.state.project, q0rg_id, light, frame,
+                            app.textures.cached_runtime_bounds(rev),
+                        ) else {
+                            ui.weak("Off stage");
+                            return;
+                        };
+                        let mut position = centre;
+                        let mut movement = Edit::default();
+                        ui.add_enabled_ui(!app.state.project.layer_is_locked(q0rg_id, layer_id), |ui| {
+                            coordinates(ui, &mut movement, &mut position);
+                        });
+                        if movement.snapshot {
+                            app.history.snapshot_layers_with_session(
+                                &app.state.project, &app.session, &[(q0rg_id, layer_id)], &[q0rg_id],
+                            );
+                        }
+                        if movement.changed {
+                            select_light(app, q0rg_id, light.light_id);
+                            if let Some(object) = LampMove::begin(app, layer_id, id, false) {
+                                object.translate(app, position[0] - centre[0], position[1] - centre[1]);
+                            }
+                        }
+                    } else {
+                        coordinates(ui, edit, &mut light.position);
+                    }
                 });
                 ui.end_row();
             }
             ui.label("Follows");
-            let own = own_layer(&app.state.project, q0rg_id, light).and_then(|layer_id| {
+            let own = own_id.and_then(|layer_id| {
                 app.state
                     .project
                     .q0rgs
@@ -1328,12 +1476,17 @@ fn render_keys(
 ) {
     ui.add_space(6.0);
     crate::ui::section_header(ui, "Animation");
+    let on_timeline = own_layer(&app.state.project, q0rg_id, light).is_some();
     let keyed_here = light.key_at(frame).is_some();
     ui.horizontal_wrapped(|ui| {
         let mut changed = None;
         if ui
             .add_enabled(!keyed_here, egui::Button::new("Key this frame"))
-            .on_hover_text("Remember position, colour, brightness, size and aim here")
+            .on_hover_text(if on_timeline {
+                "Remember colour, brightness, size and aim here"
+            } else {
+                "Remember offset, colour, brightness, size and aim here"
+            })
             .clicked()
         {
             let mut keyed = on_frame(light, frame);
@@ -1379,7 +1532,9 @@ fn render_keys(
         .map(|key| (key.frame + 1).to_string())
         .collect::<Vec<_>>();
     ui.label(
-        RichText::new(if frames.is_empty() {
+        RichText::new(if frames.is_empty() && on_timeline {
+            "Position uses the main timeline. Use F6 on the lamp layer and add a motion tween between two keys. These controls animate colour, brightness, size and aim.".to_string()
+        } else if frames.is_empty() {
             "No keys: the light holds still. Key two frames to move or fade it between them; \
              with keys, edits here and on the stage key the frame you are on."
                 .to_string()
@@ -1395,13 +1550,16 @@ fn render_keys(
 
 /// Handles of `light` on the stage: its middle, its ring and, for a spot,
 /// the arrow it aims with.
-fn grips(light: &Light, centre: [f32; 2]) -> Vec<(Grip, Vec2)> {
-    let shown = light;
+fn grips(
+    kind: LightKind,
+    shown: &q0s_format::lighting::LightKey,
+    centre: [f32; 2],
+) -> Vec<(Grip, Vec2)> {
     let mut grips = vec![
         (Grip::Move, Vec2::new(centre[0], centre[1])),
         (Grip::Radius, Vec2::new(centre[0] + shown.radius, centre[1])),
     ];
-    if shown.kind == LightKind::Spot {
+    if kind == LightKind::Spot {
         let (sin, cos) = shown.direction.to_radians().sin_cos();
         let reach = shown.radius * 0.5;
         grips.push((
@@ -1423,11 +1581,17 @@ pub fn paint_stage_overlay(app: &EditorApp, painter: &Painter, view: &StageView)
         return;
     };
     let accent = app.settings.theme.accent.to_color32();
+    let rev = (
+        app.active_project_tab_id().unwrap_or(0),
+        app.state.render_revision(),
+    );
+    let bounds = app.textures.cached_runtime_bounds(rev);
     for light in &setup.lights {
-        let Some(centre) = light_centre(&app.state.project, q0rg_id, light, frame) else {
+        let Some((centre, follow, shown)) =
+            resolve_light_on_stage(&app.state.project, q0rg_id, light, frame, bounds)
+        else {
             continue;
         };
-        let shown = on_stage(&app.state.project, q0rg_id, light, frame);
         let selected = app.session.lights.selected == Some(light.light_id);
         let lamp = Color32::from_rgb(shown.color.r, shown.color.g, shown.color.b);
         let color = if selected {
@@ -1471,9 +1635,9 @@ pub fn paint_stage_overlay(app: &EditorApp, painter: &Painter, view: &StageView)
                 6.0,
                 5.0,
             ));
-            if shown.kind == LightKind::Spot {
+            if light.kind == LightKind::Spot {
                 for side in [-0.5, 0.5] {
-                    let angle = (shown.direction + shown.cone * side).to_radians();
+                    let angle = (shown.direction + light.cone * side).to_radians();
                     painter.line_segment(
                         [
                             at,
@@ -1483,7 +1647,7 @@ pub fn paint_stage_overlay(app: &EditorApp, painter: &Painter, view: &StageView)
                     );
                 }
             }
-            for (grip, point) in grips(&shown, centre) {
+            for (grip, point) in grips(light.kind, &shown, centre) {
                 let point = view.stage_to_screen(point);
                 match grip {
                     Grip::Move => {}
@@ -1501,7 +1665,7 @@ pub fn paint_stage_overlay(app: &EditorApp, painter: &Painter, view: &StageView)
                     }
                 }
             }
-            if let Some(Some(anchor)) = light_anchor(&app.state.project, q0rg_id, light, frame) {
+            if let Some(anchor) = follow {
                 let object = view.stage_to_screen(Vec2::new(anchor.point[0], anchor.point[1]));
                 painter.line_segment(
                     [object, at],
@@ -1519,8 +1683,86 @@ pub fn paint_stage_overlay(app: &EditorApp, painter: &Painter, view: &StageView)
     }
 }
 
-/// Drags the selected light on the stage. Returns whether the pointer is
-/// busy with it, so the tools leave it alone.
+/// The selected lamp has handles. Every visible lamp can be grabbed by its
+/// centre, even when a different lamp is selected in the list.
+fn hit_lamp(
+    app: &mut EditorApp,
+    view: &StageView,
+    screen: egui::Pos2,
+) -> Option<(u16, Grip, [f32; 2], Option<Follow>)> {
+    let q0rg_id = app.session.current_q0rg_id;
+    let frame = app.session.current_frame;
+    let setup = app.state.project.runtime.lighting.setup(q0rg_id)?;
+    if setup.lights.is_empty() {
+        return None;
+    }
+    let rev = (
+        app.active_project_tab_id().unwrap_or(0),
+        app.state.render_revision(),
+    );
+    let bounds = app
+        .textures
+        .runtime_bounds_cache(&app.state.project, Some(rev));
+    let mut closest = None;
+    let mut best = 10.0;
+    for light in &setup.lights {
+        let Some((centre, follow, staged)) =
+            resolve_light_on_stage(&app.state.project, q0rg_id, light, frame, bounds.as_deref())
+        else {
+            continue;
+        };
+        let selected = app.session.lights.selected == Some(light.light_id);
+        for (grip, point) in grips(light.kind, &staged, centre) {
+            if !selected && grip != Grip::Move {
+                continue;
+            }
+            let distance = view.stage_to_screen(point).distance(screen);
+            if distance < best || (distance == best && selected) {
+                closest = Some((light.light_id, grip, centre, follow));
+                best = distance;
+            }
+        }
+    }
+    closest
+}
+
+/// F6 can be pressed without releasing the lamp. Keep the original grab
+/// offset but write further motion to the copy the timeline just made.
+pub(crate) fn retarget_drag_after_keyframe(app: &mut EditorApp) {
+    let session = &mut app.session;
+    let Some(drag) = session.lights.drag.as_mut() else {
+        return;
+    };
+    let Some(object) = drag.object.as_mut() else {
+        return;
+    };
+    if drag.q0rg_id != session.current_q0rg_id || object.layer_id != session.current_layer_id {
+        return;
+    }
+    let frame = session.current_frame;
+    let index = app
+        .state
+        .project
+        .q0rgs
+        .iter()
+        .find(|q| q.q0rg_id == drag.q0rg_id)
+        .and_then(|q| q.layers.iter().find(|l| l.layer_id == object.layer_id))
+        .and_then(|layer| {
+            layer
+                .placements
+                .iter()
+                .position(|p| p.frame == frame && p.instance_id == object.instance_id)
+        });
+    if let Some(index) = index {
+        drag.frame = frame;
+        object.index = index;
+        session.timeline_selection = Some(crate::state::TimelineSelection::single(
+            object.layer_id,
+            frame,
+        ));
+    }
+}
+
 pub fn handle_stage(
     app: &mut EditorApp,
     response: &egui::Response,
@@ -1533,52 +1775,66 @@ pub fn handle_stage(
     }
     let q0rg_id = app.session.current_q0rg_id;
     let frame = app.session.current_frame;
-    let Some(light) = app.session.lights.selected.and_then(|id| {
-        app.state
-            .project
-            .runtime
-            .lighting
-            .setup(q0rg_id)?
-            .light(id)
-            .cloned()
-    }) else {
+    let primary = egui::PointerButton::Primary;
+    if response.drag_started_by(primary) || response.clicked_by(primary) {
         app.session.lights.drag = None;
-        return false;
-    };
-    let Some(centre) = light_centre(&app.state.project, q0rg_id, &light, frame) else {
-        return false;
-    };
-    let follow = light_anchor(&app.state.project, q0rg_id, &light, frame).flatten();
-    let staged = on_stage(&app.state.project, q0rg_id, &light, frame);
-    let shown = on_frame(&light, frame);
-    let near = |screen: egui::Pos2| {
-        grips(&staged, centre)
-            .into_iter()
-            .map(|(grip, point)| (grip, view.stage_to_screen(point).distance(screen)))
-            .filter(|(_, distance)| *distance <= 10.0)
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(grip, _)| grip)
-    };
-    if response.drag_started_by(egui::PointerButton::Primary) {
-        let press = response
+        let Some(press) = response
             .ctx
             .input(|input| input.pointer.press_origin())
-            .or_else(|| response.interact_pointer_pos());
-        if let Some((grip, press)) = press.and_then(|press| near(press).map(|grip| (grip, press))) {
-            app.history
-                .snapshot_with_session(&app.state.project, &app.session);
-            app.session.lights.drag = Some(LightDrag {
-                light_id: light.light_id,
-                grip,
-                press: view.screen_to_stage(press),
-                centre,
-            });
+            .or_else(|| response.interact_pointer_pos())
+        else {
+            return false;
+        };
+        let Some((light_id, grip, centre, follow)) = hit_lamp(app, view, press) else {
+            return false;
+        };
+        select_light(app, q0rg_id, light_id);
+        app.session.selection = crate::state::Selection::None;
+        if response.clicked_by(primary) {
             return true;
         }
-        return false;
+        let project = &app.state.project;
+        let Some(light) = project
+            .runtime
+            .lighting
+            .setup(q0rg_id)
+            .and_then(|setup| setup.light(light_id))
+        else {
+            return true;
+        };
+        let layer = own_layer(project, q0rg_id, light);
+        if layer.is_some_and(|id| project.layer_is_locked(q0rg_id, id)) {
+            app.session.status = "unlock the light layer to move this lamp".into();
+            return true;
+        }
+        let object = if let (Grip::Move, Some(layer_id), Some(id)) = (grip, layer, light.follow) {
+            let Some(object) = LampMove::begin(app, layer_id, id, true) else {
+                return true;
+            };
+            Some(object)
+        } else {
+            app.history.snapshot_with_session(project, &app.session);
+            None
+        };
+        let press = view.screen_to_stage(press);
+        app.session.lights.drag = Some(LightDrag {
+            q0rg_id,
+            frame,
+            light_id,
+            grip,
+            press,
+            centre,
+            object,
+            follow,
+            last: (press, false),
+        });
     }
-    let Some(drag) = app.session.lights.drag else {
-        if let Some(grip) = response.hover_pos().and_then(near) {
+
+    let Some(mut drag) = app.session.lights.drag.take() else {
+        if let Some((_, grip, _, _)) = response
+            .hover_pos()
+            .and_then(|pos| hit_lamp(app, view, pos))
+        {
             response.ctx.set_cursor_icon(match grip {
                 Grip::Move => egui::CursorIcon::Move,
                 Grip::Radius => egui::CursorIcon::ResizeHorizontal,
@@ -1587,48 +1843,65 @@ pub fn handle_stage(
         }
         return false;
     };
-    if response.drag_stopped() || !response.dragged() {
-        app.session.lights.drag = None;
+    if drag.q0rg_id != q0rg_id
+        || drag.frame != frame
+        || app.session.lights.selected != Some(drag.light_id)
+        || (!response.dragged_by(primary) && !response.drag_stopped_by(primary))
+    {
         return true;
     }
-    let Some(cursor) = cursor else {
-        return true;
-    };
+    // Include the release position. On quick drags there may be no further
+    // pointer move between drag_started and drag_stopped.
     let snap = response.ctx.input(|input| input.modifiers.shift);
-    if drag.grip == Grip::Move && own_layer(&app.state.project, q0rg_id, &light).is_some() {
-        let mut to = [
-            drag.centre[0] + cursor.x - drag.press.x,
-            drag.centre[1] + cursor.y - drag.press.y,
-        ];
-        if snap {
-            to = to.map(f32::round);
-        }
-        move_object(app, q0rg_id, &light, frame, to);
-        return true;
+    if let Some(cursor) = cursor.filter(|pos| (*pos, snap) != drag.last) {
+        update_drag(app, &drag, cursor, snap);
+        drag.last = (cursor, snap);
     }
-    let mut changed = shown.clone();
+    if !response.drag_stopped_by(primary) {
+        app.session.lights.drag = Some(drag);
+    }
+    true
+}
+
+fn update_drag(app: &mut EditorApp, drag: &LightDrag, cursor: Vec2, snap: bool) {
+    let mut moved = [
+        drag.centre[0] + cursor.x - drag.press.x,
+        drag.centre[1] + cursor.y - drag.press.y,
+    ];
+    if let Some(object) = drag.object {
+        if snap {
+            moved = moved.map(f32::round);
+        }
+        object.translate(app, moved[0] - drag.centre[0], moved[1] - drag.centre[1]);
+        return;
+    }
+    let Some(light) = app
+        .state
+        .project
+        .runtime
+        .lighting
+        .setup_mut(drag.q0rg_id)
+        .light_mut(drag.light_id)
+    else {
+        return;
+    };
+    let mut key = light.animated(drag.frame);
     match drag.grip {
         Grip::Move => {
-            let moved = [
-                drag.centre[0] + cursor.x - drag.press.x,
-                drag.centre[1] + cursor.y - drag.press.y,
-            ];
-            // A follower stores where it sits on its object, in the
-            // object's own space.
-            changed.position = match follow {
-                Some(anchor) => anchor.offset_of(moved),
-                None => moved,
-            };
+            key.position = drag.follow.map_or(moved, |anchor| anchor.offset_of(moved));
             if snap {
-                changed.position = changed.position.map(f32::round);
+                key.position = key.position.map(f32::round);
             }
+            key.position = key.position.map(|v| v.clamp(-100_000., 100_000.));
         }
         Grip::Radius => {
             let distance = (cursor.x - drag.centre[0]).hypot(cursor.y - drag.centre[1]);
-            changed.radius = distance.max(1.0);
-            if snap {
-                changed.radius = (changed.radius / 10.0).round() * 10.0;
+            key.radius = if snap {
+                (distance / 10.).round() * 10.
+            } else {
+                distance
             }
+            .clamp(1., 100_000.);
         }
         Grip::Aim => {
             let mut degrees = (cursor.y - drag.centre[1])
@@ -1637,30 +1910,21 @@ pub fn handle_stage(
             if snap {
                 degrees = (degrees / 15.0).round() * 15.0;
             }
-            changed.direction = match follow {
-                Some(anchor) => anchor.unturn_degrees(degrees),
-                None => degrees,
-            };
+            key.direction = drag
+                .follow
+                .map_or(degrees, |anchor| anchor.unturn_degrees(degrees));
         }
     }
-    if changed != shown {
-        if !changed.keys.is_empty() {
-            changed.set_key(frame);
-        }
-        if let Some(stored) = app
-            .state
-            .project
-            .runtime
-            .lighting
-            .setup_mut(q0rg_id)
-            .light_mut(drag.light_id)
-        {
-            *stored = changed;
-        }
-        app.state.project.runtime.lighting.sanitize();
-        app.state.mark_dirty();
+    light.position = key.position;
+    light.radius = key.radius;
+    light.direction = key.direction;
+    if !light.keys.is_empty() {
+        light.color = key.color;
+        light.intensity = key.intensity;
+        light.set_key(drag.frame);
     }
-    true
+    app.textures.lighting_changed(drag.q0rg_id);
+    app.state.mark_artwork_dirty();
 }
 
 #[cfg(test)]
@@ -1733,6 +1997,299 @@ mod tests {
                 }],
             }],
         }
+    }
+
+    fn lamp_editor() -> EditorApp {
+        let mut app = EditorApp::default();
+        app.state.project = project();
+        app.settings.light_enabled = true;
+        app.session.lights.open = true;
+        app.session.current_q0rg_id = 1;
+        app.session.current_layer_id = 1;
+        app.session.current_frame = 0;
+        app.session.timeline_selection = Some(crate::state::TimelineSelection::single(1, 0));
+        add_light(&mut app, 1);
+        app
+    }
+
+    fn pointer(app: &mut EditorApp, ctx: &Context, x: f32, button: Option<bool>) {
+        pointer_event(app, ctx, x, button, false);
+    }
+
+    fn pointer_event(
+        app: &mut EditorApp,
+        ctx: &Context,
+        x: f32,
+        button: Option<bool>,
+        all_tools: bool,
+    ) {
+        use egui::{pos2, vec2, Event, PointerButton, Rect, Sense};
+        let pos = pos2(x, 150.);
+        let mut events = vec![Event::PointerMoved(pos)];
+        if let Some(pressed) = button {
+            events.push(Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            });
+        }
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, vec2(400., 300.));
+        let view = StageView {
+            origin: rect.min,
+            scale: 1.,
+            stage_rect: rect,
+            edit_transform: q0s_format::transform::Affine::IDENTITY,
+        };
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::none())
+                    .show(ctx, |ui| {
+                        let response = ui.allocate_rect(rect, Sense::click_and_drag());
+                        if all_tools {
+                            crate::tools::handle(app, &response, ui.painter(), &view, ctx);
+                        } else {
+                            handle_stage(app, &response, Some(view.screen_to_stage(pos)), &view);
+                        }
+                        paint_stage_overlay(app, ui.painter(), &view);
+                    });
+            },
+        );
+    }
+
+    fn drag_lamp(app: &mut EditorApp, ctx: &Context, from: f32, to: f32) {
+        pointer(app, ctx, from, None);
+        pointer(app, ctx, from, Some(true));
+        pointer(app, ctx, (from + to) * 0.5, None);
+        pointer(app, ctx, to, None);
+        pointer(app, ctx, to, Some(false));
+    }
+
+    fn lamp_x(app: &EditorApp, frame: u16) -> f32 {
+        q0s_format::raster::frame_lighting(&app.state.project, 1, frame, &RuntimeSceneState::new())
+            .unwrap()
+            .lights[0]
+            .position[0]
+    }
+
+    #[test]
+    fn main_timeline_f6_drag_and_motion_tween_move_the_actual_light() {
+        use crate::app::Action;
+        let mut app = lamp_editor();
+        let ctx = Context::default();
+        let layer = app.state.project.q0rgs[0].layers.last().unwrap().layer_id;
+        assert_eq!(app.session.current_layer_id, layer);
+        app.session.current_frame = 10;
+        app.handle(&ctx, Action::InsertKeyframe);
+        drag_lamp(&mut app, &ctx, 200., 300.);
+        assert!((lamp_x(&app, 0) - 200.).abs() < 0.01);
+        assert!((lamp_x(&app, 5) - 200.).abs() < 0.01);
+        assert!((lamp_x(&app, 10) - 300.).abs() < 0.01);
+        app.session.current_frame = 5;
+        app.session.timeline_selection = Some(crate::state::TimelineSelection::single(layer, 5));
+        app.handle(&ctx, Action::CreateMotionTween);
+        assert!(
+            (lamp_x(&app, 5) - 250.).abs() < 0.01,
+            "{}",
+            app.session.status
+        );
+        assert!(app.state.project.q0rgs[0].layers[0].placements.is_empty());
+        assert!(
+            app.state.project.runtime.lighting.setup(1).unwrap().lights[0]
+                .keys
+                .is_empty()
+        );
+        // Sample the light on the paper, independently of the editor gizmo.
+        let pixels = |frame| {
+            let rgba = q0s_format::raster::rasterize_q0rg_frame(
+                &app.state.project,
+                1,
+                frame,
+                400,
+                300,
+                1,
+                [255; 4],
+            );
+            [128, 372].map(|x: usize| rgba[(150 * 400 + x) * 4])
+        };
+        let [left, right] = pixels(0);
+        let [middle_left, middle_right] = pixels(5);
+        let [end_left, end_right] = pixels(10);
+        assert!(left > middle_left && middle_left > end_left);
+        assert!(right < middle_right && middle_right < end_right);
+        drag_lamp(&mut app, &ctx, 250., 280.);
+        assert!((lamp_x(&app, 5) - 280.).abs() < 0.01);
+        assert!((lamp_x(&app, 2) - 232.).abs() < 0.01);
+        assert!((lamp_x(&app, 8) - 292.).abs() < 0.01);
+        app.handle(&ctx, Action::Undo);
+        assert!((lamp_x(&app, 5) - 250.).abs() < 0.01);
+        app.handle(&ctx, Action::Redo);
+        assert!((lamp_x(&app, 5) - 280.).abs() < 0.01);
+        let bytes = q0s_format::v2::write(&app.state.project).unwrap();
+        app.state.project = q0s_format::v2::parse(&bytes).unwrap();
+        assert!((lamp_x(&app, 2) - 232.).abs() < 0.01);
+        assert!((lamp_x(&app, 8) - 292.).abs() < 0.01);
+    }
+
+    #[test]
+    fn f6_while_dragging_a_lamp_keeps_prior_poses_and_follows_the_mouse() {
+        let mut app = lamp_editor();
+        let ctx = Context::default();
+        pointer_event(&mut app, &ctx, 200., None, true);
+        pointer_event(&mut app, &ctx, 200., Some(true), true);
+        pointer_event(&mut app, &ctx, 230., None, true);
+        app.handle(&ctx, crate::app::Action::InsertKeyframe);
+        pointer_event(&mut app, &ctx, 260., None, true);
+        app.handle(&ctx, crate::app::Action::InsertKeyframe);
+        pointer_event(&mut app, &ctx, 285., Some(false), true);
+        assert_eq!(app.session.current_frame, 2);
+        assert!((lamp_x(&app, 0) - 230.).abs() < 0.01);
+        assert!((lamp_x(&app, 1) - 260.).abs() < 0.01);
+        assert!((lamp_x(&app, 2) - 285.).abs() < 0.01);
+    }
+
+    #[test]
+    fn quick_stage_drag_selects_the_right_lamp_and_uses_the_release_position() {
+        let mut app = lamp_editor();
+        let ctx = Context::default();
+        let first = (app.session.current_layer_id, app.session.lights.selected);
+        add_light(&mut app, 1);
+        let second = (app.session.current_layer_id, app.session.lights.selected);
+        assert_ne!(first.0, second.0);
+        drag_lamp(&mut app, &ctx, 200., 300.);
+        app.session.timeline_cell_selection = Some((1, vec![(1, 0), (1, 3)]));
+        for (x, button) in [
+            (200., None),
+            (200., Some(true)),
+            (220., None),
+            (250., Some(false)),
+        ] {
+            pointer_event(&mut app, &ctx, x, button, true);
+        }
+        assert_eq!(
+            (app.session.current_layer_id, app.session.lights.selected),
+            first
+        );
+        assert!(app.session.timeline_cell_selection.is_none());
+        let lit =
+            q0s_format::raster::frame_lighting(&app.state.project, 1, 0, &RuntimeSceneState::new())
+                .unwrap();
+        assert!((lit.lights[0].position[0] - 250.).abs() < 0.01);
+        assert!((lit.lights[1].position[0] - 300.).abs() < 0.01);
+        app.session.current_layer_id = second.0;
+        sync_lamp_from_layer(&mut app);
+        assert_eq!(app.session.lights.selected, second.1);
+    }
+
+    #[test]
+    fn locked_lamp_layer_rejects_drag_without_inserting_keys() {
+        let mut app = lamp_editor();
+        app.session.current_frame = 8;
+        let key = q0s_format::v2::LayerKey::new(1, app.session.current_layer_id);
+        app.state
+            .project
+            .layer_metadata
+            .entry(key)
+            .or_default()
+            .locked = true;
+        let before = app.state.project.clone();
+        drag_lamp(&mut app, &Context::default(), 200., 250.);
+        assert_eq!(app.state.project, before);
+    }
+
+    #[test]
+    fn first_drag_on_a_held_frame_preserves_the_original_light_position() {
+        let mut app = lamp_editor();
+        let ctx = Context::default();
+        app.session.current_frame = 8;
+        drag_lamp(&mut app, &ctx, 200., 250.);
+        assert!((lamp_x(&app, 0) - 200.).abs() < 0.01);
+        assert!((lamp_x(&app, 8) - 250.).abs() < 0.01);
+    }
+
+    #[test]
+    fn repeated_lamp_motion_keeps_bounds_and_library_warm() {
+        let mut app = lamp_editor();
+        let ctx = Context::default();
+        let rev = (
+            app.active_project_tab_id().unwrap_or(0),
+            app.state.render_revision(),
+        );
+        let bounds = app
+            .textures
+            .runtime_bounds_cache(&app.state.project, Some(rev))
+            .unwrap();
+        let library = app.state.library_revision();
+        drag_lamp(&mut app, &ctx, 200., 300.);
+        assert!((lamp_x(&app, 0) - 300.).abs() < 0.01);
+        assert_eq!(app.state.library_revision(), library);
+        assert_eq!(app.state.render_revision(), rev.1);
+        let cached = app.textures.cached_runtime_bounds(rev).unwrap();
+        assert!(std::ptr::eq(bounds.as_ref(), cached));
+        let lit = q0s_format::raster::frame_lighting_with(
+            &app.state.project,
+            1,
+            0,
+            &RuntimeSceneState::new(),
+            Some(cached),
+        )
+        .unwrap();
+        assert!((lit.lights[0].position[0] - 300.).abs() < 0.01);
+    }
+
+    #[test]
+    #[ignore = "release timing of light dragging with unrelated vector assets"]
+    fn profile_lamp_drag() {
+        let mut app = lamp_editor();
+        let ctx = Context::default();
+        let q0s_format::v2::Asset::Vector(vector) = &app.state.project.assets[0] else {
+            panic!()
+        };
+        let template = vector.clone();
+        for asset_id in 2..=2001 {
+            app.state.project.assets.push(q0s_format::v2::Asset::Vector(
+                q0s_format::v2::VectorAsset {
+                    asset_id,
+                    ..template.clone()
+                },
+            ));
+        }
+        pointer(&mut app, &ctx, 200., None);
+        pointer(&mut app, &ctx, 200., Some(true));
+        pointer(&mut app, &ctx, 220., None);
+        let mut times = Vec::new();
+        for i in 0..115 {
+            let x = 221. + i as f32;
+            let start = std::time::Instant::now();
+            pointer(&mut app, &ctx, x, None);
+            let rev = (
+                app.active_project_tab_id().unwrap_or(0),
+                app.state.render_revision(),
+            );
+            let bounds = app
+                .textures
+                .runtime_bounds_cache(&app.state.project, Some(rev));
+            let lit = q0s_format::raster::frame_lighting_with(
+                &app.state.project,
+                1,
+                0,
+                &RuntimeSceneState::new(),
+                bounds.as_deref(),
+            )
+            .unwrap();
+            assert!((lit.lights[0].position[0] - x).abs() < 0.01);
+            if i >= 15 {
+                times.push(start.elapsed().as_micros());
+            }
+        }
+        times.sort_unstable();
+        eprintln!("lamp drag us p50={} p95={}", times[50], times[95]);
     }
 
     #[test]

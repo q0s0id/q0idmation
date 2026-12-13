@@ -22,6 +22,9 @@ A host is the program that runs q0lang and applies what it asks for. The runtime
 | file commands | reported only | not applied | ignored | yes |
 | mouse subscription table | yes | yes | yes | yes |
 | mouse events delivered to handlers | no | no | yes | no |
+| indexed data | yes | yes | yes | yes |
+| desktop key events | no | no | yes | no |
+| instance poses and point queries | no | no | yes | no |
 
 Analysing a single script cannot reproduce the shared variables that dependencies and earlier frames will have set. Test interactive projects in q0player. Everything here applies to vector v2 movies; old bitmap v1 movies and q0v videos do not run q0lang.
 
@@ -93,6 +96,17 @@ player.x = player.x + 10
 The example needs an instance called `player` in q0player. Writes to x/y apply after the script ends, as a temporary runtime transform; the project itself never changes. Both values must be finite numbers. Writing width, height or the bounds does not scale the instance: those are measured again.
 
 Within one script, writing `player.x` does not update `player.right`; the geometry is measured between runs. Compute limits from the starting bounds plus your own offset, as in the [movement recipe](examples.md).
+
+## instance animation from the root script
+
+`q0scene.pose! instance, x, y, sx, sy, radians, frame, alpha` controls one placement on the main timeline. Use a quoted instance name or its positive persistent id. The position is the registration point. Scale factors are absolute and may be negative to mirror the sprite. The angle is in radians and the frame is zero-based, clamped to the symbol’s last frame. Alpha runs from zero to one. The player applies the pose after the handler finishes. Use a plain symbol for a sprite whose frame the root controls.
+
+```q0lang
+import q0.scene
+q0scene.pose! "runner", 320, 220, -1, 1, 0, 5, 1
+```
+
+`q0scene.hide! "runner"` hides that copy until its next visible pose. `q0scene.hit("runner", mouse.x, mouse.y)` tests the current pose, including transparent pixels in bitmap and raster art.
 
 ## object scripts
 

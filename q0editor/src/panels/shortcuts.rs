@@ -60,6 +60,7 @@ impl Category {
             | C::ToolLine
             | C::ToolRectangle
             | C::ToolOval
+            | C::ToolPolygon
             | C::ToolBucket
             | C::ToolEyedropper
             | C::ToolText
@@ -75,6 +76,7 @@ impl Category {
             | C::Delete
             | C::SelectAll
             | C::ConvertToSymbol
+            | C::GroupSelection
             | C::BreakApart
             | C::FlipHorizontal
             | C::FlipVertical

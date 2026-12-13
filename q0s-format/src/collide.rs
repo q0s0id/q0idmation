@@ -586,6 +586,7 @@ pub fn layer_drawing(
         project,
         cache,
         within,
+        alpha_test: None,
         skip,
         drawing: Drawing::default(),
     };
@@ -614,6 +615,7 @@ pub fn instance_drawing(
         project,
         cache,
         within: None,
+        alpha_test: None,
         skip: 0,
         drawing: Drawing::default(),
     };
@@ -628,6 +630,41 @@ pub fn instance_drawing(
         );
     }
     walk.drawing
+}
+
+/// Point test of the actual instance, including transparent holes in its bitmaps.
+pub fn instance_hit(
+    project: &ProjectV2,
+    q0rg_id: u16,
+    frame: u16,
+    instance_id: u32,
+    scene: &RuntimeSceneState,
+    cache: &mut CollisionCache,
+    point: Vec2,
+) -> bool {
+    if instance_id == 0 {
+        return false;
+    }
+    let mut walk = Walk {
+        project,
+        cache,
+        within: Some(Bounds {
+            min: point,
+            max: point,
+        }),
+        alpha_test: Some(point),
+        skip: 0,
+        drawing: Drawing::default(),
+    };
+    walk.timeline(
+        q0rg_id,
+        frame,
+        Affine::IDENTITY,
+        scene,
+        0,
+        Pick::Instance(instance_id),
+    );
+    walk.drawing.object_at(point).is_some()
 }
 
 /// Where the placed object `instance_id` of q0rg `q0rg_id` stands at
@@ -717,6 +754,8 @@ struct Walk<'p, 'c> {
     project: &'p ProjectV2,
     cache: &'c mut CollisionCache,
     within: Option<Bounds>,
+    /// A precise sprite pick, separate from shape-based layer collisions.
+    alpha_test: Option<Vec2>,
     /// A top-level object to leave out; 0 leaves nothing out.
     skip: u32,
     drawing: Drawing,
@@ -869,6 +908,9 @@ impl Walk<'_, '_> {
                 .and_then(|pose| pose.binding_transform(placement.instance_id))
                 .unwrap_or_else(|| Affine::from_transform(active.transform));
             let key = InstanceKey::new(q0rg_id, placement.instance_id);
+            if scene.instance_alpha(key) <= 0.0 {
+                continue;
+            }
             let composed = Affine::compose(parent, scene.effective_affine(key, authored));
             if let Some(shapes) = morph
                 .as_ref()
@@ -890,6 +932,26 @@ impl Walk<'_, '_> {
             };
             match target {
                 Target::Asset(asset_id) => {
+                    if let Some(point) = self.alpha_test {
+                        let Some(inv) = composed.inverse() else {
+                            continue;
+                        };
+                        let local = inv.apply(point);
+                        let opaque = match project.assets.iter().find(|a| a.id() == asset_id) {
+                            Some(Asset::Bitmap(bitmap)) => bitmap.hits_local_point(local),
+                            Some(Asset::Raster(raster)) => {
+                                local.x.is_finite()
+                                    && local.y.is_finite()
+                                    && raster.pixel(local.x.floor() as i32, local.y.floor() as i32)
+                                        [3]
+                                        > 0
+                            }
+                            _ => true,
+                        };
+                        if !opaque {
+                            continue;
+                        }
+                    }
                     let deformed = match (rig, rig_pose.as_ref()) {
                         (Some(rig), Some(pose)) => project
                             .assets

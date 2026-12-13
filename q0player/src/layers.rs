@@ -188,6 +188,30 @@ impl HostQuery for LayerHost<'_> {
                     met.map_or(RuntimeValue::Null, RuntimeValue::String)
                 })
             }
+            ("q0scene.hit", [target, x, y]) => {
+                let id = match target {
+                    RuntimeValue::Number(id)
+                        if (1.0..=u32::MAX as f64).contains(id) && id.fract() == 0.0 =>
+                    {
+                        *id as u32
+                    }
+                    RuntimeValue::String(name) | RuntimeValue::Ident(name) => {
+                        instance_named(self.project, self.owner, name)
+                            .ok_or_else(|| format!("unknown instance {name}"))?
+                    }
+                    _ => return Err("q0scene.hit expects an instance name or id".into()),
+                };
+                let point = Vec2::new(number_arg(x, name)?, number_arg(y, name)?);
+                Ok(RuntimeValue::Bool(collide::instance_hit(
+                    self.project,
+                    self.owner,
+                    self.frame,
+                    id,
+                    self.scene,
+                    self.cache,
+                    point,
+                )))
+            }
             ("q0layer.hit", [layer, x, y]) => {
                 let ids = self.layers(layer, name)?;
                 let point = Vec2::new(number_arg(x, name)?, number_arg(y, name)?);

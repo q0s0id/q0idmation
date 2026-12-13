@@ -573,6 +573,9 @@ fn render_frame_source(
         .selected_text(q0rg_label(project, state.source_q0rg_id))
         .show_ui(ui, |ui| {
             for q0rg in &project.q0rgs {
+                if crate::graphics::is_group_q0rg(q0rg) {
+                    continue;
+                }
                 if ui
                     .selectable_value(
                         &mut state.source_q0rg_id,
@@ -737,7 +740,13 @@ fn q0rg_label(project: &ProjectV2, id: u16) -> String {
         .q0rgs
         .iter()
         .find(|q0rg| q0rg.q0rg_id == id)
-        .map(|q0rg| format!("{}  [q0rg {}]", q0rg.name, q0rg.q0rg_id))
+        .map(|q0rg| {
+            format!(
+                "{}  [q0rg {}]",
+                crate::graphics::display_q0rg_name(q0rg),
+                q0rg.q0rg_id
+            )
+        })
         .unwrap_or_else(|| format!("missing q0rg {id}"))
 }
 

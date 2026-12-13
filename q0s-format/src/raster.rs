@@ -755,6 +755,254 @@ pub fn placement_instance_metrics_with_cache(
     })
 }
 
+/// Interactive pointer hit-test for an active placement in `owner` coordinates.
+///
+/// Mirrors `placement_instance_metrics_with_cache` (same rig poses, variants,
+/// and runtime scene overrides), except that `Asset::Bitmap` (and `Asset::Raster`)
+/// only hit pixels with non-zero alpha (`alpha > 0`). Placement / `q0rg` opacity
+/// is intentionally ignored so invisible `q0rg` hitboxes (`opacity = 0`) remain
+/// interactive.
+#[allow(clippy::too_many_arguments)]
+pub fn placement_contains_point_with_cache(
+    project: &ProjectV2,
+    owner: u16,
+    placement: &Placement,
+    playback_start_frame: u16,
+    fx: PlacementFx,
+    local_frame: u16,
+    affine: Affine,
+    point_in_owner: Vec2,
+    scene: &RuntimeSceneState,
+    cache: &RuntimeBoundsCache,
+) -> bool {
+    placement_target_contains_point(
+        project,
+        owner,
+        placement,
+        playback_start_frame,
+        fx,
+        local_frame,
+        affine,
+        point_in_owner,
+        0,
+        scene,
+        Some(cache),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn placement_target_contains_point(
+    project: &ProjectV2,
+    host_q0rg_id: u16,
+    placement: &Placement,
+    playback_start_frame: u16,
+    resolved_fx: PlacementFx,
+    local_frame: u16,
+    composed: Affine,
+    point: Vec2,
+    depth: u8,
+    scene_state: &RuntimeSceneState,
+    cache: Option<&RuntimeBoundsCache>,
+) -> bool {
+    if depth > MAX_Q0RG_NESTING_DEPTH {
+        return false;
+    }
+    let rig = match cache {
+        Some(cache) => cache.rig(project, host_q0rg_id),
+        None => crate::rig::rig_for_q0rg(project, host_q0rg_id),
+    };
+    let rig_pose = rig.map(|rig| {
+        crate::rig::evaluate_rig(
+            rig,
+            f32::from(local_frame),
+            scene_state
+                .rig_overrides
+                .get(&host_q0rg_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+        )
+    });
+    let rig_pose = crate::parenting::merge_into(project, host_q0rg_id, local_frame, rig_pose);
+    let target = match (rig, rig_pose.as_ref()) {
+        (Some(rig), Some(pose)) => {
+            crate::rig::resolved_variant_target(rig, pose, placement.instance_id, placement.target)
+        }
+        _ => placement.target,
+    };
+    match target {
+        Target::Asset(asset_id) => {
+            let Some(asset) = (match cache {
+                Some(cache) => cache.asset(project, asset_id),
+                None => project.assets.iter().find(|asset| asset.id() == asset_id),
+            }) else {
+                return false;
+            };
+            match asset {
+                Asset::Bitmap(bitmap) => composed
+                    .inverse()
+                    .is_some_and(|inv| bitmap.hits_local_point(inv.apply(point))),
+                Asset::Raster(raster) => composed.inverse().is_some_and(|inv| {
+                    let local = inv.apply(point);
+                    local.x.is_finite()
+                        && local.y.is_finite()
+                        && raster.pixel(local.x.floor() as i32, local.y.floor() as i32)[3] > 0
+                }),
+                Asset::Rig(_) => false,
+                Asset::Vector(_) | Asset::Q0v(_) | Asset::Model(_) => {
+                    let deformed = match (asset, rig, rig_pose.as_ref()) {
+                        (Asset::Vector(vector), Some(rig), Some(pose)) => {
+                            crate::rig::deform_vector_for_instance(
+                                rig,
+                                pose,
+                                placement.instance_id,
+                                vector,
+                            )
+                            .map(Asset::Vector)
+                        }
+                        _ => None,
+                    };
+                    let local_bounds = if deformed.is_none() {
+                        cache
+                            .and_then(|c| c.assets.get(&asset_id).copied().flatten())
+                            .or_else(|| asset_stage_bounds(project, asset, Affine::IDENTITY))
+                    } else {
+                        asset_stage_bounds(
+                            project,
+                            deformed.as_ref().unwrap_or(asset),
+                            Affine::IDENTITY,
+                        )
+                    };
+                    let Some(local_bounds) = local_bounds else {
+                        return false;
+                    };
+                    if let Some(inv) = composed.inverse() {
+                        let local = inv.apply(point);
+                        let expanded = bounds_with_placement_fx(local_bounds, resolved_fx, 1.0);
+                        local.x >= expanded.min_x
+                            && local.x <= expanded.max_x
+                            && local.y >= expanded.min_y
+                            && local.y <= expanded.max_y
+                    } else {
+                        let world = bounds_with_placement_fx(
+                            local_bounds.transform(composed),
+                            resolved_fx,
+                            composed.uniform_scale(),
+                        );
+                        point.x >= world.min_x
+                            && point.x <= world.max_x
+                            && point.y >= world.min_y
+                            && point.y <= world.max_y
+                    }
+                }
+            }
+        }
+        Target::Q0rg(child_id) if child_id != host_q0rg_id => {
+            let child_frame = crate::v2::resolve_q0rg_playback_frame(
+                project,
+                child_id,
+                local_frame,
+                playback_start_frame,
+                resolved_fx.q0rg_playback,
+            );
+            let key = InstanceKey::new(host_q0rg_id, placement.instance_id);
+            let (child_frame, child_scene) = scene_state.child_context(key, child_frame);
+            q0rg_contains_point(
+                project,
+                child_id,
+                child_frame,
+                composed,
+                point,
+                depth + 1,
+                child_scene,
+                cache,
+            )
+        }
+        Target::Q0rg(_) => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn q0rg_contains_point(
+    project: &ProjectV2,
+    q0rg_id: u16,
+    frame: u16,
+    parent: Affine,
+    point: Vec2,
+    depth: u8,
+    scene_state: &RuntimeSceneState,
+    cache: Option<&RuntimeBoundsCache>,
+) -> bool {
+    if depth > MAX_Q0RG_NESTING_DEPTH {
+        return false;
+    }
+    let Some(q0rg) = (match cache {
+        Some(cache) => cache.q0rg(project, q0rg_id),
+        None => project.q0rgs.iter().find(|q0rg| q0rg.q0rg_id == q0rg_id),
+    }) else {
+        return false;
+    };
+    let local_frame = if q0rg.frame_count > 0 {
+        frame % q0rg.frame_count
+    } else {
+        0
+    };
+    let rig = match cache {
+        Some(cache) => cache.rig(project, q0rg_id),
+        None => crate::rig::rig_for_q0rg(project, q0rg_id),
+    };
+    let rig_pose = rig.map(|rig| {
+        crate::rig::evaluate_rig(
+            rig,
+            f32::from(local_frame),
+            scene_state
+                .rig_overrides
+                .get(&q0rg_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+        )
+    });
+    let rig_pose = crate::parenting::merge_into(project, q0rg_id, local_frame, rig_pose);
+    for layer in &q0rg.layers {
+        if !project.layer_is_visible(q0rg_id, layer.layer_id)
+            || project.layer_metadata(q0rg_id, layer.layer_id).kind == crate::v2::LayerKind::Mask
+        {
+            continue;
+        }
+        let states = match cache.and_then(|c| c.timelines.get(&(q0rg_id, layer.layer_id))) {
+            Some(timeline) => active_placement_states_with(layer, local_frame, timeline),
+            None => active_placement_states_at(layer, local_frame),
+        };
+        for active in states {
+            let Some(placement) = layer.placements.get(active.index) else {
+                continue;
+            };
+            let authored_affine = rig_pose
+                .as_ref()
+                .and_then(|pose| pose.binding_transform(placement.instance_id))
+                .unwrap_or_else(|| Affine::from_transform(active.transform));
+            let key = InstanceKey::new(q0rg_id, placement.instance_id);
+            let local_affine = scene_state.effective_affine(key, authored_affine);
+            let composed = Affine::compose(parent, local_affine);
+            if placement_target_contains_point(
+                project,
+                q0rg_id,
+                placement,
+                active.playback_start_frame,
+                active.fx,
+                local_frame,
+                composed,
+                point,
+                depth,
+                scene_state,
+                cache,
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn runtime_instance_metrics_impl(
     project: &ProjectV2,
     host_q0rg_id: u16,
@@ -883,7 +1131,10 @@ fn find_runtime_instance<'p>(
                 let Some(layer) = q0rg.layers.get(layer_idx) else {
                     continue;
                 };
-                if !project.layer_is_visible(host_q0rg_id, layer.layer_id) {
+                if !scene_state
+                    .layer_look(project, host_q0rg_id, layer.layer_id)
+                    .visible
+                {
                     continue;
                 }
                 let states = match cache.timelines.get(&(host_q0rg_id, layer.layer_id)) {
@@ -918,7 +1169,9 @@ fn find_runtime_instance<'p>(
             .placements
             .iter()
             .any(|placement| placement.instance_id == instance_id)
-            || !project.layer_is_visible(host_q0rg_id, layer.layer_id)
+            || !scene_state
+                .layer_look(project, host_q0rg_id, layer.layer_id)
+                .visible
         {
             continue;
         }
@@ -1441,11 +1694,67 @@ pub struct FrameRasterizer<'a> {
 
 impl<'a> FrameRasterizer<'a> {
     pub fn new(project: &'a ProjectV2) -> Self {
+        let mut timelines = HashMap::new();
+        let mut dynamic_q0rgs = HashSet::new();
+        for q0rg in &project.q0rgs {
+            for layer in &q0rg.layers {
+                if layer.placements.len() > 16 {
+                    timelines.insert((q0rg.q0rg_id, layer.layer_id), LayerTimeline::new(layer));
+                }
+            }
+        }
+        // Mark any q0rg whose subtree contains a Q0v video, 3D model, or rig
+        // so the static FX tile cache only caches deterministic static artwork.
+        let q0v_or_3d_assets: HashSet<u16> = project
+            .assets
+            .iter()
+            .filter_map(|asset| match asset {
+                Asset::Q0v(v) => Some(v.asset_id),
+                Asset::Model(m) => Some(m.asset_id),
+                Asset::Rig(r) => Some(r.asset_id),
+                _ => None,
+            })
+            .collect();
+        for q0rg in &project.q0rgs {
+            let has_direct = q0rg.layers.iter().any(|layer| {
+                layer.placements.iter().any(|pl| {
+                    pl.fx.three.is_some()
+                        || matches!(pl.target, Target::Asset(id) if q0v_or_3d_assets.contains(&id))
+                })
+            });
+            if has_direct {
+                dynamic_q0rgs.insert(q0rg.q0rg_id);
+            }
+        }
+        // Propagate transitively up to parent q0rgs.
+        loop {
+            let mut changed = false;
+            for q0rg in &project.q0rgs {
+                if dynamic_q0rgs.contains(&q0rg.q0rg_id) {
+                    continue;
+                }
+                let references_dynamic = q0rg.layers.iter().any(|layer| {
+                    layer.placements.iter().any(|pl| {
+                        matches!(pl.target, Target::Q0rg(child) if dynamic_q0rgs.contains(&child))
+                    })
+                });
+                if references_dynamic {
+                    dynamic_q0rgs.insert(q0rg.q0rg_id);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
         Self {
             project,
             cache: FrameRasterCache {
                 bounds: RuntimeBoundsCache::new(project),
                 appearances: Mutex::new(AppearanceTiles::default()),
+                fx_tiles: Mutex::new(CachedFxTiles::default()),
+                timelines,
+                dynamic_q0rgs,
             },
         }
     }
@@ -1479,6 +1788,154 @@ impl<'a> FrameRasterizer<'a> {
 struct FrameRasterCache {
     bounds: RuntimeBoundsCache,
     appearances: Mutex<AppearanceTiles>,
+    fx_tiles: Mutex<CachedFxTiles>,
+    timelines: HashMap<(u16, u16), LayerTimeline>,
+    dynamic_q0rgs: HashSet<u16>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CachedFxTileKey {
+    q0rg_id: u16,
+    layer_id: u16,
+    placement_index: usize,
+    target_frame: u16,
+    composed_bits: [u32; 6],
+    fx_hash: u64,
+    tile_rect: (u32, u32, u32, u32),
+}
+
+struct CachedFxTileValue {
+    /// Tightly cropped offset relative to `tile_rect`'s `(min_x, min_y)`.
+    offset_x: u32,
+    offset_y: u32,
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
+#[derive(Default)]
+struct CachedFxTiles {
+    entries: VecDeque<(CachedFxTileKey, Arc<CachedFxTileValue>)>,
+    bytes: usize,
+}
+
+impl CachedFxTiles {
+    fn get(&mut self, key: CachedFxTileKey) -> Option<Arc<CachedFxTileValue>> {
+        let index = self.entries.iter().position(|(cached, _)| *cached == key)?;
+        let entry = self.entries.remove(index)?;
+        let tile = Arc::clone(&entry.1);
+        self.entries.push_back(entry);
+        Some(tile)
+    }
+
+    fn insert(&mut self, key: CachedFxTileKey, tile: Arc<CachedFxTileValue>) {
+        const MAX_BYTES: usize = 96 * 1024 * 1024;
+        const MAX_TILES: usize = 32;
+        let bytes = tile.rgba.capacity();
+        if bytes > MAX_BYTES {
+            return;
+        }
+        while self.bytes + bytes > MAX_BYTES || self.entries.len() >= MAX_TILES {
+            let Some((_, old)) = self.entries.pop_front() else {
+                break;
+            };
+            self.bytes = self.bytes.saturating_sub(old.rgba.capacity());
+        }
+        self.entries.push_back((key, tile));
+        self.bytes += bytes;
+    }
+}
+
+fn hash_visual_fx(fx: PlacementFx) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    if let Some(blur) = fx.blur {
+        1u8.hash(&mut hasher);
+        blur.radius_x.to_bits().hash(&mut hasher);
+        blur.radius_y.to_bits().hash(&mut hasher);
+        blur.quality.hash(&mut hasher);
+    } else {
+        0u8.hash(&mut hasher);
+    }
+    if let Some(glow) = fx.glow {
+        1u8.hash(&mut hasher);
+        [glow.color.r, glow.color.g, glow.color.b, glow.color.a].hash(&mut hasher);
+        glow.radius_x.to_bits().hash(&mut hasher);
+        glow.radius_y.to_bits().hash(&mut hasher);
+        glow.strength.to_bits().hash(&mut hasher);
+        glow.quality.hash(&mut hasher);
+    } else {
+        0u8.hash(&mut hasher);
+    }
+    if let Some(shadow) = fx.shadow {
+        1u8.hash(&mut hasher);
+        [
+            shadow.color.r,
+            shadow.color.g,
+            shadow.color.b,
+            shadow.color.a,
+        ]
+        .hash(&mut hasher);
+        shadow.blur_radius.to_bits().hash(&mut hasher);
+        shadow.offset_x.to_bits().hash(&mut hasher);
+        shadow.offset_y.to_bits().hash(&mut hasher);
+        shadow.strength.to_bits().hash(&mut hasher);
+        shadow.quality.hash(&mut hasher);
+    } else {
+        0u8.hash(&mut hasher);
+    }
+    if let Some(outline) = fx.outline {
+        1u8.hash(&mut hasher);
+        [
+            outline.color.r,
+            outline.color.g,
+            outline.color.b,
+            outline.color.a,
+        ]
+        .hash(&mut hasher);
+        outline.width.to_bits().hash(&mut hasher);
+    } else {
+        0u8.hash(&mut hasher);
+    }
+    if let Some(tint) = fx.tint {
+        1u8.hash(&mut hasher);
+        [tint.color.r, tint.color.g, tint.color.b, tint.color.a].hash(&mut hasher);
+        tint.amount.to_bits().hash(&mut hasher);
+    } else {
+        0u8.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+impl FrameRasterCache {
+    fn active_placements(
+        &self,
+        q0rg_id: u16,
+        layer: &crate::v2::Layer,
+        frame: u16,
+    ) -> Vec<ActivePlacementState> {
+        if let Some(timeline) = self.timelines.get(&(q0rg_id, layer.layer_id)) {
+            active_placement_states_with(layer, frame, timeline)
+        } else {
+            active_placement_states_at(layer, frame)
+        }
+    }
+
+    fn fx_tile(
+        &self,
+        key: CachedFxTileKey,
+        build: impl FnOnce() -> Option<CachedFxTileValue>,
+    ) -> Option<Arc<CachedFxTileValue>> {
+        if let Some(tile) = self.fx_tiles.lock().unwrap().get(key) {
+            return Some(tile);
+        }
+        let tile = Arc::new(build()?);
+        let mut cache = self.fx_tiles.lock().unwrap();
+        Some(cache.get(key).unwrap_or_else(|| {
+            cache.insert(key, Arc::clone(&tile));
+            tile
+        }))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2369,6 +2826,37 @@ fn light_pixel(pixel: &mut [u8], value: &[f32; 6]) {
     pixel[3] = (lit_alpha * 255.0).round() as u8;
 }
 
+fn normalize_visual_fx(mut fx: PlacementFx) -> PlacementFx {
+    if fx
+        .blur
+        .is_some_and(|blur| blur.radius_x <= 0.5 && blur.radius_y <= 0.5)
+    {
+        fx.blur = None;
+    }
+    if fx
+        .glow
+        .is_some_and(|glow| glow.strength <= 1.0e-6 || glow.color.a == 0)
+    {
+        fx.glow = None;
+    }
+    if fx
+        .shadow
+        .is_some_and(|shadow| shadow.strength <= 1.0e-6 || shadow.color.a == 0)
+    {
+        fx.shadow = None;
+    }
+    if fx
+        .outline
+        .is_some_and(|outline| outline.width <= 0.0 || outline.color.a == 0)
+    {
+        fx.outline = None;
+    }
+    if fx.tint.is_some_and(|tint| tint.amount <= 1.0e-6) {
+        fx.tint = None;
+    }
+    fx
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_layer_contents(
     project: &ProjectV2,
@@ -2386,10 +2874,19 @@ fn render_layer_contents(
     cache: Option<&FrameRasterCache>,
 ) {
     let shape_morph = crate::shape_tween::project_layer_morph(project, layer, local_frame);
-    for active in active_placement_states_at(layer, local_frame) {
+    let active_states = match cache {
+        Some(cache) => cache.active_placements(q0rg_id, layer, local_frame),
+        None => active_placement_states_at(layer, local_frame),
+    };
+    for mut active in active_states {
         let Some(placement) = layer.placements.get(active.index) else {
             continue;
         };
+        active.fx.opacity *=
+            scene_state.instance_alpha(InstanceKey::new(q0rg_id, placement.instance_id));
+        if active.fx.opacity <= 0.0 {
+            continue;
+        }
         let morphed = shape_morph
             .as_ref()
             .and_then(|morph| morph.for_placement(active.index));
@@ -2398,11 +2895,12 @@ fn render_layer_contents(
             .unwrap_or_else(|| Affine::from_transform(active.transform));
         let key = InstanceKey::new(q0rg_id, placement.instance_id);
         let local_affine = scene_state.effective_affine(key, authored_affine);
+        let visual_fx = normalize_visual_fx(active.fx);
         if three_pass::take(
             project,
             q0rg_id,
             placement,
-            &active.fx,
+            &visual_fx,
             parent,
             local_affine,
             local_frame,
@@ -2412,13 +2910,13 @@ fn render_layer_contents(
             continue;
         }
         let composed = Affine::compose(parent, local_affine);
-        if active.fx.is_identity() {
+        if visual_fx.is_identity() {
             render_placement_target(
                 project,
                 q0rg_id,
                 placement,
                 active.playback_start_frame,
-                active.fx,
+                visual_fx,
                 local_frame,
                 composed,
                 buffer,
@@ -2433,11 +2931,122 @@ fn render_layer_contents(
                 cache,
             );
         } else {
+            let has_spatial_fx = visual_fx.blur.is_some()
+                || visual_fx.glow.is_some()
+                || visual_fx.shadow.is_some()
+                || visual_fx.outline.is_some();
+
+            // Zero-allocation direct path for single non-overlapping assets that
+            // only apply opacity, tint, and/or blend mode (e.g. hundreds of
+            // tinted Add-blended particle sparks or a fading video layer).
+            if !has_spatial_fx
+                && morphed.is_none()
+                && rig_pose.is_none()
+                && matches!(placement.target, Target::Asset(_))
+            {
+                if let Target::Asset(id) = placement.target {
+                    if let Some(asset) = project.assets.iter().find(|asset| asset.id() == id) {
+                        match asset {
+                            Asset::Vector(v)
+                                if v.stroke.is_none()
+                                    && !project.asset_appearances.contains_key(&id) =>
+                            {
+                                if let Some(mut fill) = v.fill {
+                                    if let Some(tint) =
+                                        visual_fx.tint.filter(|tint| tint.amount > 1.0e-6)
+                                    {
+                                        let amount = tint.amount.clamp(0.0, 1.0);
+                                        let inv = 1.0 - amount;
+                                        fill.r = (f32::from(fill.r) * inv
+                                            + f32::from(tint.color.r) * amount)
+                                            .round()
+                                            .clamp(0.0, 255.0)
+                                            as u8;
+                                        fill.g = (f32::from(fill.g) * inv
+                                            + f32::from(tint.color.g) * amount)
+                                            .round()
+                                            .clamp(0.0, 255.0)
+                                            as u8;
+                                        fill.b = (f32::from(fill.b) * inv
+                                            + f32::from(tint.color.b) * amount)
+                                            .round()
+                                            .clamp(0.0, 255.0)
+                                            as u8;
+                                    }
+                                    let alpha = (f32::from(fill.a) * visual_fx.opacity)
+                                        .round()
+                                        .clamp(0.0, 255.0)
+                                        as u8;
+                                    if alpha > 0 {
+                                        three_pass::flush(project, buffer);
+                                        let contours: Vec<Vec<Vec2>> = v
+                                            .paths
+                                            .iter()
+                                            .filter(|path| path.closed)
+                                            .map(|path| {
+                                                flatten_path(path, FLATTEN_SAMPLES)
+                                                    .iter()
+                                                    .map(|point| composed.apply(*point))
+                                                    .collect()
+                                            })
+                                            .collect();
+                                        scanline_fill_multi_blended(
+                                            &contours,
+                                            Rgba { a: alpha, ..fill },
+                                            visual_fx.blend_mode,
+                                            buffer,
+                                            w,
+                                            h,
+                                        );
+                                    }
+                                    continue;
+                                }
+                            }
+                            Asset::Bitmap(b) if visual_fx.tint.is_none() => {
+                                three_pass::flush(project, buffer);
+                                rasterize_bitmap_blended(
+                                    b,
+                                    composed,
+                                    visual_fx.blend_mode,
+                                    visual_fx.opacity,
+                                    buffer,
+                                    w,
+                                    h,
+                                );
+                                continue;
+                            }
+                            Asset::Q0v(v) if visual_fx.tint.is_none() => {
+                                three_pass::flush(project, buffer);
+                                let elapsed =
+                                    local_frame.saturating_sub(active.playback_start_frame);
+                                if let Some(bitmap) = video::frame(v, elapsed, project.meta.fps) {
+                                    rasterize_bitmap_blended(
+                                        &bitmap,
+                                        composed,
+                                        visual_fx.blend_mode,
+                                        visual_fx.opacity,
+                                        buffer,
+                                        w,
+                                        h,
+                                    );
+                                }
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
+            let active_normalized = ActivePlacementState {
+                fx: visual_fx,
+                ..active
+            };
             let tile = fx_tile(
                 project,
                 q0rg_id,
                 placement,
-                &active,
+                &active_normalized,
                 local_frame,
                 composed,
                 depth,
@@ -2454,6 +3063,147 @@ fn render_layer_contents(
                 FxTile::Unknown => (0, 0, w, h),
             };
             let (tile_w, tile_h) = (max_x - min_x, max_y - min_y);
+
+            // Cache static isolated/filtered placements (glow/blur/shadow/outline,
+            // or isolated Q0rg groups such as translucent static background glows)
+            // across frames in `FrameRasterCache`.
+            let cacheable_fx_key = if (has_spatial_fx
+                || visual_fx.tint.is_some()
+                || matches!(placement.target, Target::Q0rg(_)))
+                && morphed.is_none()
+                && rig_pose.is_none()
+                && rig_overrides.is_empty()
+                && scene_state.is_empty()
+                && visual_fx.three.is_none()
+            {
+                cache.and_then(|c| {
+                    let target_frame = match placement.target {
+                        Target::Asset(id) => {
+                            let is_static = project
+                                .assets
+                                .iter()
+                                .find(|a| a.id() == id)
+                                .is_some_and(|a| {
+                                    !matches!(a, Asset::Q0v(_) | Asset::Model(_) | Asset::Rig(_))
+                                });
+                            is_static.then_some(0u16)?
+                        }
+                        Target::Q0rg(child_id)
+                            if child_id != q0rg_id && !c.dynamic_q0rgs.contains(&child_id) =>
+                        {
+                            crate::v2::resolve_q0rg_playback_frame(
+                                project,
+                                child_id,
+                                local_frame,
+                                active.playback_start_frame,
+                                visual_fx.q0rg_playback,
+                            )
+                        }
+                        _ => return None,
+                    };
+                    let pixel_fx = normalize_visual_fx(placement_fx_in_pixels(
+                        visual_fx,
+                        composed.uniform_scale(),
+                    ));
+                    Some((
+                        CachedFxTileKey {
+                            q0rg_id,
+                            layer_id: layer.layer_id,
+                            placement_index: active.index,
+                            target_frame,
+                            composed_bits: [
+                                composed.a11.to_bits(),
+                                composed.a12.to_bits(),
+                                composed.a21.to_bits(),
+                                composed.a22.to_bits(),
+                                composed.tx.to_bits(),
+                                composed.ty.to_bits(),
+                            ],
+                            fx_hash: hash_visual_fx(pixel_fx),
+                            tile_rect: (min_x, min_y, tile_w, tile_h),
+                        },
+                        pixel_fx,
+                    ))
+                })
+            } else {
+                None
+            };
+
+            if let (Some(c), Some((fx_key, pixel_fx))) = (cache, cacheable_fx_key) {
+                three_pass::flush(project, buffer);
+                if let Some(cached_tile) = c.fx_tile(fx_key, || {
+                    let mut source = vec![0u8; tile_w as usize * tile_h as usize * 4];
+                    render_placement_target(
+                        project,
+                        q0rg_id,
+                        placement,
+                        active.playback_start_frame,
+                        visual_fx,
+                        local_frame,
+                        tile_shift(min_x, min_y, composed),
+                        &mut source,
+                        tile_w,
+                        tile_h,
+                        depth,
+                        rig_overrides,
+                        scene_state,
+                        crate::rig::rig_for_q0rg(project, q0rg_id),
+                        rig_pose,
+                        morphed,
+                        cache,
+                    );
+                    let (body_min_x, body_min_y, body_max_x, body_max_y) =
+                        rgba_alpha_bounds(&source, tile_w, tile_h)?;
+                    let outline_padding = pixel_fx
+                        .outline
+                        .filter(|outline| outline.width > 0.0 && outline.color.a > 0)
+                        .map_or(0, |outline| {
+                            (outline.width * OUTLINE_SAMPLE_SCALE.with(|scale| scale.get())).ceil()
+                                as u32
+                                + 2
+                        });
+                    let padding = placement_fx_padding(pixel_fx).max(outline_padding);
+                    let sub_x0 = body_min_x.saturating_sub(padding);
+                    let sub_y0 = body_min_y.saturating_sub(padding);
+                    let sub_x1 = body_max_x.saturating_add(padding).min(tile_w);
+                    let sub_y1 = body_max_y.saturating_add(padding).min(tile_h);
+                    let sub_w = sub_x1.saturating_sub(sub_x0);
+                    let sub_h = sub_y1.saturating_sub(sub_y0);
+                    if sub_w == 0 || sub_h == 0 {
+                        return None;
+                    }
+                    let group = if sub_x0 == 0 && sub_y0 == 0 && sub_w == tile_w && sub_h == tile_h
+                    {
+                        build_visual_fx_group(&source, tile_w, tile_h, pixel_fx, pixel_fx.outline)
+                    } else {
+                        let src_sub =
+                            copy_rgba_rect(&source, tile_w, sub_x0, sub_y0, sub_x1, sub_y1);
+                        build_visual_fx_group(&src_sub, sub_w, sub_h, pixel_fx, pixel_fx.outline)
+                    };
+                    let crop = crop_rgba_alpha(&group, sub_w, sub_h)?;
+                    Some(CachedFxTileValue {
+                        offset_x: sub_x0 + crop.x,
+                        offset_y: sub_y0 + crop.y,
+                        width: crop.width,
+                        height: crop.height,
+                        rgba: crop.rgba,
+                    })
+                }) {
+                    composite_rgba_rect_with_blend(
+                        buffer,
+                        w,
+                        min_x + cached_tile.offset_x,
+                        min_y + cached_tile.offset_y,
+                        &cached_tile.rgba,
+                        cached_tile.width,
+                        cached_tile.height,
+                        visual_fx.blend_mode,
+                        visual_fx.opacity,
+                    );
+                }
+                continue;
+            }
+
             let mut source = vec![0u8; tile_w as usize * tile_h as usize * 4];
             let scoped =
                 three_pass::begin_scope(&source, tile_w, tile_h, min_x as f32, min_y as f32);
@@ -2462,7 +3212,7 @@ fn render_layer_contents(
                 q0rg_id,
                 placement,
                 active.playback_start_frame,
-                active.fx,
+                visual_fx,
                 local_frame,
                 tile_shift(min_x, min_y, composed),
                 &mut source,
@@ -2480,16 +3230,17 @@ fn render_layer_contents(
                 three_pass::end(project, &mut source);
             }
             three_pass::flush(project, buffer);
-            let mut destination = copy_rgba_rect(buffer, w, min_x, min_y, max_x, max_y);
-            apply_placement_fx(
-                &mut destination,
+            apply_placement_fx_into_rect(
+                buffer,
+                w,
+                min_x,
+                min_y,
                 &source,
                 tile_w,
                 tile_h,
-                active.fx,
+                visual_fx,
                 composed.uniform_scale(),
             );
-            write_rgba_rect(buffer, w, min_x, min_y, max_x, max_y, &destination);
         }
     }
 }
@@ -2611,9 +3362,23 @@ fn render_masked_layer_contents(
 ) {
     let shape_morph = crate::shape_tween::project_layer_morph(project, layer, local_frame);
     let mut projected_mask_bounds = None;
-    for active in active_placement_states_at(layer, local_frame) {
+    let active_states = match cache {
+        Some(cache) => cache.active_placements(q0rg_id, layer, local_frame),
+        None => active_placement_states_at(layer, local_frame),
+    };
+    for mut active in active_states {
         let Some(placement) = layer.placements.get(active.index) else {
             continue;
+        };
+        active.fx.opacity *=
+            scene_state.instance_alpha(InstanceKey::new(q0rg_id, placement.instance_id));
+        if active.fx.opacity <= 0.0 {
+            continue;
+        }
+        let visual_fx = normalize_visual_fx(active.fx);
+        let active = ActivePlacementState {
+            fx: visual_fx,
+            ..active
         };
         let morphed = shape_morph
             .as_ref()
@@ -2928,28 +3693,39 @@ fn composite_mask_color(
     let width_i = width as i32;
     let height_i = height as i32;
     let strength = strength.max(0.0);
-    if color.a == 0 || strength <= 0.0 {
+    if color.a == 0 || strength <= 0.0 || width_i == 0 || height_i == 0 {
         return;
     }
-    for sy in 0..height_i {
-        let dy = sy + offset_y;
-        if dy < 0 || dy >= height_i {
-            continue;
+    let scale = (f32::from(color.a) / 255.0) * strength;
+    let alpha_lut: [u8; 256] = std::array::from_fn(|m| {
+        if m == 0 {
+            0
+        } else {
+            (m as f32 * scale).round().clamp(0.0, 255.0) as u8
         }
-        for sx in 0..width_i {
-            let dx = sx + offset_x;
-            if dx < 0 || dx >= width_i {
+    });
+    let sy_start = (-offset_y).max(0);
+    let sy_end = (height_i - offset_y).min(height_i);
+    let sx_start = (-offset_x).max(0);
+    let sx_end = (width_i - offset_x).min(width_i);
+    if sy_start >= sy_end || sx_start >= sx_end {
+        return;
+    }
+    let w_usize = width as usize;
+    for sy in sy_start..sy_end {
+        let dy = (sy + offset_y) as usize;
+        let src_row = sy as usize * w_usize;
+        let dst_row = dy * w_usize;
+        for sx in sx_start..sx_end {
+            let m = mask[src_row + sx as usize];
+            if m == 0 {
                 continue;
             }
-            let source_index = sy as usize * width as usize + sx as usize;
-            let mask_alpha = f32::from(mask[source_index]) / 255.0;
-            if mask_alpha <= 0.0 {
+            let alpha = alpha_lut[usize::from(m)];
+            if alpha == 0 {
                 continue;
             }
-            let alpha = (mask_alpha * (f32::from(color.a) / 255.0) * strength * 255.0)
-                .round()
-                .clamp(0.0, 255.0) as u8;
-            let destination = ((dy as u32 * width + dx as u32) * 4) as usize;
+            let destination = (dst_row + (sx + offset_x) as usize) * 4;
             blend_pixel(
                 target,
                 destination,
@@ -2987,42 +3763,139 @@ fn composite_rgba_with_blend(destination: &mut [u8], source: &[u8], mode: BlendM
     if opacity <= 0.0 {
         return;
     }
+    let full_opacity = opacity >= 1.0 - 1.0e-6;
+    let opacity_lut: [u8; 256] = if full_opacity {
+        std::array::from_fn(|i| i as u8)
+    } else {
+        std::array::from_fn(|i| (i as f32 * opacity).round().clamp(0.0, 255.0) as u8)
+    };
+
+    if mode == BlendMode::Normal {
+        for (dst, src) in destination
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(source.as_chunks::<4>().0.iter())
+        {
+            let sa_u8 = opacity_lut[usize::from(src[3])];
+            if sa_u8 == 0 {
+                continue;
+            }
+            if sa_u8 == 255 {
+                dst[0] = src[0];
+                dst[1] = src[1];
+                dst[2] = src[2];
+                dst[3] = 255;
+                continue;
+            }
+            let da_u8 = dst[3];
+            if da_u8 == 0 {
+                dst[0] = src[0];
+                dst[1] = src[1];
+                dst[2] = src[2];
+                dst[3] = sa_u8;
+                continue;
+            }
+            let sa = u32::from(sa_u8);
+            let inv_sa = 255 - sa;
+            if da_u8 == 255 {
+                dst[0] = ((u32::from(src[0]) * sa + u32::from(dst[0]) * inv_sa + 127) / 255) as u8;
+                dst[1] = ((u32::from(src[1]) * sa + u32::from(dst[1]) * inv_sa + 127) / 255) as u8;
+                dst[2] = ((u32::from(src[2]) * sa + u32::from(dst[2]) * inv_sa + 127) / 255) as u8;
+                continue;
+            }
+            let da = u32::from(da_u8);
+            let out_a_num = sa * 255 + da * inv_sa;
+            let half = out_a_num / 2;
+            dst[0] = ((u32::from(src[0]) * sa * 255 + u32::from(dst[0]) * da * inv_sa + half)
+                / out_a_num) as u8;
+            dst[1] = ((u32::from(src[1]) * sa * 255 + u32::from(dst[1]) * da * inv_sa + half)
+                / out_a_num) as u8;
+            dst[2] = ((u32::from(src[2]) * sa * 255 + u32::from(dst[2]) * da * inv_sa + half)
+                / out_a_num) as u8;
+            dst[3] = ((out_a_num + 127) / 255) as u8;
+        }
+        return;
+    }
+
     for (dst, src) in destination
         .as_chunks_mut::<4>()
         .0
         .iter_mut()
         .zip(source.as_chunks::<4>().0.iter())
     {
-        if mode == BlendMode::Normal && opacity == 1.0 && src[3] == 255 {
-            dst.copy_from_slice(src);
+        if src[3] == 0 {
             continue;
         }
         let sa = (f32::from(src[3]) * opacity / 255.0).clamp(0.0, 1.0);
         if sa <= 0.0 {
             continue;
         }
-        let da = f32::from(dst[3]) / 255.0;
+        let da_u8 = dst[3];
+        if da_u8 == 0 {
+            dst[0] = src[0];
+            dst[1] = src[1];
+            dst[2] = src[2];
+            dst[3] = (sa * 255.0).round().clamp(0.0, 255.0) as u8;
+            continue;
+        }
+        if da_u8 == 255 {
+            let inv_sa = 1.0 - sa;
+            for channel in 0..3 {
+                let mixed = blend_channel(mode, dst[channel], src[channel]);
+                dst[channel] = (f32::from(mixed) * sa + f32::from(dst[channel]) * inv_sa)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+            }
+            continue;
+        }
+        let da = f32::from(da_u8) / 255.0;
         let out_a = sa + da * (1.0 - sa);
         if out_a <= 0.0 {
             dst.copy_from_slice(&[0, 0, 0, 0]);
             continue;
         }
+        let inv_out_a = 1.0 / out_a;
         for channel in 0..3 {
-            let blended = if da <= 0.0 {
-                src[channel]
-            } else {
-                let mixed = blend_channel(mode, dst[channel], src[channel]);
-                (f32::from(src[channel]) * (1.0 - da) + f32::from(mixed) * da)
-                    .round()
-                    .clamp(0.0, 255.0) as u8
-            };
+            let mixed = blend_channel(mode, dst[channel], src[channel]);
+            let blended = (f32::from(src[channel]) * (1.0 - da) + f32::from(mixed) * da)
+                .round()
+                .clamp(0.0, 255.0) as u8;
             let source_premul = f32::from(blended) * sa;
             let destination_premul = f32::from(dst[channel]) * da * (1.0 - sa);
-            dst[channel] = ((source_premul + destination_premul) / out_a)
+            dst[channel] = ((source_premul + destination_premul) * inv_out_a)
                 .round()
                 .clamp(0.0, 255.0) as u8;
         }
         dst[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn composite_rgba_rect_with_blend(
+    destination: &mut [u8],
+    destination_width: u32,
+    min_x: u32,
+    min_y: u32,
+    source: &[u8],
+    tile_width: u32,
+    tile_height: u32,
+    mode: BlendMode,
+    opacity: f32,
+) {
+    let row_bytes = tile_width as usize * 4;
+    if row_bytes == 0 || tile_height == 0 || opacity <= 0.0 {
+        return;
+    }
+    for row in 0..tile_height as usize {
+        let dst_start = ((min_y as usize + row) * destination_width as usize + min_x as usize) * 4;
+        let src_start = row * row_bytes;
+        composite_rgba_with_blend(
+            &mut destination[dst_start..dst_start + row_bytes],
+            &source[src_start..src_start + row_bytes],
+            mode,
+            opacity,
+        );
     }
 }
 
@@ -3069,6 +3942,7 @@ fn copy_rgba_rect(
     out
 }
 
+#[cfg(test)]
 fn write_rgba_rect(
     destination: &mut [u8],
     destination_width: u32,
@@ -3120,20 +3994,35 @@ fn placement_fx_in_pixels(fx: PlacementFx, scale: f32) -> PlacementFx {
 }
 
 fn placement_fx_padding(fx: PlacementFx) -> u32 {
-    let mut extent = fx.outline.map_or(0.0, |outline| {
-        outline.width * OUTLINE_SAMPLE_SCALE.with(|scale| scale.get())
-    });
-    if let Some(blur) = fx.blur {
+    let mut extent = fx
+        .outline
+        .filter(|outline| outline.width > 0.0 && outline.color.a > 0)
+        .map_or(0.0, |outline| {
+            outline.width * OUTLINE_SAMPLE_SCALE.with(|scale| scale.get())
+        });
+    if let Some(blur) = fx
+        .blur
+        .filter(|blur| blur.radius_x > 0.5 || blur.radius_y > 0.5)
+    {
         extent = extent.max(blur.radius_x.max(blur.radius_y));
     }
-    if let Some(glow) = fx.glow {
+    if let Some(glow) = fx
+        .glow
+        .filter(|glow| glow.strength > 1.0e-6 && glow.color.a > 0)
+    {
         extent = extent.max(glow.radius_x.max(glow.radius_y));
     }
-    if let Some(shadow) = fx.shadow {
+    if let Some(shadow) = fx
+        .shadow
+        .filter(|shadow| shadow.strength > 1.0e-6 && shadow.color.a > 0)
+    {
         extent = extent.max(
             placement_blur_support(shadow.blur_radius, shadow.quality)
                 + shadow.offset_x.abs().max(shadow.offset_y.abs()),
         );
+    }
+    if extent <= 0.0 {
+        return 0;
     }
     extent.ceil().clamp(0.0, (u32::MAX - 2) as f32) as u32 + 2
 }
@@ -3142,20 +4031,22 @@ thread_local! {
     static OUTLINE_SAMPLE_SCALE: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
 }
 
-fn apply_visual_fx(
-    destination: &mut [u8],
+fn build_visual_fx_group(
     source: &[u8],
     width: u32,
     height: u32,
     fx: PlacementFx,
     outline: Option<crate::v2::Outline2d>,
-) {
+) -> Vec<u8> {
     // Tint changes RGB only. Keep source coverage and holes exactly intact.
     let tinted_source;
     let source = if let Some(tint) = fx.tint.filter(|tint| tint.amount > 1.0e-6) {
         let amount = tint.amount.clamp(0.0, 1.0);
         let mut tinted = source.to_vec();
         for pixel in tinted.as_chunks_mut::<4>().0.iter_mut() {
+            if pixel[3] == 0 {
+                continue;
+            }
             for (channel, color) in
                 pixel[..3]
                     .iter_mut()
@@ -3171,10 +4062,39 @@ fn apply_visual_fx(
     } else {
         source
     };
+
+    let active_shadow = fx
+        .shadow
+        .filter(|shadow| shadow.strength > 1.0e-6 && shadow.color.a > 0);
+    let active_glow = fx
+        .glow
+        .filter(|glow| glow.strength > 1.0e-6 && glow.color.a > 0);
+    let active_outline = outline.filter(|outline| outline.width > 0.0 && outline.color.a > 0);
+    let active_blur = fx
+        .blur
+        .filter(|blur| blur.radius_x > 0.5 || blur.radius_y > 0.5);
+
+    // If only tint or blur is active (no shadow/glow/outline), skip alpha mask
+    // and intermediate `group` completely.
+    if active_shadow.is_none() && active_glow.is_none() && active_outline.is_none() {
+        return if let Some(blur) = active_blur {
+            gaussian_blur_rgba_xy(
+                source,
+                width,
+                height,
+                blur.radius_x,
+                blur.radius_y,
+                blur.quality,
+            )
+        } else {
+            source.to_vec()
+        };
+    }
+
     let source_alpha = alpha_channel(source);
     let mut group = vec![0u8; source.len()];
 
-    if let Some(shadow) = fx.shadow {
+    if let Some(shadow) = active_shadow {
         let shadow_mask = gaussian_blur_alpha_xy(
             &source_alpha,
             width,
@@ -3197,7 +4117,7 @@ fn apply_visual_fx(
         );
     }
 
-    if let Some(glow) = fx.glow {
+    if let Some(glow) = active_glow {
         let glow_mask = gaussian_blur_alpha_xy(
             &source_alpha,
             width,
@@ -3217,26 +4137,39 @@ fn apply_visual_fx(
         );
     }
 
-    if let Some(outline) = outline.filter(|outline| outline.width > 0.0 && outline.color.a > 0) {
+    if let Some(outline) = active_outline {
         let radius =
             outline.width.clamp(0.0, 64.0) * OUTLINE_SAMPLE_SCALE.with(|scale| scale.get());
         let mask = outline_alpha(&source_alpha, width as usize, height as usize, radius);
         composite_mask_color(&mut group, &mask, width, height, outline.color, 1.0, (0, 0));
     }
 
-    let body = if let Some(blur) = fx.blur {
-        gaussian_blur_rgba_xy(
+    if let Some(blur) = active_blur {
+        let body = gaussian_blur_rgba_xy(
             source,
             width,
             height,
             blur.radius_x,
             blur.radius_y,
             blur.quality,
-        )
+        );
+        composite_rgba_with_blend(&mut group, &body, BlendMode::Normal, 1.0);
     } else {
-        source.to_vec()
-    };
-    composite_rgba_with_blend(&mut group, &body, BlendMode::Normal, 1.0);
+        composite_rgba_with_blend(&mut group, source, BlendMode::Normal, 1.0);
+    }
+    group
+}
+
+#[cfg(test)]
+fn apply_visual_fx(
+    destination: &mut [u8],
+    source: &[u8],
+    width: u32,
+    height: u32,
+    fx: PlacementFx,
+    outline: Option<crate::v2::Outline2d>,
+) {
+    let group = build_visual_fx_group(source, width, height, fx, outline);
     composite_rgba_with_blend(destination, &group, fx.blend_mode, fx.opacity);
 }
 
@@ -3331,25 +4264,77 @@ fn apply_placement_fx(
     fx: PlacementFx,
     transform_scale: f32,
 ) {
-    let fx = placement_fx_in_pixels(fx, transform_scale);
-    composite_fx_tile(destination, source, width, height, fx, fx.outline);
+    apply_placement_fx_into_rect(
+        destination,
+        width,
+        0,
+        0,
+        source,
+        width,
+        height,
+        fx,
+        transform_scale,
+    );
 }
 
-fn composite_fx_tile(
+#[allow(clippy::too_many_arguments)]
+fn apply_placement_fx_into_rect(
     destination: &mut [u8],
+    destination_width: u32,
+    dst_x: u32,
+    dst_y: u32,
+    source: &[u8],
+    width: u32,
+    height: u32,
+    fx: PlacementFx,
+    transform_scale: f32,
+) {
+    let fx = normalize_visual_fx(placement_fx_in_pixels(fx, transform_scale));
+    composite_fx_tile_into_rect(
+        destination,
+        destination_width,
+        dst_x,
+        dst_y,
+        source,
+        width,
+        height,
+        fx,
+        fx.outline,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn composite_fx_tile_into_rect(
+    destination: &mut [u8],
+    destination_width: u32,
+    dst_x: u32,
+    dst_y: u32,
     source: &[u8],
     width: u32,
     height: u32,
     fx: PlacementFx,
     outline: Option<crate::v2::Outline2d>,
 ) {
+    if fx.opacity <= 0.0 || width == 0 || height == 0 {
+        return;
+    }
     if outline.is_none()
         && fx.blur.is_none()
         && fx.glow.is_none()
         && fx.shadow.is_none()
         && fx.tint.is_none()
     {
-        composite_rgba_with_blend(destination, source, fx.blend_mode, fx.opacity);
+        composite_rgba_rect_with_blend(
+            destination,
+            destination_width,
+            dst_x,
+            dst_y,
+            source,
+            width,
+            height,
+            fx.blend_mode,
+            fx.opacity,
+        );
         return;
     }
     let Some((body_min_x, body_min_y, body_max_x, body_max_y)) =
@@ -3357,9 +4342,11 @@ fn composite_fx_tile(
     else {
         return;
     };
-    let outline_padding = outline.map_or(0, |outline| {
-        (outline.width * OUTLINE_SAMPLE_SCALE.with(|scale| scale.get())).ceil() as u32 + 2
-    });
+    let outline_padding = outline
+        .filter(|outline| outline.width > 0.0 && outline.color.a > 0)
+        .map_or(0, |outline| {
+            (outline.width * OUTLINE_SAMPLE_SCALE.with(|scale| scale.get())).ceil() as u32 + 2
+        });
     let padding = placement_fx_padding(fx).max(outline_padding);
     let min_x = body_min_x.saturating_sub(padding);
     let min_y = body_min_y.saturating_sub(padding);
@@ -3370,24 +4357,22 @@ fn composite_fx_tile(
     if tile_width == 0 || tile_height == 0 {
         return;
     }
-    let source_tile = copy_rgba_rect(source, width, min_x, min_y, max_x, max_y);
-    let mut destination_tile = copy_rgba_rect(destination, width, min_x, min_y, max_x, max_y);
-    apply_visual_fx(
-        &mut destination_tile,
-        &source_tile,
+    let group = if min_x == 0 && min_y == 0 && tile_width == width && tile_height == height {
+        build_visual_fx_group(source, width, height, fx, outline)
+    } else {
+        let source_tile = copy_rgba_rect(source, width, min_x, min_y, max_x, max_y);
+        build_visual_fx_group(&source_tile, tile_width, tile_height, fx, outline)
+    };
+    composite_rgba_rect_with_blend(
+        destination,
+        destination_width,
+        dst_x + min_x,
+        dst_y + min_y,
+        &group,
         tile_width,
         tile_height,
-        fx,
-        outline,
-    );
-    write_rgba_rect(
-        destination,
-        width,
-        min_x,
-        min_y,
-        max_x,
-        max_y,
-        &destination_tile,
+        fx.blend_mode,
+        fx.opacity,
     );
 }
 
@@ -3825,7 +4810,7 @@ fn rasterize_vector_appearance_local_impl(
     include_base: bool,
 ) -> Option<RasterizedVectorAppearance> {
     let fill = vector.fill?;
-    let pixels_per_unit = pixels_per_unit.clamp(0.5, 8.0);
+    let pixels_per_unit = pixels_per_unit.clamp(0.5, 32.0);
     let material_paths: &[crate::v2::Path] = if appearance.material_source.is_empty() {
         &vector.paths
     } else {
@@ -4009,7 +4994,7 @@ pub fn rasterize_vector_body_local(
     pixels_per_unit: f32,
 ) -> Option<RasterizedVectorAppearance> {
     let fill = vector.fill?;
-    let pixels_per_unit = pixels_per_unit.clamp(0.5, 8.0);
+    let pixels_per_unit = pixels_per_unit.clamp(0.5, 32.0);
     let mut min_x = f32::INFINITY;
     let mut min_y = f32::INFINITY;
     let mut max_x = f32::NEG_INFINITY;
@@ -4151,6 +5136,124 @@ fn gaussian_blur_alpha_xy(
     if source.is_empty() || (support_radius_x <= 0.5 && support_radius_y <= 0.5) {
         return source.to_vec();
     }
+    // For large smooth blurs (e.g. glow radius 54..256 at 2x-4x export scale),
+    // the Gaussian kernel has virtually zero energy above the downsampled
+    // Nyquist frequency. Running the 3-pass box blur at 1/2 or 1/4 resolution
+    // and bilinearly upsampling is visually indistinguishable (< 1/255 diff)
+    // and 10x-16x faster.
+    let min_radius = support_radius_x.min(support_radius_y);
+    let downsample = if min_radius >= 48.0 && width >= 128 && height >= 128 {
+        4_u32
+    } else if min_radius >= 16.0 && width >= 64 && height >= 64 {
+        2_u32
+    } else {
+        1_u32
+    };
+    if downsample > 1 {
+        let sw = width.div_ceil(downsample);
+        let sh = height.div_ceil(downsample);
+        let down = downsample_alpha_box(source, width, height, sw, sh, downsample);
+        let blurred_down = gaussian_blur_alpha_xy_direct(
+            &down,
+            sw,
+            sh,
+            support_radius_x / downsample as f32,
+            support_radius_y / downsample as f32,
+            quality,
+        );
+        return upsample_alpha_bilinear(&blurred_down, sw, sh, width, height, downsample);
+    }
+    gaussian_blur_alpha_xy_direct(
+        source,
+        width,
+        height,
+        support_radius_x,
+        support_radius_y,
+        quality,
+    )
+}
+
+fn downsample_alpha_box(source: &[u8], w: u32, h: u32, sw: u32, sh: u32, factor: u32) -> Vec<u8> {
+    let w_usize = w as usize;
+    let h_usize = h as usize;
+    let sw_usize = sw as usize;
+    let sh_usize = sh as usize;
+    let f = factor as usize;
+    let mut out = vec![0u8; sw_usize * sh_usize];
+    for dy in 0..sh_usize {
+        let y0 = dy * f;
+        let y1 = (y0 + f).min(h_usize);
+        let rows = (y1 - y0) as u32;
+        for dx in 0..sw_usize {
+            let x0 = dx * f;
+            let x1 = (x0 + f).min(w_usize);
+            let cols = (x1 - x0) as u32;
+            let mut sum = 0u32;
+            for y in y0..y1 {
+                let row = y * w_usize;
+                for x in x0..x1 {
+                    sum += u32::from(source[row + x]);
+                }
+            }
+            let count = rows * cols;
+            out[dy * sw_usize + dx] = ((sum + count / 2) / count) as u8;
+        }
+    }
+    out
+}
+
+fn upsample_alpha_bilinear(
+    source: &[u8],
+    sw: u32,
+    sh: u32,
+    w: u32,
+    h: u32,
+    factor: u32,
+) -> Vec<u8> {
+    let w_usize = w as usize;
+    let h_usize = h as usize;
+    let sw_usize = sw as usize;
+    let sh_usize = sh as usize;
+    let inv_f = 1.0 / factor as f32;
+    let max_sx = (sw_usize - 1) as f32;
+    let max_sy = (sh_usize - 1) as f32;
+
+    // Precompute horizontal interpolation indices & weights once.
+    let mut x_lut: Vec<(usize, usize, f32)> = Vec::with_capacity(w_usize);
+    for x in 0..w_usize {
+        let sx = ((x as f32 + 0.5) * inv_f - 0.5).clamp(0.0, max_sx);
+        let x0 = sx.floor() as usize;
+        let x1 = (x0 + 1).min(sw_usize - 1);
+        x_lut.push((x0, x1, sx - x0 as f32));
+    }
+
+    let mut out = vec![0u8; w_usize * h_usize];
+    for y in 0..h_usize {
+        let sy = ((y as f32 + 0.5) * inv_f - 0.5).clamp(0.0, max_sy);
+        let y0 = sy.floor() as usize;
+        let y1 = (y0 + 1).min(sh_usize - 1);
+        let fy = sy - y0 as f32;
+        let inv_fy = 1.0 - fy;
+        let row0 = &source[y0 * sw_usize..(y0 + 1) * sw_usize];
+        let row1 = &source[y1 * sw_usize..(y1 + 1) * sw_usize];
+        let dst = &mut out[y * w_usize..(y + 1) * w_usize];
+        for (x, &(x0, x1, fx)) in x_lut.iter().enumerate() {
+            let top = f32::from(row0[x0]) + (f32::from(row0[x1]) - f32::from(row0[x0])) * fx;
+            let bot = f32::from(row1[x0]) + (f32::from(row1[x1]) - f32::from(row1[x0])) * fx;
+            dst[x] = (top * inv_fy + bot * fy + 0.5) as u8;
+        }
+    }
+    out
+}
+
+fn gaussian_blur_alpha_xy_direct(
+    source: &[u8],
+    width: u32,
+    height: u32,
+    support_radius_x: f32,
+    support_radius_y: f32,
+    quality: u8,
+) -> Vec<u8> {
     let passes = usize::from(quality.clamp(1, 15));
     let radii_x = if support_radius_x <= 0.5 {
         vec![0; passes]
@@ -4217,22 +5320,29 @@ fn box_blur_horizontal_zero(
         output.copy_from_slice(source);
         return;
     }
-    let denominator = (radius * 2 + 1) as f32;
+    let inv_denom = 1.0 / (radius * 2 + 1) as f32;
     let mut prefix = vec![0.0f32; w + 1];
     for y in 0..h {
-        prefix.fill(0.0);
         let row = y * w;
-        for x in 0..w {
-            prefix[x + 1] = prefix[x] + source[row + x];
+        let src_row = &source[row..row + w];
+        let dst_row = &mut output[row..row + w];
+        let mut acc = 0.0f32;
+        prefix[0] = 0.0;
+        for (x, &value) in src_row.iter().enumerate() {
+            acc += value;
+            prefix[x + 1] = acc;
         }
-        for x in 0..w {
+        for (x, slot) in dst_row.iter_mut().enumerate() {
             let left = x.saturating_sub(radius);
             let right = (x + radius + 1).min(w);
-            output[row + x] = (prefix[right] - prefix[left]) / denominator;
+            *slot = (prefix[right] - prefix[left]) * inv_denom;
         }
     }
 }
 
+/// Row-major sliding-window vertical box blur (zero boundary outside `[0, h)`).
+/// Sequential stride-1 access across `x` avoids column-major cache thrashing on
+/// multi-megapixel surfaces (~20x faster than column-major prefix sums).
 fn box_blur_vertical_zero(
     source: &[f32],
     output: &mut [f32],
@@ -4249,17 +5359,33 @@ fn box_blur_vertical_zero(
         output.copy_from_slice(source);
         return;
     }
-    let denominator = (radius * 2 + 1) as f32;
-    let mut prefix = vec![0.0f32; h + 1];
-    for x in 0..w {
-        prefix.fill(0.0);
-        for y in 0..h {
-            prefix[y + 1] = prefix[y] + source[y * w + x];
+    let inv_denom = 1.0 / (radius * 2 + 1) as f32;
+    let mut running = vec![0.0f32; w];
+    let init_end = (radius + 1).min(h);
+    for y in 0..init_end {
+        let src_row = &source[y * w..(y + 1) * w];
+        for (acc, &v) in running.iter_mut().zip(src_row.iter()) {
+            *acc += v;
         }
-        for y in 0..h {
-            let top = y.saturating_sub(radius);
-            let bottom = (y + radius + 1).min(h);
-            output[y * w + x] = (prefix[bottom] - prefix[top]) / denominator;
+    }
+    for y in 0..h {
+        let dst_row = &mut output[y * w..(y + 1) * w];
+        for (dst, &acc) in dst_row.iter_mut().zip(running.iter()) {
+            *dst = acc * inv_denom;
+        }
+        let add_y = y + radius + 1;
+        if add_y < h {
+            let add_row = &source[add_y * w..(add_y + 1) * w];
+            for (acc, &v) in running.iter_mut().zip(add_row.iter()) {
+                *acc += v;
+            }
+        }
+        if y >= radius {
+            let sub_y = y - radius;
+            let sub_row = &source[sub_y * w..(sub_y + 1) * w];
+            for (acc, &v) in running.iter_mut().zip(sub_row.iter()) {
+                *acc -= v;
+            }
         }
     }
 }
@@ -4274,6 +5400,50 @@ fn rasterize_vector(
     cache: Option<&FrameRasterCache>,
 ) {
     if let Some(appearance) = appearance {
+        // Fast, exact vector-resolution path for plain Solid fills (including
+        // linear/radial gradients) without masks or soft halos: avoids clamping
+        // to a low-resolution intermediate tile (`body_ppu <= 4.0`) that turned
+        // upscaled vector symbols (e.g. 6x-8x scaled gradient letters) into
+        // blocky jagged bitmaps during export.
+        let needs_tile = !matches!(appearance.material, VectorMaterial::Solid)
+            || !appearance.erase_mask.is_empty()
+            || !appearance.clip_mask.is_empty();
+        if !needs_tile {
+            if v.fill.is_some() {
+                let contours: Vec<Vec<Vec2>> = v
+                    .paths
+                    .iter()
+                    .filter(|path| path.closed)
+                    .map(|path| {
+                        flatten_path(path, FLATTEN_SAMPLES)
+                            .iter()
+                            .map(|point| t.apply(*point))
+                            .collect()
+                    })
+                    .collect();
+                if let Some(gradient) = &appearance.fill_gradient {
+                    let effective_transform =
+                        Affine::compose(appearance.field_transform, gradient.transform);
+                    scanline_fill_multi_gradient(
+                        &contours,
+                        gradient,
+                        effective_transform,
+                        t,
+                        buffer,
+                        w,
+                        h,
+                    );
+                } else if let Some(fill) = v.fill {
+                    scanline_fill_multi(&contours, fill, buffer, w, h);
+                }
+            }
+            if let Some(stroke) = &v.stroke {
+                for path in &v.paths {
+                    fill_stroke(path, stroke, t, buffer, w, h);
+                }
+            }
+            return;
+        }
         let appearance_tile = |ppu: f32, halo: bool| {
             let build = || {
                 if halo {
@@ -4301,7 +5471,7 @@ fn rasterize_vector(
                 composite_appearance_tile(&tile, field_transform, buffer, w, h);
             }
         }
-        let body_ppu = t.uniform_scale().clamp(1.0, 4.0);
+        let body_ppu = t.uniform_scale().clamp(1.0, 32.0);
         if let Some(body) = appearance_tile(body_ppu, false) {
             composite_appearance_tile(&body, t, buffer, w, h);
         }
@@ -4453,7 +5623,20 @@ fn sample_tile_bilinear(tile: &RasterizedVectorAppearance, x: f32, y: f32) -> Op
 }
 
 fn rasterize_bitmap(b: &BitmapAsset, t: Affine, buffer: &mut [u8], w: u32, h: u32) {
-    if b.width == 0 || b.height == 0 {
+    rasterize_bitmap_blended(b, t, BlendMode::Normal, 1.0, buffer, w, h);
+}
+
+fn rasterize_bitmap_blended(
+    b: &BitmapAsset,
+    t: Affine,
+    mode: BlendMode,
+    opacity: f32,
+    buffer: &mut [u8],
+    w: u32,
+    h: u32,
+) {
+    let opacity = opacity.clamp(0.0, 1.0);
+    if b.width == 0 || b.height == 0 || opacity <= 0.0 {
         return;
     }
     let bw = b.width as f32;
@@ -4482,26 +5665,344 @@ fn rasterize_bitmap(b: &BitmapAsset, t: Affine, buffer: &mut [u8], w: u32, h: u3
     let x_end = (max_x.ceil() as i32).min(w as i32 - 1);
     let y_start = (min_y.floor() as i32).max(0);
     let y_end = (max_y.ceil() as i32).min(h as i32 - 1);
-    for yi in y_start..=y_end {
-        for xi in x_start..=x_end {
-            let local = inv.apply(Vec2::new(xi as f32 + 0.5, yi as f32 + 0.5));
-            if local.x < 0.0 || local.y < 0.0 || local.x >= bw || local.y >= bh {
+    if x_start > x_end || y_start > y_end {
+        return;
+    }
+    let full_opacity = opacity >= 1.0 - 1.0e-6;
+    let alpha_lut: [u8; 256] = if full_opacity {
+        std::array::from_fn(|i| i as u8)
+    } else {
+        std::array::from_fn(|i| (i as f32 * opacity).round().clamp(0.0, 255.0) as u8)
+    };
+    let bw_usize = b.width as usize;
+    let w_usize = w as usize;
+    let src_rgba = b.rgba.as_slice();
+    let x0_f = x_start as f32 + 0.5;
+    if mode == BlendMode::Normal {
+        for yi in y_start..=y_end {
+            let y_f = yi as f32 + 0.5;
+            let mut u = inv.a11 * x0_f + inv.a12 * y_f + inv.tx;
+            let mut v = inv.a21 * x0_f + inv.a22 * y_f + inv.ty;
+            let dst_row = yi as usize * w_usize;
+            for xi in x_start..=x_end {
+                if u >= 0.0 && v >= 0.0 && u < bw && v < bh {
+                    let lx = u as usize;
+                    let ly = v as usize;
+                    let src = (ly * bw_usize + lx) * 4;
+                    let a = alpha_lut[usize::from(src_rgba[src + 3])];
+                    if a != 0 {
+                        let dst = (dst_row + xi as usize) * 4;
+                        blend_pixel(
+                            buffer,
+                            dst,
+                            Rgba {
+                                r: src_rgba[src],
+                                g: src_rgba[src + 1],
+                                b: src_rgba[src + 2],
+                                a,
+                            },
+                        );
+                    }
+                }
+                u += inv.a11;
+                v += inv.a21;
+            }
+        }
+    } else {
+        for yi in y_start..=y_end {
+            let y_f = yi as f32 + 0.5;
+            let mut u = inv.a11 * x0_f + inv.a12 * y_f + inv.tx;
+            let mut v = inv.a21 * x0_f + inv.a22 * y_f + inv.ty;
+            let dst_row = yi as usize * w_usize;
+            for xi in x_start..=x_end {
+                if u >= 0.0 && v >= 0.0 && u < bw && v < bh {
+                    let lx = u as usize;
+                    let ly = v as usize;
+                    let src = (ly * bw_usize + lx) * 4;
+                    let a = alpha_lut[usize::from(src_rgba[src + 3])];
+                    if a != 0 {
+                        let dst = (dst_row + xi as usize) * 4;
+                        blend_pixel_with_mode(
+                            buffer,
+                            dst,
+                            Rgba {
+                                r: src_rgba[src],
+                                g: src_rgba[src + 1],
+                                b: src_rgba[src + 2],
+                                a,
+                            },
+                            mode,
+                        );
+                    }
+                }
+                u += inv.a11;
+                v += inv.a21;
+            }
+        }
+    }
+}
+
+fn scanline_fill_multi_blended(
+    polygons: &[Vec<Vec2>],
+    color: Rgba,
+    mode: BlendMode,
+    buffer: &mut [u8],
+    w: u32,
+    h: u32,
+) {
+    if mode == BlendMode::Normal {
+        scanline_fill_multi(polygons, color, buffer, w, h);
+        return;
+    }
+    if polygons.is_empty() || color.a == 0 || h == 0 || w == 0 {
+        return;
+    }
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for polygon in polygons {
+        for point in polygon {
+            min_y = min_y.min(point.y);
+            max_y = max_y.max(point.y);
+        }
+    }
+    if !min_y.is_finite() {
+        return;
+    }
+    let y_start = (min_y.floor() as i32).max(0);
+    let y_end = (max_y.ceil() as i32).min(h as i32 - 1);
+    if y_start > y_end {
+        return;
+    }
+    let row_count = (y_end - y_start + 1) as usize;
+    let mut crossings_by_row: Vec<Vec<(f32, i32)>> = vec![Vec::new(); row_count];
+    for polygon in polygons {
+        if polygon.len() < 3 {
+            continue;
+        }
+        for index in 0..polygon.len() {
+            let a = polygon[index];
+            let b = polygon[(index + 1) % polygon.len()];
+            let denom = b.y - a.y;
+            if denom.abs() < 1e-6 {
                 continue;
             }
-            let lx = local.x as u32;
-            let ly = local.y as u32;
-            let src = ((ly * b.width as u32 + lx) * 4) as usize;
-            let dst = ((yi as u32 * w + xi as u32) * 4) as usize;
-            blend_pixel(
-                buffer,
-                dst,
-                Rgba {
-                    r: b.rgba[src],
-                    g: b.rgba[src + 1],
-                    b: b.rgba[src + 2],
-                    a: b.rgba[src + 3],
-                },
-            );
+            let low_y = a.y.min(b.y);
+            let high_y = a.y.max(b.y);
+            let edge_start = ((low_y - 0.5).ceil() as i32).max(y_start);
+            let edge_end = (((high_y - 0.5).ceil() as i32) - 1).min(y_end);
+            if edge_start > edge_end {
+                continue;
+            }
+            let sign = if b.y > a.y { 1 } else { -1 };
+            for yi in edge_start..=edge_end {
+                let y = yi as f32 + 0.5;
+                let t = (y - a.y) / denom;
+                let x = a.x + t * (b.x - a.x);
+                crossings_by_row[(yi - y_start) as usize].push((x, sign));
+            }
+        }
+    }
+    let max_xi = w as i32 - 1;
+    let w_usize = w as usize;
+    for (row_index, crossings) in crossings_by_row.iter_mut().enumerate() {
+        if crossings.is_empty() {
+            continue;
+        }
+        crossings.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        let yi = y_start + row_index as i32;
+        let row_off = yi as usize * w_usize;
+        let mut winding = 0i32;
+        let mut last_x: Option<f32> = None;
+        for &(x, sign) in crossings.iter() {
+            if winding != 0 {
+                if let Some(left_x) = last_x {
+                    let xi0 = left_x.max(0.0).round() as i32;
+                    let xi1 = x.min(max_xi as f32).round() as i32;
+                    for xi in xi0..=xi1 {
+                        let dst = (row_off + xi as usize) * 4;
+                        blend_pixel_with_mode(buffer, dst, color, mode);
+                    }
+                }
+            }
+            winding += sign;
+            last_x = Some(x);
+        }
+    }
+}
+
+#[inline]
+fn blend_pixel_with_mode(buffer: &mut [u8], idx: usize, c: Rgba, mode: BlendMode) {
+    if mode == BlendMode::Normal {
+        blend_pixel(buffer, idx, c);
+        return;
+    }
+    if c.a == 0 {
+        return;
+    }
+    let da_u8 = buffer[idx + 3];
+    if da_u8 == 0 {
+        buffer[idx] = c.r;
+        buffer[idx + 1] = c.g;
+        buffer[idx + 2] = c.b;
+        buffer[idx + 3] = c.a;
+        return;
+    }
+    let sa = u32::from(c.a);
+    let inv_sa = 255 - sa;
+    if da_u8 == 255 {
+        let mr = u32::from(blend_channel(mode, buffer[idx], c.r));
+        let mg = u32::from(blend_channel(mode, buffer[idx + 1], c.g));
+        let mb = u32::from(blend_channel(mode, buffer[idx + 2], c.b));
+        buffer[idx] = ((mr * sa + u32::from(buffer[idx]) * inv_sa + 127) / 255) as u8;
+        buffer[idx + 1] = ((mg * sa + u32::from(buffer[idx + 1]) * inv_sa + 127) / 255) as u8;
+        buffer[idx + 2] = ((mb * sa + u32::from(buffer[idx + 2]) * inv_sa + 127) / 255) as u8;
+        return;
+    }
+    let da = f32::from(da_u8) / 255.0;
+    let sa_f = f32::from(c.a) / 255.0;
+    let out_a = sa_f + da * (1.0 - sa_f);
+    if out_a <= 0.0 {
+        buffer[idx..idx + 4].copy_from_slice(&[0, 0, 0, 0]);
+        return;
+    }
+    let inv_out_a = 1.0 / out_a;
+    let src_rgb = [c.r, c.g, c.b];
+    for channel in 0..3 {
+        let mixed = blend_channel(mode, buffer[idx + channel], src_rgb[channel]);
+        let blended = (f32::from(src_rgb[channel]) * (1.0 - da) + f32::from(mixed) * da)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        let source_premul = f32::from(blended) * sa_f;
+        let destination_premul = f32::from(buffer[idx + channel]) * da * (1.0 - sa_f);
+        buffer[idx + channel] = ((source_premul + destination_premul) * inv_out_a)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+    }
+    buffer[idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+}
+
+/// Direct scanline rasterization of a vector shape filled with a `GradientFill`
+/// at exact output/supersampled resolution (no intermediate low-res tile).
+#[allow(clippy::too_many_arguments)]
+fn scanline_fill_multi_gradient(
+    polygons: &[Vec<Vec2>],
+    gradient: &crate::v2::GradientFill,
+    effective_gradient_transform: Affine,
+    shape_to_screen: Affine,
+    buffer: &mut [u8],
+    w: u32,
+    h: u32,
+) {
+    if polygons.is_empty() || h == 0 || w == 0 {
+        return;
+    }
+    let world_grad = Affine::compose(shape_to_screen, effective_gradient_transform);
+    let Some(inv) = world_grad.inverse() else {
+        let fallback = gradient
+            .stops
+            .last()
+            .map(|stop| stop.color)
+            .unwrap_or(Rgba {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 0,
+            });
+        scanline_fill_multi(polygons, fallback, buffer, w, h);
+        return;
+    };
+
+    // Pre-bake a 256-entry color ramp LUT once per shape so each covered pixel
+    // is a single array lookup instead of scanning stops + float lerp.
+    let ramp: [Rgba; 256] = std::array::from_fn(|i| gradient.sample_position(i as f32 / 255.0));
+
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for polygon in polygons {
+        for point in polygon {
+            min_y = min_y.min(point.y);
+            max_y = max_y.max(point.y);
+        }
+    }
+    if !min_y.is_finite() {
+        return;
+    }
+    let y_start = (min_y.floor() as i32).max(0);
+    let y_end = (max_y.ceil() as i32).min(h as i32 - 1);
+    if y_start > y_end {
+        return;
+    }
+
+    let row_count = (y_end - y_start + 1) as usize;
+    let mut crossings_by_row: Vec<Vec<(f32, i32)>> = vec![Vec::new(); row_count];
+    for polygon in polygons {
+        if polygon.len() < 3 {
+            continue;
+        }
+        for index in 0..polygon.len() {
+            let a = polygon[index];
+            let b = polygon[(index + 1) % polygon.len()];
+            let denom = b.y - a.y;
+            if denom.abs() < 1e-6 {
+                continue;
+            }
+            let low_y = a.y.min(b.y);
+            let high_y = a.y.max(b.y);
+            let edge_start = ((low_y - 0.5).ceil() as i32).max(y_start);
+            let edge_end = (((high_y - 0.5).ceil() as i32) - 1).min(y_end);
+            if edge_start > edge_end {
+                continue;
+            }
+            let sign = if b.y > a.y { 1 } else { -1 };
+            for yi in edge_start..=edge_end {
+                let y = yi as f32 + 0.5;
+                let t = (y - a.y) / denom;
+                let x = a.x + t * (b.x - a.x);
+                crossings_by_row[(yi - y_start) as usize].push((x, sign));
+            }
+        }
+    }
+
+    let is_linear = gradient.kind == crate::v2::GradientKind::Linear;
+    let max_xi = w as i32 - 1;
+    let w_usize = w as usize;
+    for (row_index, crossings) in crossings_by_row.iter_mut().enumerate() {
+        if crossings.is_empty() {
+            continue;
+        }
+        crossings.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        let yi = y_start + row_index as i32;
+        let y_f = yi as f32 + 0.5;
+        let row_off = yi as usize * w_usize;
+        let mut winding = 0i32;
+        let mut last_x: Option<f32> = None;
+        for &(x, sign) in crossings.iter() {
+            if winding != 0 {
+                if let Some(left_x) = last_x {
+                    let xi0 = left_x.max(0.0).round() as i32;
+                    let xi1 = x.min(max_xi as f32).round() as i32;
+                    if xi0 <= xi1 {
+                        let x0_f = xi0 as f32 + 0.5;
+                        let mut gx = inv.a11 * x0_f + inv.a12 * y_f + inv.tx;
+                        let mut gy = inv.a21 * x0_f + inv.a22 * y_f + inv.ty;
+                        for xi in xi0..=xi1 {
+                            let pos = if is_linear {
+                                (gx + 1.0) * 0.5
+                            } else {
+                                (gx * gx + gy * gy).sqrt()
+                            };
+                            let idx = (pos.clamp(0.0, 1.0) * 255.0 + 0.5) as usize;
+                            let color = ramp[idx.min(255)];
+                            let dst = (row_off + xi as usize) * 4;
+                            blend_pixel(buffer, dst, color);
+                            gx += inv.a11;
+                            gy += inv.a21;
+                        }
+                    }
+                }
+            }
+            winding += sign;
+            last_x = Some(x);
         }
     }
 }
@@ -4673,6 +6174,7 @@ fn paint_span(buffer: &mut [u8], w: u32, yi: i32, x0: f32, x1: f32, color: Rgba)
     }
 }
 
+#[inline]
 fn blend_pixel(buffer: &mut [u8], idx: usize, c: Rgba) {
     if c.a == 0 {
         return;
@@ -4685,24 +6187,38 @@ fn blend_pixel(buffer: &mut [u8], idx: usize, c: Rgba) {
         return;
     }
 
-    // Straight-alpha source-over. The old path blended RGB as though it were
-    // premultiplied, which was invisible on the editor's opaque white paper
-    // but produced dark fringes in transparent PNG exports.
-    let sa = u32::from(c.a);
-    let da = u32::from(buffer[idx + 3]);
-    let inv_sa = 255 - sa;
-    let out_a_numerator = sa * 255 + da * inv_sa;
-    if out_a_numerator == 0 {
-        buffer[idx..idx + 4].copy_from_slice(&[0, 0, 0, 0]);
+    let da_u8 = buffer[idx + 3];
+    if da_u8 == 0 {
+        buffer[idx] = c.r;
+        buffer[idx + 1] = c.g;
+        buffer[idx + 2] = c.b;
+        buffer[idx + 3] = c.a;
         return;
     }
-    let blend_channel = |src: u8, dst: u8| {
-        let numerator = u32::from(src) * sa * 255 + u32::from(dst) * da * inv_sa;
-        ((numerator + out_a_numerator / 2) / out_a_numerator) as u8
-    };
-    buffer[idx] = blend_channel(c.r, buffer[idx]);
-    buffer[idx + 1] = blend_channel(c.g, buffer[idx + 1]);
-    buffer[idx + 2] = blend_channel(c.b, buffer[idx + 2]);
+
+    let sa = u32::from(c.a);
+    let inv_sa = 255 - sa;
+    if da_u8 == 255 {
+        buffer[idx] = ((u32::from(c.r) * sa + u32::from(buffer[idx]) * inv_sa + 127) / 255) as u8;
+        buffer[idx + 1] =
+            ((u32::from(c.g) * sa + u32::from(buffer[idx + 1]) * inv_sa + 127) / 255) as u8;
+        buffer[idx + 2] =
+            ((u32::from(c.b) * sa + u32::from(buffer[idx + 2]) * inv_sa + 127) / 255) as u8;
+        return;
+    }
+
+    // Straight-alpha source-over on semi-transparent destination.
+    let da = u32::from(da_u8);
+    let out_a_numerator = sa * 255 + da * inv_sa;
+    let half = out_a_numerator / 2;
+    buffer[idx] = ((u32::from(c.r) * sa * 255 + u32::from(buffer[idx]) * da * inv_sa + half)
+        / out_a_numerator) as u8;
+    buffer[idx + 1] =
+        ((u32::from(c.g) * sa * 255 + u32::from(buffer[idx + 1]) * da * inv_sa + half)
+            / out_a_numerator) as u8;
+    buffer[idx + 2] =
+        ((u32::from(c.b) * sa * 255 + u32::from(buffer[idx + 2]) * da * inv_sa + half)
+            / out_a_numerator) as u8;
     buffer[idx + 3] = ((out_a_numerator + 127) / 255) as u8;
 }
 

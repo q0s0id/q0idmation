@@ -207,6 +207,412 @@ pub struct Theme {
     /// pointers of its own and skips them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursors: Option<CursorColors>,
+
+    // ----- UI Typography & Style Packs (saved in .q7s) -----
+    /// Installed system font family used across the entire UI (`None` = built-in).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_font: Option<String>,
+    /// Base UI font size in points (`None` = 13 pt default, clamped 10..=22).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_font_size: Option<u8>,
+    /// Overall chrome architecture pack (tabs, section headers, bevels, controls).
+    #[serde(default)]
+    pub ui_style: UiStyle,
+    /// Ornament in the free space at the end of tab strips.
+    #[serde(default)]
+    pub surface_style: SurfaceStyle,
+    /// Timeline visual pack (cells, spans, keyframe markers, playhead cap).
+    #[serde(default)]
+    pub timeline_style: TimelineStyle,
+    /// Toolbar layout pack (adaptive, Flash 2-column dock, framed trays, compact, labeled, pills).
+    #[serde(default)]
+    pub toolbar_style: ToolbarStyle,
+    /// Stage pasteboard and border treatment.
+    #[serde(default)]
+    pub stage_style: StageStyle,
+    /// Workspace spacing and control density.
+    #[serde(default)]
+    pub ui_density: UiDensity,
+    /// Panel, dock splitter and widget border emphasis.
+    #[serde(default)]
+    pub panel_borders: PanelBorders,
+    /// Corner shape override for buttons, tabs and inputs.
+    #[serde(default)]
+    pub control_shape: ControlShape,
+}
+
+/// Overall UI chrome architecture pack, persisted in `.q7s`.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum UiStyle {
+    #[default]
+    Modern,
+    ClassicFlash,
+    ProStudio,
+    RetroBevel,
+    MinimalFlat,
+    GlassSoft,
+    Industrial,
+}
+
+impl UiStyle {
+    pub const ALL: [Self; 7] = [
+        Self::Modern,
+        Self::ClassicFlash,
+        Self::ProStudio,
+        Self::RetroBevel,
+        Self::MinimalFlat,
+        Self::GlassSoft,
+        Self::Industrial,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Modern => "Modern",
+            Self::ClassicFlash => "Classic Flash",
+            Self::ProStudio => "Pro Studio",
+            Self::RetroBevel => "Retro Bevel",
+            Self::MinimalFlat => "Minimal Flat",
+            Self::GlassSoft => "Soft Glass",
+            Self::Industrial => "Industrial",
+        }
+    }
+
+    pub const fn hint(self) -> &'static str {
+        match self {
+            Self::Modern => "Soft modern chrome with accent tab glow and vertical section ticks.",
+            Self::ClassicFlash => "Flash 8 / CS3-CS6 style: beveled controls, framed header strips, overlapping folder tabs and sunken pressed tools.",
+            Self::ProStudio => "Strict Animate CC / studio look: flush segmented tabs, crisp hairline dividers and recessed input wells.",
+            Self::RetroBevel => "Chiselled Macromedia MX / classic 3D double-bevel frames, bold accent title bars and sharp shadows.",
+            Self::MinimalFlat => "Ultra-clean Swiss flat surfaces with crisp accent underline tabs and zero visual clutter.",
+            Self::GlassSoft => "Floating rounded glass tabs, luminous specular top rims and soft ambient depth.",
+            Self::Industrial => "Hardware broadcast console look: recessed keycaps, glowing top LED strips and bracketed headers.",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum SurfaceStyle {
+    #[default]
+    Auto,
+    Palette,
+    Paper,
+    Blueprint,
+    Aurora,
+    Arcade,
+}
+
+impl SurfaceStyle {
+    pub const ALL: [Self; 6] = [
+        Self::Auto,
+        Self::Palette,
+        Self::Paper,
+        Self::Blueprint,
+        Self::Aurora,
+        Self::Arcade,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Palette => "Plain",
+            Self::Paper => "Paper",
+            Self::Blueprint => "Blueprint",
+            Self::Aurora => "Aurora",
+            Self::Arcade => "Arcade",
+        }
+    }
+
+    pub const fn hint(self) -> &'static str {
+        match self {
+            Self::Auto => "Follows the chrome and timeline style.",
+            Self::Palette => "Leave the end of the tab strip empty.",
+            Self::Paper => "Two ruled lines and a margin mark.",
+            Self::Blueprint => "Fine drafting marks along a baseline.",
+            Self::Aurora => "A pair of flowing lines.",
+            Self::Arcade => "A stepped pixel pattern.",
+        }
+    }
+}
+
+/// Timeline visual architecture pack, persisted in `.q7s`.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum TimelineStyle {
+    #[default]
+    Modern,
+    ClassicFlash,
+    StudioBars,
+    CelSheet,
+    Filmstrip,
+    BlenderDope,
+    RetroMX,
+    NeonWire,
+}
+
+impl TimelineStyle {
+    pub const ALL: [Self; 8] = [
+        Self::Modern,
+        Self::ClassicFlash,
+        Self::StudioBars,
+        Self::CelSheet,
+        Self::Filmstrip,
+        Self::BlenderDope,
+        Self::RetroMX,
+        Self::NeonWire,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Modern => "Modern",
+            Self::ClassicFlash => "Classic Flash",
+            Self::StudioBars => "Studio Bars",
+            Self::CelSheet => "Cel Sheet",
+            Self::Filmstrip => "Filmstrip",
+            Self::BlenderDope => "Dope Sheet",
+            Self::RetroMX => "Retro MX",
+            Self::NeonWire => "Neon Wire",
+        }
+    }
+
+    pub const fn hint(self) -> &'static str {
+        match self {
+            Self::Modern => "Softly shaded frame blocks, glossy keyframe dots and pill playhead.",
+            Self::ClassicFlash => "Strict Flash cells: crisp square frames, hollow end-of-span box, wide boxy shield playhead and classic bold tween arrows.",
+            Self::StudioBars => "Clean studio track bars with diamond keyframe markers and a crisp needle playhead.",
+            Self::CelSheet => "Traditional animation X-sheet look: framed exposure cells, square cel key badges and a pennant gate playhead.",
+            Self::Filmstrip => "35mm NLE filmstrip clips with perforated sprocket edges, ringed frame pips and a trapezoidal playhead.",
+            Self::BlenderDope => "Minimal horizontal hold rails with bold jewel diamond keys that stay easy to scan across dozens of layers.",
+            Self::RetroMX => "Macromedia MX 2004 chiselled 3D beveled frame cells, recessed end boxes and a classic beveled playhead cap.",
+            Self::NeonWire => "High-contrast wireframe spans with glowing accent top rails, reticle key markers and a luminous HUD beam.",
+        }
+    }
+}
+
+/// Toolbar layout and housing pack, persisted in `.q7s`.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ToolbarStyle {
+    #[default]
+    Auto,
+    ClassicTwoColumn,
+    FramedRack,
+    CompactStrip,
+    LabeledDock,
+    FloatingPills,
+}
+
+impl ToolbarStyle {
+    pub const ALL: [Self; 6] = [
+        Self::Auto,
+        Self::ClassicTwoColumn,
+        Self::FramedRack,
+        Self::CompactStrip,
+        Self::LabeledDock,
+        Self::FloatingPills,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::ClassicTwoColumn => "Flash 2-Col",
+            Self::FramedRack => "Framed Rack",
+            Self::CompactStrip => "Compact",
+            Self::LabeledDock => "Labeled Dock",
+            Self::FloatingPills => "Pill Pods",
+        }
+    }
+
+    pub const fn hint(self) -> &'static str {
+        match self {
+            Self::Auto => "Adapts between a single column and wrapped rows as the panel resizes.",
+            Self::ClassicTwoColumn => {
+                "Classic Flash 2-column tool dock with horizontal dividers and framed swatches."
+            }
+            Self::FramedRack => {
+                "Recessed tool trays grouping Selection, Drawing, Shapes and Paint tools."
+            }
+            Self::CompactStrip => {
+                "Tight high-density 25 px tool cells to save space for the stage."
+            }
+            Self::LabeledDock => {
+                "Studio tool dock showing crisp icons alongside short tool labels when wide enough."
+            }
+            Self::FloatingPills => {
+                "Softly rounded elevated pill pods separating each tool group and paint well."
+            }
+        }
+    }
+}
+
+/// Stage pasteboard & frame border treatment, persisted in `.q7s`.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum StageStyle {
+    #[default]
+    Clean,
+    ClassicFlash,
+    DraftingGrid,
+    CinemaFrame,
+    DotMatrix,
+    Lightbox,
+    BroadcastSafe,
+    Rulers,
+    Aurora,
+    PixelGrid,
+}
+
+impl StageStyle {
+    pub const ALL: [Self; 10] = [
+        Self::Clean,
+        Self::ClassicFlash,
+        Self::DraftingGrid,
+        Self::CinemaFrame,
+        Self::DotMatrix,
+        Self::Lightbox,
+        Self::BroadcastSafe,
+        Self::Rulers,
+        Self::Aurora,
+        Self::PixelGrid,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Clean => "Clean",
+            Self::ClassicFlash => "Classic Flash",
+            Self::DraftingGrid => "Drafting Grid",
+            Self::CinemaFrame => "Cinema Frame",
+            Self::DotMatrix => "Dot Matrix",
+            Self::Lightbox => "Light Table",
+            Self::BroadcastSafe => "Broadcast Safe",
+            Self::Rulers => "Pixel Rulers",
+            Self::Aurora => "Aurora",
+            Self::PixelGrid => "Checkerboard",
+        }
+    }
+
+    pub const fn hint(self) -> &'static str {
+        match self {
+            Self::Clean => "Flat pasteboard with a thin stage border and soft shadow.",
+            Self::ClassicFlash => "Crisp 1 px Flash stage frame, tight paper shadow and outside corner crop ticks.",
+            Self::DraftingGrid => "Technical drafting grid over the pasteboard with a quiet W×H stage dimension badge.",
+            Self::CinemaFrame => "Corner guides and a running timecode above the stage.",
+            Self::DotMatrix => "Modern canvas dot-matrix pasteboard with a soft floating stage shadow and resolution tag.",
+            Self::Lightbox => "An animator's light table with a luminous paper rim, registration pegs and a frame counter.",
+            Self::BroadcastSafe => "Running timecode, 90% action-safe and 80% title-safe guides with a centre reticle.",
+            Self::Rulers => "Rulers track stage pixels as you zoom and pan. Move over the stage to read X and Y.",
+            Self::Aurora => "A soft glow along the paper edge.",
+            Self::PixelGrid => "Two-tone checkerboard and stepped corners. Move over the stage to read pixel coordinates.",
+        }
+    }
+}
+
+/// Overall UI spacing and control density, persisted in `.q7s`.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum UiDensity {
+    Compact,
+    #[default]
+    Normal,
+    Roomy,
+}
+
+impl UiDensity {
+    pub const ALL: [Self; 3] = [Self::Compact, Self::Normal, Self::Roomy];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Compact => "Compact",
+            Self::Normal => "Balanced",
+            Self::Roomy => "Spacious",
+        }
+    }
+
+    pub const fn hint(self) -> &'static str {
+        match self {
+            Self::Compact => {
+                "Tighter margins and rows to fit more timeline, layers and properties on screen."
+            }
+            Self::Normal => "Balanced spacing matched to the chosen UI chrome.",
+            Self::Roomy => "Airy padding and taller controls for relaxed browsing.",
+        }
+    }
+}
+
+/// Panel, dock splitter and widget border emphasis, persisted in `.q7s`.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum PanelBorders {
+    #[default]
+    Default,
+    Soft,
+    Crisp,
+    Accent,
+    Borderless,
+}
+
+impl PanelBorders {
+    pub const ALL: [Self; 5] = [
+        Self::Default,
+        Self::Soft,
+        Self::Crisp,
+        Self::Accent,
+        Self::Borderless,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Chrome Auto",
+            Self::Soft => "Soft",
+            Self::Crisp => "Crisp",
+            Self::Accent => "Accent Tint",
+            Self::Borderless => "Borderless",
+        }
+    }
+
+    pub const fn hint(self) -> &'static str {
+        match self {
+            Self::Default => "Follows the border weight defined by the active UI chrome.",
+            Self::Soft => "Low-contrast gentle panel edges and subtle control outlines.",
+            Self::Crisp => "High-contrast architectural dividers and clear dark strokes.",
+            Self::Accent => "Subtly tints panel seams and control borders with your theme accent.",
+            Self::Borderless => "Seamless minimal surfaces with near-invisible control outlines.",
+        }
+    }
+}
+
+/// Corner rounding override for controls, persisted in `.q7s`.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ControlShape {
+    #[default]
+    Auto,
+    Sharp,
+    Soft,
+    Pill,
+}
+
+impl ControlShape {
+    pub const ALL: [Self; 4] = [Self::Auto, Self::Sharp, Self::Soft, Self::Pill];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Chrome Auto",
+            Self::Sharp => "Sharp",
+            Self::Soft => "Rounded",
+            Self::Pill => "Pill",
+        }
+    }
+
+    pub const fn hint(self) -> &'static str {
+        match self {
+            Self::Auto => "Follows the corner radius of the active UI chrome.",
+            Self::Sharp => "Crisp 0 px technical corners on buttons, fields and tool tiles.",
+            Self::Soft => "Friendly 6 px rounded corners across controls.",
+            Self::Pill => "Smooth full-pill capsule corners for buttons and chips.",
+        }
+    }
 }
 
 /// Two colours a surface fades between, top to bottom.
@@ -494,7 +900,45 @@ impl Default for Theme {
             syntax_current_line: default_syntax_current_line(),
             gradients: None,
             cursors: None,
+            ui_font: None,
+            ui_font_size: None,
+            ui_style: UiStyle::default(),
+            surface_style: SurfaceStyle::default(),
+            timeline_style: TimelineStyle::default(),
+            toolbar_style: ToolbarStyle::default(),
+            stage_style: StageStyle::default(),
+            ui_density: UiDensity::default(),
+            panel_borders: PanelBorders::default(),
+            control_shape: ControlShape::default(),
         }
+    }
+}
+
+impl Theme {
+    pub const DEFAULT_UI_FONT_SIZE: u8 = 13;
+    pub const UI_FONT_SIZE_MIN: u8 = 10;
+    pub const UI_FONT_SIZE_MAX: u8 = 22;
+
+    pub fn ui_font_size_px(&self) -> u8 {
+        self.ui_font_size
+            .unwrap_or(Self::DEFAULT_UI_FONT_SIZE)
+            .clamp(Self::UI_FONT_SIZE_MIN, Self::UI_FONT_SIZE_MAX)
+    }
+
+    /// Copy typography & visual style packs from another theme (used when
+    /// switching colour presets so the user keeps their chosen font and chrome).
+    pub fn with_style_packs_from(mut self, other: &Theme) -> Self {
+        self.ui_font = other.ui_font.clone();
+        self.ui_font_size = other.ui_font_size;
+        self.ui_style = other.ui_style;
+        self.surface_style = other.surface_style;
+        self.timeline_style = other.timeline_style;
+        self.toolbar_style = other.toolbar_style;
+        self.stage_style = other.stage_style;
+        self.ui_density = other.ui_density;
+        self.panel_borders = other.panel_borders;
+        self.control_shape = other.control_shape;
+        self
     }
 }
 
@@ -647,6 +1091,45 @@ impl Theme {
         .with_timeline_from_base();
         theme.gradients = Some(preset.gradients().into());
 
+        if preset.id == "light" {
+            // Reworked blue light studio palette: cool slate-blue pasteboard so
+            // white stage paper pops crisply, clean ice-blue empty timeline cells,
+            // distinct soft-blue filled spans and cobalt tweens.
+            theme.canvas_bg = ColorRgb::new(0xC2, 0xD0, 0xE2);
+            theme.stage_border = ColorRgb::new(0x6E, 0x89, 0xAB);
+            theme.symbol_edit_mask = ColorRgb::new(0xCF, 0xDC, 0xED);
+            theme.library_preview_light = ColorRgb::new(0xF6, 0xFA, 0xFF);
+            theme.library_preview_dark = ColorRgb::new(0x1B, 0x2F, 0x49);
+            theme.timeline_header = ColorRgb::new(0xD9, 0xE5, 0xF4);
+            theme.timeline_grid = ColorRgb::new(0xB4, 0xC6, 0xDC);
+            theme.timeline_grid_5 = ColorRgb::new(0x88, 0xA3, 0xC4);
+            theme.playhead = theme.accent;
+            theme.keyframe = ColorRgb::new(0x10, 0x22, 0x3A);
+            theme.extension = ColorRgb::new(0xD8, 0xE4, 0xF2);
+            theme.extension_active = ColorRgb::new(0xBF, 0xD7, 0xF7);
+            theme.tween_fill = ColorRgb::new(0xB7, 0xD3, 0xFB);
+            theme.tween_arrow = ColorRgb::new(0x16, 0x4E, 0xA8);
+            theme.shape_tween_fill = Some(ColorRgb::new(0xBC, 0xE7, 0xCB));
+            theme.shape_tween_arrow = Some(ColorRgb::new(0x19, 0x6B, 0x3A));
+            theme.empty_inside = ColorRgb::new(0xF7, 0xFA, 0xFF);
+            theme.empty_inside_active = ColorRgb::new(0xE6, 0xF0, 0xFD);
+            theme.empty_beyond = ColorRgb::new(0xD1, 0xDC, 0xEA);
+            theme.empty_beyond_5 = ColorRgb::new(0xC2, 0xD0, 0xE2);
+            theme.onion_past = ColorRgb::new(0x2B, 0x72, 0xD6);
+            theme.onion_future = ColorRgb::new(0xD6, 0x6B, 0x2B);
+            theme.syntax_keyword = ColorRgb::new(0x15, 0x54, 0xBD);
+            theme.syntax_builtin = ColorRgb::new(0x0B, 0x74, 0xB8);
+            theme.syntax_string = ColorRgb::new(0xB3, 0x4B, 0x1A);
+            theme.syntax_number = ColorRgb::new(0x0D, 0x7A, 0x64);
+            theme.syntax_comment = ColorRgb::new(0x6B, 0x81, 0x9C);
+            theme.syntax_operator = ColorRgb::new(0x13, 0x24, 0x3B);
+            theme.syntax_identifier = ColorRgb::new(0x13, 0x24, 0x3B);
+            theme.syntax_signal = ColorRgb::new(0xC9, 0x28, 0x3E);
+            theme.syntax_gutter_bg = ColorRgb::new(0xE0, 0xEA, 0xF7);
+            theme.syntax_gutter_fg = ColorRgb::new(0x60, 0x78, 0x96);
+            theme.syntax_current_line = ColorRgb::new(0xE3, 0xEE, 0xFC);
+        }
+
         if preset.id == Q0S_SIGNATURE_ID {
             theme.canvas_bg = ColorRgb::new(0x09, 0x09, 0x09);
             theme.stage_border = ColorRgb::new(0xC8, 0x10, 0x2E);
@@ -687,29 +1170,116 @@ impl Theme {
     /// only the global widget chrome flexes here.
     pub fn apply(&self, ctx: &egui::Context) {
         let mut style = (*ctx.style()).clone();
-        let dark = self.text.r as i32 + self.text.g as i32 + self.text.b as i32 > 384;
+        let chrome = crate::ui::Chrome::from_theme(self);
+        let dark = chrome.dark;
         let mut visuals = if dark {
             egui::Visuals::dark()
         } else {
             egui::Visuals::light()
         };
         let accent = self.accent.to_color32();
-        let panel = self.panel.to_color32();
-        let window = self.window.to_color32();
-        let deep = self.deep_bg.to_color32();
+        let panel = chrome.panel_flat;
+        let window = chrome.window_flat;
+        let deep = chrome.deep_flat;
         let text = self.text.to_color32();
 
         visuals.panel_fill = window;
         visuals.window_fill = window;
-        let border = blend(self.window, self.text, 0.16).to_color32();
-        // Resting controls and separators get a quieter line than windows,
-        // and the hover outline leans towards the accent instead of being it.
-        let quiet = blend(self.window, self.text, 0.10).to_color32();
-        let hover_line = blend(blend(self.window, self.text, 0.16), self.accent, 0.6).to_color32();
+        let stroke_dark = chrome.stroke_dark;
+        let (mut border, mut quiet, mut widget_round, window_round, mut menu_round) =
+            match self.ui_style {
+                UiStyle::Modern => (
+                    blend(self.window, self.text, 0.16).to_color32(),
+                    blend(self.window, self.text, 0.10).to_color32(),
+                    6.0_f32,
+                    12.0_f32,
+                    8.0_f32,
+                ),
+                UiStyle::ClassicFlash => (
+                    stroke_dark,
+                    blend(self.stroke_dark, self.panel, 0.35).to_color32(),
+                    2.0_f32,
+                    3.0_f32,
+                    2.0_f32,
+                ),
+                UiStyle::ProStudio => (
+                    blend(self.stroke_dark, self.text, 0.14).to_color32(),
+                    blend(self.stroke_dark, self.window, 0.25).to_color32(),
+                    2.5_f32,
+                    4.0_f32,
+                    3.0_f32,
+                ),
+                UiStyle::RetroBevel => (stroke_dark, stroke_dark, 0.0_f32, 0.0_f32, 0.0_f32),
+                UiStyle::MinimalFlat => (
+                    blend(self.window, self.text, 0.10).to_color32(),
+                    blend(self.window, self.text, 0.06).to_color32(),
+                    4.0_f32,
+                    6.0_f32,
+                    5.0_f32,
+                ),
+                UiStyle::GlassSoft => (
+                    blend(self.window, self.text, 0.20).to_color32(),
+                    blend(self.window, self.text, 0.12).to_color32(),
+                    8.0_f32,
+                    14.0_f32,
+                    10.0_f32,
+                ),
+                UiStyle::Industrial => (
+                    stroke_dark,
+                    blend(self.stroke_dark, self.text, 0.18).to_color32(),
+                    1.0_f32,
+                    2.0_f32,
+                    2.0_f32,
+                ),
+            };
+        match self.control_shape {
+            ControlShape::Auto => {}
+            ControlShape::Sharp => {
+                widget_round = 0.0;
+                menu_round = menu_round.min(2.0);
+            }
+            ControlShape::Soft => {
+                widget_round = 6.0;
+                menu_round = menu_round.max(6.0);
+            }
+            ControlShape::Pill => {
+                widget_round = 11.0;
+                menu_round = menu_round.max(8.0);
+            }
+        }
+        match self.panel_borders {
+            PanelBorders::Default => {}
+            PanelBorders::Soft => {
+                border = blend(self.window, self.text, 0.11).to_color32();
+                quiet = blend(self.window, self.text, 0.07).to_color32();
+            }
+            PanelBorders::Crisp => {
+                border = stroke_dark;
+                quiet = blend(self.stroke_dark, self.text, 0.16).to_color32();
+            }
+            PanelBorders::Accent => {
+                border = blend(self.stroke_dark, self.accent, 0.55).to_color32();
+                quiet = blend(self.window, self.accent, 0.28).to_color32();
+            }
+            PanelBorders::Borderless => {
+                border = blend(self.window, self.text, 0.05).to_color32();
+                quiet = Color32::TRANSPARENT;
+            }
+        }
+        let hover_line = match self.ui_style {
+            UiStyle::Modern | UiStyle::GlassSoft => {
+                blend(blend(self.window, self.text, 0.16), self.accent, 0.6).to_color32()
+            }
+            UiStyle::MinimalFlat => blend(self.window, self.accent, 0.45).to_color32(),
+            UiStyle::ClassicFlash
+            | UiStyle::ProStudio
+            | UiStyle::RetroBevel
+            | UiStyle::Industrial => accent,
+        };
         let hover = blend(self.panel, self.accent, 0.16).to_color32();
         visuals.window_stroke = Stroke::new(1.0_f32, border);
-        visuals.menu_rounding = Rounding::same(8.0);
-        visuals.window_rounding = Rounding::same(12.0);
+        visuals.menu_rounding = Rounding::same(menu_round);
+        visuals.window_rounding = Rounding::same(window_round);
         visuals.extreme_bg_color = deep;
         visuals.faint_bg_color = mid_blend(panel, window);
         visuals.code_bg_color = deep;
@@ -725,7 +1295,7 @@ impl Theme {
             w.weak_bg_fill = panel;
             w.bg_stroke = Stroke::new(1.0_f32, quiet);
             w.fg_stroke = Stroke::new(1.0_f32, text);
-            w.rounding = Rounding::same(6.0);
+            w.rounding = Rounding::same(widget_round);
         }
         visuals.widgets.noninteractive.bg_fill = window;
         visuals.widgets.noninteractive.weak_bg_fill = window;
@@ -733,48 +1303,199 @@ impl Theme {
         visuals.widgets.hovered.weak_bg_fill = hover;
         visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, text);
         visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, hover_line);
-        visuals.widgets.hovered.rounding = Rounding::same(6.0);
+        visuals.widgets.hovered.rounding = Rounding::same(widget_round);
         visuals.widgets.active.bg_fill = hover;
-        visuals.widgets.active.weak_bg_fill = hover;
+        visuals.widgets.active.weak_bg_fill = visuals.widgets.active.bg_fill;
         visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, text);
         visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, accent);
-        visuals.widgets.active.rounding = Rounding::same(6.0);
+        visuals.widgets.active.rounding = Rounding::same(widget_round);
         visuals.widgets.open = visuals.widgets.active;
         // Sliders fill up to their knob, like the switches fill with the accent.
         visuals.slider_trailing_fill = true;
-        // Soft shadows that fall straight down read as depth rather than as
-        // a dark smear off to one side.
+        // Shadows follow the active chrome architecture.
         let shadow = if dark { 90 } else { 45 };
-        visuals.window_shadow = egui::epaint::Shadow {
-            offset: egui::vec2(0.0, 8.0),
-            blur: 28.0,
-            spread: 0.0,
-            color: Color32::from_black_alpha(shadow),
-        };
-        visuals.popup_shadow = egui::epaint::Shadow {
-            offset: egui::vec2(0.0, 4.0),
-            blur: 14.0,
-            spread: 0.0,
-            color: Color32::from_black_alpha(shadow / 4 * 3),
-        };
+        match self.ui_style {
+            UiStyle::Modern => {
+                visuals.window_shadow = egui::epaint::Shadow {
+                    offset: egui::vec2(0.0, 8.0),
+                    blur: 28.0,
+                    spread: 0.0,
+                    color: Color32::from_black_alpha(shadow),
+                };
+                visuals.popup_shadow = egui::epaint::Shadow {
+                    offset: egui::vec2(0.0, 4.0),
+                    blur: 14.0,
+                    spread: 0.0,
+                    color: Color32::from_black_alpha(shadow / 4 * 3),
+                };
+            }
+            UiStyle::GlassSoft => {
+                visuals.window_shadow = egui::epaint::Shadow {
+                    offset: egui::vec2(0.0, 12.0),
+                    blur: 36.0,
+                    spread: 2.0,
+                    color: Color32::from_black_alpha(if dark { 115 } else { 52 }),
+                };
+                visuals.popup_shadow = egui::epaint::Shadow {
+                    offset: egui::vec2(0.0, 6.0),
+                    blur: 20.0,
+                    spread: 0.0,
+                    color: Color32::from_black_alpha(if dark { 95 } else { 42 }),
+                };
+            }
+            UiStyle::MinimalFlat => {
+                visuals.window_shadow = egui::epaint::Shadow {
+                    offset: egui::vec2(0.0, 3.0),
+                    blur: 10.0,
+                    spread: 0.0,
+                    color: Color32::from_black_alpha(shadow / 2),
+                };
+                visuals.popup_shadow = egui::epaint::Shadow {
+                    offset: egui::vec2(0.0, 2.0),
+                    blur: 6.0,
+                    spread: 0.0,
+                    color: Color32::from_black_alpha(shadow / 2),
+                };
+            }
+            UiStyle::ClassicFlash | UiStyle::ProStudio | UiStyle::Industrial => {
+                visuals.window_shadow = egui::epaint::Shadow {
+                    offset: egui::vec2(2.0, 3.0),
+                    blur: 8.0,
+                    spread: 0.0,
+                    color: Color32::from_black_alpha(shadow),
+                };
+                visuals.popup_shadow = egui::epaint::Shadow {
+                    offset: egui::vec2(2.0, 2.0),
+                    blur: 6.0,
+                    spread: 0.0,
+                    color: Color32::from_black_alpha(shadow),
+                };
+            }
+            UiStyle::RetroBevel => {
+                visuals.window_shadow = egui::epaint::Shadow {
+                    offset: egui::vec2(3.0, 3.0),
+                    blur: 0.0,
+                    spread: 0.0,
+                    color: Color32::from_black_alpha(if dark { 140 } else { 85 }),
+                };
+                visuals.popup_shadow = egui::epaint::Shadow {
+                    offset: egui::vec2(2.0, 2.0),
+                    blur: 0.0,
+                    spread: 0.0,
+                    color: Color32::from_black_alpha(if dark { 130 } else { 80 }),
+                };
+            }
+        }
 
         style.visuals = visuals;
-        let gradients = self.gradients();
-        crate::ui::set_chrome(
-            ctx,
-            crate::ui::Chrome {
-                enabled: gradients.enabled,
-                bar: gradients.bar.to_color32(),
-                panel: gradients.panel.to_color32(),
-                hover: gradients.hover.to_color32(),
-                selected: gradients.selected.to_color32(),
-                accent,
-                text,
-            },
+
+        // Typography size scales harmoniously across the whole app.
+        let base_font = f32::from(self.ui_font_size_px());
+        style.text_styles.insert(
+            egui::TextStyle::Heading,
+            egui::FontId::proportional((base_font * (18.0 / 13.0)).round().max(13.0)),
         );
-        // A touch longer than egui's default, so panels and headers open
-        // with a visible ease instead of a jump.
-        style.animation_time = 0.12;
+        style
+            .text_styles
+            .insert(egui::TextStyle::Body, egui::FontId::proportional(base_font));
+        style.text_styles.insert(
+            egui::TextStyle::Button,
+            egui::FontId::proportional(base_font),
+        );
+        style.text_styles.insert(
+            egui::TextStyle::Small,
+            egui::FontId::proportional((base_font * (11.0 / 13.0)).round().max(9.0)),
+        );
+        style.text_styles.insert(
+            egui::TextStyle::Monospace,
+            egui::FontId::monospace((base_font * (12.0 / 13.0)).round().max(9.0)),
+        );
+
+        // Density / spacing tuned to the active UI architecture pack and density setting.
+        let (mut item_sp, mut btn_pad, mut interact_h, mut menu_m, mut win_m, scroll_w) =
+            match self.ui_style {
+                UiStyle::Modern => (
+                    egui::vec2(6.0, 5.0),
+                    egui::vec2(10.0, 5.0),
+                    (base_font + 13.0).max(24.0),
+                    8.0_f32,
+                    16.0_f32,
+                    6.0_f32,
+                ),
+                UiStyle::ClassicFlash => (
+                    egui::vec2(5.0, 4.0),
+                    egui::vec2(8.0, 3.0),
+                    (base_font + 9.0).max(21.0),
+                    4.0_f32,
+                    10.0_f32,
+                    10.0_f32,
+                ),
+                UiStyle::ProStudio => (
+                    egui::vec2(5.0, 4.0),
+                    egui::vec2(8.0, 3.5),
+                    (base_font + 9.0).max(21.0),
+                    5.0_f32,
+                    12.0_f32,
+                    8.0_f32,
+                ),
+                UiStyle::RetroBevel => (
+                    egui::vec2(4.0, 3.5),
+                    egui::vec2(7.0, 3.0),
+                    (base_font + 8.0).max(20.0),
+                    3.0_f32,
+                    8.0_f32,
+                    12.0_f32,
+                ),
+                UiStyle::MinimalFlat => (
+                    egui::vec2(6.5, 5.5),
+                    egui::vec2(10.0, 4.5),
+                    (base_font + 12.0).max(23.0),
+                    7.0_f32,
+                    14.0_f32,
+                    6.0_f32,
+                ),
+                UiStyle::GlassSoft => (
+                    egui::vec2(7.0, 6.0),
+                    egui::vec2(11.0, 5.5),
+                    (base_font + 14.0).max(25.0),
+                    9.0_f32,
+                    16.0_f32,
+                    6.0_f32,
+                ),
+                UiStyle::Industrial => (
+                    egui::vec2(4.5, 3.5),
+                    egui::vec2(7.5, 3.0),
+                    (base_font + 8.0).max(20.0),
+                    4.0_f32,
+                    9.0_f32,
+                    9.0_f32,
+                ),
+            };
+        let (density_scale, interact_delta) = match self.ui_density {
+            UiDensity::Compact => (0.78_f32, -2.5_f32),
+            UiDensity::Normal => (1.0_f32, 0.0_f32),
+            UiDensity::Roomy => (1.28_f32, 4.0_f32),
+        };
+        item_sp *= density_scale;
+        btn_pad *= density_scale;
+        interact_h = (interact_h + interact_delta).max(18.0);
+        menu_m = (menu_m * density_scale).round().max(2.0);
+        win_m = (win_m * density_scale).round().max(6.0);
+        style.spacing.item_spacing = item_sp;
+        style.spacing.button_padding = btn_pad;
+        style.spacing.interact_size = egui::vec2(36.0, interact_h);
+        style.spacing.menu_margin = egui::Margin::same(menu_m);
+        style.spacing.window_margin = egui::Margin::same(win_m);
+        style.spacing.scroll.bar_width = scroll_w;
+
+        crate::ui::set_chrome(ctx, chrome);
+        // Snappier transitions in strict classic/studio modes; smooth ease in modern/glass.
+        style.animation_time = match self.ui_style {
+            UiStyle::Modern | UiStyle::GlassSoft => 0.12,
+            UiStyle::MinimalFlat => 0.08,
+            UiStyle::ProStudio | UiStyle::Industrial => 0.05,
+            UiStyle::ClassicFlash | UiStyle::RetroBevel => 0.02,
+        };
         // Labels are text to read. Selectable, a drag across one on a touch
         // screen selected text instead of scrolling the panel.
         style.interaction.selectable_labels = false;
@@ -1882,6 +2603,81 @@ mod tests {
     }
 
     #[test]
+    fn q7s_roundtrips_typography_style_packs_and_reworked_blue_light_theme() {
+        let light_preset = Theme::PRESETS
+            .iter()
+            .find(|p| p.id == "light")
+            .expect("light preset exists");
+        let mut theme = Theme::from_builtin(light_preset);
+        // Reworked Light theme stays blue with crisp light surfaces and readable spans.
+        assert!(theme.accent.b > theme.accent.r);
+        assert!(theme.panel.b > theme.panel.r);
+        assert!(theme.window.b > theme.window.r);
+        assert!(
+            theme.extension.b > 0xD0,
+            "light span fill should be bright cool blue-grey"
+        );
+
+        theme.ui_font = Some("Tahoma".to_string());
+        theme.ui_font_size = Some(16);
+        theme.ui_style = UiStyle::GlassSoft;
+        theme.surface_style = SurfaceStyle::Aurora;
+        theme.timeline_style = TimelineStyle::CelSheet;
+        theme.toolbar_style = ToolbarStyle::FloatingPills;
+        theme.stage_style = StageStyle::Lightbox;
+        theme.ui_density = UiDensity::Compact;
+        theme.panel_borders = PanelBorders::Accent;
+        theme.control_shape = ControlShape::Pill;
+
+        let dir = std::env::temp_dir().join(format!("q0editor_q7s_styles_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("flash_blue.q7s");
+        theme.write_q7s(&path, "Flash Blue").expect("write q7s");
+        let (name, loaded) = Theme::read_q7s(&path).expect("read q7s");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(name, "Flash Blue");
+        assert_eq!(loaded.ui_font.as_deref(), Some("Tahoma"));
+        assert_eq!(loaded.ui_font_size, Some(16));
+        assert_eq!(loaded.ui_style, UiStyle::GlassSoft);
+        assert_eq!(loaded.surface_style, SurfaceStyle::Aurora);
+        assert_eq!(loaded.timeline_style, TimelineStyle::CelSheet);
+        assert_eq!(loaded.toolbar_style, ToolbarStyle::FloatingPills);
+        assert_eq!(loaded.stage_style, StageStyle::Lightbox);
+        assert_eq!(loaded.ui_density, UiDensity::Compact);
+        assert_eq!(loaded.panel_borders, PanelBorders::Accent);
+        assert_eq!(loaded.control_shape, ControlShape::Pill);
+
+        // Apply exercises every style pack enum variant without panicking.
+        let ctx = egui::Context::default();
+        for ui_style in UiStyle::ALL {
+            for density in UiDensity::ALL {
+                for borders in PanelBorders::ALL {
+                    for corners in ControlShape::ALL {
+                        let mut probe = loaded.clone();
+                        probe.ui_style = ui_style;
+                        probe.ui_density = density;
+                        probe.panel_borders = borders;
+                        probe.control_shape = corners;
+                        probe.apply(&ctx);
+                    }
+                }
+            }
+        }
+        loaded.apply(&ctx);
+        let body = ctx
+            .style()
+            .text_styles
+            .get(&egui::TextStyle::Body)
+            .expect("body style")
+            .size;
+        assert!(
+            (body - 16.0).abs() < 0.01,
+            "expected 16 pt body font, got {body}"
+        );
+    }
+
+    #[test]
     fn gradients_follow_the_palette_until_pinned_and_survive_q7s() {
         let mut theme = Theme::default();
         assert!(theme.gradients.is_none());
@@ -1908,6 +2704,22 @@ mod tests {
                 .expect("dracula"),
         );
         assert!(preset.gradients.is_some(), "presets bring their own");
+    }
+
+    #[test]
+    fn old_themes_default_to_auto_trim_and_keep_custom_stops() {
+        let mut old = serde_json::to_value(Theme::default()).unwrap();
+        old.as_object_mut().unwrap().remove("surface_style");
+        let mut theme: Theme = serde_json::from_value(old).unwrap();
+        assert_eq!(theme.surface_style, SurfaceStyle::Auto);
+        theme.ui_style = UiStyle::RetroBevel;
+        let mut gradients = theme.gradients();
+        gradients.bar.bottom = ColorRgb::new(44, 68, 94);
+        theme.gradients = Some(gradients);
+        let chrome = crate::ui::Chrome::from_theme(&theme);
+        assert_eq!(chrome.bar, gradients.bar.to_color32());
+        assert_eq!(chrome.panel, gradients.panel.to_color32());
+        assert_eq!(chrome.window_flat, theme.window.to_color32());
     }
 
     #[test]

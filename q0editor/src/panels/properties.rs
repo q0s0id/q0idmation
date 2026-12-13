@@ -351,7 +351,7 @@ fn selection_tab(app: &mut EditorApp, ui: &mut Ui) {
                 _ => None,
             });
         if let Some(symbol) = symbol {
-            crate::ui::section_header(ui, &symbol.name);
+            crate::ui::section_header(ui, crate::graphics::display_q0rg_name(symbol));
         }
     }
     let timeline_tweens = crate::easing::selected_tween_targets(app);
@@ -367,7 +367,12 @@ fn selection_tab(app: &mut EditorApp, ui: &mut Ui) {
             q0rg_id,
             layer_id,
             placement_idx,
-        } => placement_properties(app, ui, q0rg_id, layer_id, placement_idx),
+        } => {
+            placement_properties(app, ui, q0rg_id, layer_id, placement_idx);
+            if app.session.onion.edit_frames {
+                selected_stroke_properties(app, ui);
+            }
+        }
         Selection::Path {
             q0rg_id,
             layer_id,
@@ -510,6 +515,9 @@ fn selection_tab(app: &mut EditorApp, ui: &mut Ui) {
         }
         Selection::Multi(refs) => {
             crate::ui::section_header(ui, &format!("{} objects", refs.len()));
+            if app.session.onion.edit_frames {
+                selected_stroke_properties(app, ui);
+            }
         }
     }
 
@@ -522,11 +530,11 @@ fn selection_tab(app: &mut EditorApp, ui: &mut Ui) {
     };
     if !selected_objects.is_empty() {
         multiple_placement_properties(app, ui, &selected_objects);
-        let break_apart_fx_block = app.break_apart_fx_block_reason();
-        if app.can_break_apart_selection() || break_apart_fx_block.is_some() {
+        let (can_break_apart, break_apart_fx_block) = app.break_apart_selection_state();
+        if can_break_apart || break_apart_fx_block.is_some() {
             ui.separator();
             let break_apart = ui.add_enabled(
-                app.can_break_apart_selection(),
+                can_break_apart,
                 crate::ui::shortcut_button(
                     &app.settings.hotkeys,
                     crate::hotkeys::ShortcutCommand::BreakApart,
@@ -1082,23 +1090,25 @@ fn selected_stroke_properties(app: &mut EditorApp, ui: &mut Ui) {
                 }
                 ui.end_row();
 
-                ui.label("Opacity");
-                let mut opacity = f32::from(color.a) / 2.55;
-                let response = ui.add(
-                    egui::Slider::new(&mut opacity, 0.0..=100.0)
-                        .suffix("%")
-                        .fixed_decimals(0),
-                );
-                if response.drag_started() || response.gained_focus() {
-                    snapshot = true;
+                if gradient.is_none() {
+                    ui.label("Opacity");
+                    let mut opacity = f32::from(color.a) / 2.55;
+                    let response = ui.add(
+                        egui::Slider::new(&mut opacity, 0.0..=100.0)
+                            .suffix("%")
+                            .fixed_decimals(0),
+                    );
+                    if response.drag_started() || response.gained_focus() {
+                        snapshot = true;
+                    }
+                    if response.changed() {
+                        picked = Some(Rgba {
+                            a: (opacity * 2.55).round().clamp(0.0, 255.0) as u8,
+                            ..color
+                        });
+                    }
+                    ui.end_row();
                 }
-                if response.changed() {
-                    picked = Some(Rgba {
-                        a: (opacity * 2.55).round().clamp(0.0, 255.0) as u8,
-                        ..color
-                    });
-                }
-                ui.end_row();
             });
         if snapshot {
             app.history
@@ -1388,6 +1398,7 @@ enum ToolPropertyKind {
     Knife,
     Line,
     ClosedShape,
+    Polygon,
     Fill,
     Eyedropper,
     Text,
@@ -1407,6 +1418,7 @@ fn tool_property_kind(tool: Tool) -> ToolPropertyKind {
         Tool::Knife => ToolPropertyKind::Knife,
         Tool::Line => ToolPropertyKind::Line,
         Tool::Rectangle | Tool::Oval => ToolPropertyKind::ClosedShape,
+        Tool::Polygon => ToolPropertyKind::Polygon,
         Tool::Bucket => ToolPropertyKind::Fill,
         Tool::Eyedropper => ToolPropertyKind::Eyedropper,
         Tool::Text => ToolPropertyKind::Text,
@@ -1517,6 +1529,39 @@ fn render_tool_properties(app: &mut EditorApp, ui: &mut Ui) {
         ToolPropertyKind::ClosedShape => {
             stroke_tool_properties(app, ui, "Closed shape", true, false);
             middle_option(app, ui);
+        }
+        ToolPropertyKind::Polygon => {
+            stroke_tool_properties(app, ui, "Polygon", true, false);
+            ui.horizontal(|ui| {
+                ui.label("Style");
+                ui.selectable_value(&mut app.session.polygon_star, false, "Polygon");
+                ui.selectable_value(&mut app.session.polygon_star, true, "Star");
+            });
+            let mut sides = app.session.polygon_sides.clamp(3, 32);
+            if ui
+                .add(egui::Slider::new(&mut sides, 3..=32).text("Sides"))
+                .changed()
+            {
+                app.session.polygon_sides = sides;
+            }
+            if app.session.polygon_star {
+                let mut inset = app.session.polygon_star_inset.clamp(0.1, 0.9);
+                if ui
+                    .add(
+                        egui::Slider::new(&mut inset, 0.1..=0.9)
+                            .fixed_decimals(2)
+                            .text("Star point size"),
+                    )
+                    .changed()
+                {
+                    app.session.polygon_star_inset = inset;
+                }
+            }
+            tool_hint(
+                app,
+                ui,
+                "Drag from the centre to size and turn the polygon. Hold Shift to snap the angle.",
+            );
         }
         ToolPropertyKind::Fill => fill_tool_properties(app, ui),
         ToolPropertyKind::Eyedropper => tool_hint(
@@ -2644,7 +2689,7 @@ fn asset_properties(app: &mut EditorApp, ui: &mut Ui, id: u16) {
         .project
         .asset_appearances
         .get(&id)
-        .and_then(|appearance| appearance.fill_gradient.clone());
+        .and_then(crate::paint::effective_fill_gradient);
     let mut gradient_dirty = false;
     let mut dirty = false;
     let asset = &mut app.state.project.assets[asset_idx];
@@ -2832,12 +2877,13 @@ fn asset_properties(app: &mut EditorApp, ui: &mut Ui, id: u16) {
                 .asset_appearances
                 .entry(id)
                 .or_insert_with(empty_vector_appearance);
-            appearance.fill_gradient = Some(fill_gradient);
+            crate::paint::set_fill_gradient_local(appearance, fill_gradient);
         } else {
             let remove = if let Some(appearance) = app.state.project.asset_appearances.get_mut(&id)
             {
                 appearance.fill_gradient = None;
-                appearance_is_empty(appearance)
+                crate::paint::is_redundant_solid_appearance(appearance)
+                    || appearance_is_empty(appearance)
             } else {
                 false
             };
@@ -2859,8 +2905,14 @@ fn q0rg_properties(app: &mut EditorApp, ui: &mut Ui, id: u16) {
         ui.label("Selection is no longer available");
         return;
     };
-    let symbol_name = app.state.project.q0rgs[q0rg_idx].name.clone();
-    crate::ui::section_header(ui, &format!("Symbol: {symbol_name}"));
+    let is_group = crate::graphics::is_group_q0rg(&app.state.project.q0rgs[q0rg_idx]);
+    let symbol_name =
+        crate::graphics::display_q0rg_name(&app.state.project.q0rgs[q0rg_idx]).to_string();
+    if is_group {
+        crate::ui::section_header(ui, "Group");
+    } else {
+        crate::ui::section_header(ui, &format!("Symbol: {symbol_name}"));
+    }
 
     let mut wants_snapshot = false;
     let mut dirty = false;
@@ -2870,15 +2922,17 @@ fn q0rg_properties(app: &mut EditorApp, ui: &mut Ui, id: u16) {
     {
         let q0rg = &mut app.state.project.q0rgs[q0rg_idx];
         egui::Grid::new("q0rg_props").num_columns(2).show(ui, |ui| {
-            ui.label("Name");
-            let r = ui.text_edit_singleline(&mut name_draft);
-            if r.gained_focus() {
-                wants_snapshot = true;
+            if !is_group {
+                ui.label("Name");
+                let r = ui.text_edit_singleline(&mut name_draft);
+                if r.gained_focus() {
+                    wants_snapshot = true;
+                }
+                if r.changed() {
+                    dirty = true;
+                }
+                ui.end_row();
             }
-            if r.changed() {
-                dirty = true;
-            }
-            ui.end_row();
             ui.label("Frames");
             let mut frame_count = q0rg.frame_count;
             let r = ui.add(egui::DragValue::new(&mut frame_count).clamp_range(1..=u16::MAX as i32));
@@ -3082,7 +3136,7 @@ pub(crate) fn render_frame_picker(app: &mut EditorApp, ui: &mut Ui) {
         ("First frame", fx.q0rg_playback.first_frame)
     };
     let selected_frame = selected_frame.min(child_frames - 1);
-    crate::ui::section_header(ui, &symbol.name);
+    crate::ui::section_header(ui, crate::graphics::display_q0rg_name(symbol));
     ui.weak(format!(
         "{} · {caption} {} / {child_frames}",
         q0rg_playback_mode_name(mode),
@@ -3164,16 +3218,46 @@ fn placement_properties(
         placement_idx,
     };
     let current_frame = crate::frame_edit::frame_for(app, reference);
-    let Some((source, active)) =
-        active_placement_at_frame(&app.state.project, reference, current_frame)
+    let revision = (
+        app.active_project_tab_id().unwrap_or(0),
+        app.state.render_revision(),
+    );
+    let Some((source_frame, target, source_pivot, tween, active)) = app
+        .state
+        .project
+        .q0rgs
+        .iter()
+        .find(|q| q.q0rg_id == reference.q0rg_id)
+        .and_then(|q| {
+            q.layers
+                .iter()
+                .find(|layer| layer.layer_id == reference.layer_id)
+        })
+        .and_then(|layer| {
+            let source = layer.placements.get(reference.placement_idx)?;
+            let active = app
+                .textures
+                .scoped_active_placement_states_at(
+                    &app.state.project,
+                    revision,
+                    reference.q0rg_id,
+                    layer,
+                    current_frame,
+                )
+                .into_iter()
+                .find(|active| active.index == reference.placement_idx)?;
+            Some((
+                source.frame,
+                source.target,
+                source.pivot,
+                source.tween,
+                active,
+            ))
+        })
     else {
         ui.label("Selection is no longer available");
         return;
     };
-    let source_frame = source.frame;
-    let target = source.target;
-    let source_pivot = source.pivot;
-    let tween = source.tween;
     let playback_start_frame = active.playback_start_frame;
     let mut fx = active.fx;
     let authored_transform = active.transform;
@@ -3323,28 +3407,44 @@ fn placement_properties(
     crate::easing::render_tween_properties(app, ui, q0rg_id, layer_id, placement_idx, tween);
 
     if let Target::Q0rg(child_id) = target {
-        let child_frames = app
-            .state
-            .project
-            .q0rgs
-            .iter()
-            .find(|q0rg| q0rg.q0rg_id == child_id)
-            .map(|q0rg| q0rg.frame_count.max(1))
-            .unwrap_or(1);
-        let max_frame = child_frames - 1;
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            crate::ui::section_title(ui, "Symbol");
-            let can_replace = !app.state.project.layer_is_locked(q0rg_id, layer_id);
-            if ui
-                .add_enabled(can_replace, egui::Button::new("Replace q0rg"))
-                .clicked()
-            {
-                app.open_replace_q0rg_dialog(q0rg_id, layer_id, placement_idx);
-            }
-        });
-        let unlocked = !app.state.project.layer_is_locked(q0rg_id, layer_id);
-        ui.horizontal_wrapped(|ui| {
+        if crate::graphics::is_group_id(&app.state.project, child_id) {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                crate::ui::section_title(ui, "Group");
+                let unlocked = !app.state.project.layer_is_locked(q0rg_id, layer_id);
+                if ui
+                    .add_enabled(unlocked, egui::Button::new("Convert to Symbol…"))
+                    .on_hover_text("Turn this group into a reusable Library symbol")
+                    .clicked()
+                {
+                    app.queue(Action::PromptSymbol(
+                        crate::symbol_prompt::SymbolRequest::Convert,
+                    ));
+                }
+            });
+        } else {
+            let child_frames = app
+                .state
+                .project
+                .q0rgs
+                .iter()
+                .find(|q0rg| q0rg.q0rg_id == child_id)
+                .map(|q0rg| q0rg.frame_count.max(1))
+                .unwrap_or(1);
+            let max_frame = child_frames - 1;
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                crate::ui::section_title(ui, "Symbol");
+                let can_replace = !app.state.project.layer_is_locked(q0rg_id, layer_id);
+                if ui
+                    .add_enabled(can_replace, egui::Button::new("Replace q0rg"))
+                    .clicked()
+                {
+                    app.open_replace_q0rg_dialog(q0rg_id, layer_id, placement_idx);
+                }
+            });
+            let unlocked = !app.state.project.layer_is_locked(q0rg_id, layer_id);
+            ui.horizontal_wrapped(|ui| {
             if ui.add_enabled(
                 unlocked,
                 egui::Button::new("Duplicate Symbol"),
@@ -3363,46 +3463,46 @@ fn placement_properties(
                 app.queue(crate::app::Action::MakeVariant(q0rg_id, layer_id, placement_idx));
             }
         });
-        let family = crate::variants::family(&app.state.project, child_id);
-        if family.len() > 1 {
-            let index = family.iter().position(|id| *id == child_id).unwrap_or(0);
-            ui.horizontal(|ui| {
-                ui.label("Variant");
-                if ui
-                    .add_enabled(unlocked, egui::Button::new("<").small())
-                    .on_hover_text("Show the previous variant here")
-                    .clicked()
-                {
-                    app.queue(crate::app::Action::SwapVariant(
-                        q0rg_id,
-                        layer_id,
-                        placement_idx,
-                        -1,
-                    ));
-                }
-                ui.label(format!("{} / {}", index + 1, family.len()));
-                if ui
-                    .add_enabled(unlocked, egui::Button::new(">").small())
-                    .on_hover_text("Show the next variant here")
-                    .clicked()
-                {
-                    app.queue(crate::app::Action::SwapVariant(
-                        q0rg_id,
-                        layer_id,
-                        placement_idx,
-                        1,
-                    ));
+            let family = crate::variants::family(&app.state.project, child_id);
+            if family.len() > 1 {
+                let index = family.iter().position(|id| *id == child_id).unwrap_or(0);
+                ui.horizontal(|ui| {
+                    ui.label("Variant");
+                    if ui
+                        .add_enabled(unlocked, egui::Button::new("<").small())
+                        .on_hover_text("Show the previous variant here")
+                        .clicked()
+                    {
+                        app.queue(crate::app::Action::SwapVariant(
+                            q0rg_id,
+                            layer_id,
+                            placement_idx,
+                            -1,
+                        ));
+                    }
+                    ui.label(format!("{} / {}", index + 1, family.len()));
+                    if ui
+                        .add_enabled(unlocked, egui::Button::new(">").small())
+                        .on_hover_text("Show the next variant here")
+                        .clicked()
+                    {
+                        app.queue(crate::app::Action::SwapVariant(
+                            q0rg_id,
+                            layer_id,
+                            placement_idx,
+                            1,
+                        ));
+                    }
+                });
+            }
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                crate::ui::section_title(ui, "Playback");
+                if !crate::touch::ENABLED && ui.small_button("Frame Picker…").clicked() {
+                    app.queue(Action::OpenFramePicker);
                 }
             });
-        }
-        ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            crate::ui::section_title(ui, "Playback");
-            if !crate::touch::ENABLED && ui.small_button("Frame Picker…").clicked() {
-                app.queue(Action::OpenFramePicker);
-            }
-        });
-        egui::Grid::new("placement_q0rg_playback")
+            egui::Grid::new("placement_q0rg_playback")
             .num_columns(2)
             .show(ui, |ui| {
                 ui.label("Mode");
@@ -3561,26 +3661,27 @@ fn placement_properties(
                 ui.end_row();
             });
 
-        if fx.q0rg_playback.mode == Q0rgPlaybackMode::Manual {
-            let selected_frame = fx.q0rg_playback.single_frame.min(max_frame);
-            let picked = ScrollArea::vertical()
-                .id_source((
-                    "placement_q0rg_manual_frames",
-                    q0rg_id,
-                    layer_id,
-                    placement_idx,
-                ))
-                .max_height(190.0)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    q0rg_frame_grid(app, ui, child_id, child_frames, selected_frame)
-                })
-                .inner;
-            if let Some(frame) = picked {
-                fx.q0rg_playback.single_frame = frame;
-                manual_playback_edit = Some(fx.q0rg_playback);
-                fx_dirty = true;
-                wants_snapshot = true;
+            if fx.q0rg_playback.mode == Q0rgPlaybackMode::Manual {
+                let selected_frame = fx.q0rg_playback.single_frame.min(max_frame);
+                let picked = ScrollArea::vertical()
+                    .id_source((
+                        "placement_q0rg_manual_frames",
+                        q0rg_id,
+                        layer_id,
+                        placement_idx,
+                    ))
+                    .max_height(190.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        q0rg_frame_grid(app, ui, child_id, child_frames, selected_frame)
+                    })
+                    .inner;
+                if let Some(frame) = picked {
+                    fx.q0rg_playback.single_frame = frame;
+                    manual_playback_edit = Some(fx.q0rg_playback);
+                    fx_dirty = true;
+                    wants_snapshot = true;
+                }
             }
         }
     }
@@ -3605,9 +3706,9 @@ fn placement_properties(
     }
 
     ui.separator();
-    let break_apart_fx_block = app.break_apart_fx_block_reason();
+    let (can_break_apart, break_apart_fx_block) = app.break_apart_selection_state();
     let break_apart = ui.add_enabled(
-        app.can_break_apart_selection(),
+        can_break_apart,
         crate::ui::shortcut_button(
             &app.settings.hotkeys,
             crate::hotkeys::ShortcutCommand::BreakApart,
@@ -3662,13 +3763,15 @@ fn placement_properties(
         .find(|q| q.q0rg_id == q0rg_id)
         .and_then(|q| q.layers.iter().find(|l| l.layer_id == layer_id))
         .map(|l| l.placements.len());
+    let parented =
+        q0s_format::parenting::parent_of(&app.state.project, q0rg_id, layer_id).is_some();
     if let Some(new_idx) = apply_placement_edit_at_frame(
         app,
         q0rg_id,
         layer_id,
         placement_idx,
         current_frame,
-        if rig_bound {
+        if rig_bound || parented || !transform_dirty {
             authored_transform
         } else {
             transform
@@ -3692,7 +3795,7 @@ fn placement_properties(
             },
             rotation_pivot,
         );
-        if rig_bound && transform_dirty {
+        if (rig_bound || parented) && transform_dirty {
             if crate::frame_edit::set_transform_at_frame(
                 app,
                 PlacementRef {
@@ -3703,7 +3806,7 @@ fn placement_properties(
                 transform,
             ) {
                 app.mark_placement_transforms_changed(&[(q0rg_id, layer_id, new_idx)]);
-            } else {
+            } else if rig_bound {
                 app.session.status = "could not update the rig-bound transform".to_string();
             }
         }
@@ -3936,6 +4039,10 @@ fn multiple_placement_properties(app: &mut EditorApp, ui: &mut Ui, refs: &[Place
         .iter()
         .map(|r| crate::frame_edit::frame_for(app, *r))
         .collect();
+    let revision = (
+        app.active_project_tab_id().unwrap_or(0),
+        app.state.render_revision(),
+    );
     let mut active_layers = std::collections::BTreeMap::new();
     for (reference, frame) in refs.iter().zip(&frames) {
         let key = (reference.q0rg_id, reference.layer_id, *frame);
@@ -3956,7 +4063,14 @@ fn multiple_placement_properties(app: &mut EditorApp, ui: &mut Ui, refs: &[Place
         {
             active_layers.insert(
                 key,
-                q0s_format::raster::active_placement_states_at(layer, *frame)
+                app.textures
+                    .scoped_active_placement_states_at(
+                        &app.state.project,
+                        revision,
+                        reference.q0rg_id,
+                        layer,
+                        *frame,
+                    )
                     .into_iter()
                     .map(|active| (active.index, active.fx))
                     .collect::<std::collections::BTreeMap<_, _>>(),
@@ -3980,6 +4094,21 @@ fn multiple_placement_properties(app: &mut EditorApp, ui: &mut Ui, refs: &[Place
     let Some(mut draft) = values.first().copied() else {
         return;
     };
+    let replaceable_symbols = app.replaceable_symbol_count_in_selection();
+    if replaceable_symbols > 0 {
+        ui.horizontal(|ui| {
+            crate::ui::section_title(ui, "Symbols");
+            let label = if replaceable_symbols == 1 {
+                "Replace q0rg".to_string()
+            } else {
+                format!("Replace {replaceable_symbols} q0rgs")
+            };
+            if ui.button(label).clicked() {
+                app.open_replace_q0rg_dialog_for_selection();
+            }
+        });
+        ui.add_space(4.0);
+    }
     crate::ui::section_header(ui, "Shared effects");
     ui.label(egui::RichText::new("Changes apply to every selected object").small());
     let locked = refs
@@ -4818,6 +4947,7 @@ mod tests {
             tool_property_kind(Tool::Eraser),
             tool_property_kind(Tool::Line),
             tool_property_kind(Tool::Rectangle),
+            tool_property_kind(Tool::Polygon),
             tool_property_kind(Tool::Bucket),
             tool_property_kind(Tool::Eyedropper),
             tool_property_kind(Tool::Text),
@@ -4988,5 +5118,188 @@ mod user_project_probe {
         let _ = app.state.project.clone();
         eprintln!("one project copy: {:?}", t.elapsed());
         frame(&mut app, "camera", None, 0);
+    }
+
+    #[test]
+    fn editing_fx_on_parented_symbol_keeps_parent_local_transform() {
+        let mut app = EditorApp::default();
+        let child_q0rg_id = 2;
+        app.state
+            .project
+            .assets
+            .push(Asset::Vector(q0s_format::v2::VectorAsset {
+                asset_id: 1,
+                paths: vec![q0s_format::v2::Path {
+                    anchors: [(-10.0, -10.0), (10.0, -10.0), (10.0, 10.0), (-10.0, 10.0)]
+                        .into_iter()
+                        .map(|(x, y)| q0s_format::v2::Anchor {
+                            point: q0s_format::v2::Vec2::new(x, y),
+                            in_handle: None,
+                            out_handle: None,
+                        })
+                        .collect(),
+                    closed: true,
+                }],
+                fill: Some(Rgba {
+                    r: 255,
+                    g: 255,
+                    b: 255,
+                    a: 255,
+                }),
+                stroke: None,
+            }));
+        app.state.project.q0rgs.push(q0s_format::v2::Q0rg {
+            q0rg_id: child_q0rg_id,
+            name: "Cube".into(),
+            frame_count: 1,
+            script: String::new(),
+            layers: vec![q0s_format::v2::Layer {
+                layer_id: 1,
+                timeline_frame_count: None,
+                name: "art".into(),
+                explicit_keyframes: vec![0],
+                placements: vec![q0s_format::v2::Placement {
+                    pivot: None,
+                    instance_id: 0,
+                    frame: 0,
+                    target: Target::Asset(1),
+                    transform: q0s_format::v2::Transform2D::IDENTITY,
+                    tween: q0s_format::v2::Tween::None,
+                    fx: PlacementFx::default(),
+                }],
+            }],
+        });
+        let q0rg_id = app.state.project.meta.entry_q0rg_id;
+        app.state.project.q0rgs[0].layers = vec![
+            q0s_format::v2::Layer {
+                layer_id: 1,
+                timeline_frame_count: None,
+                name: "parent".into(),
+                explicit_keyframes: vec![0],
+                placements: vec![q0s_format::v2::Placement {
+                    pivot: None,
+                    instance_id: 10,
+                    frame: 0,
+                    target: Target::Asset(1),
+                    transform: q0s_format::v2::Transform2D {
+                        tx: 250.0,
+                        ty: 180.0,
+                        ..q0s_format::v2::Transform2D::IDENTITY
+                    },
+                    tween: q0s_format::v2::Tween::None,
+                    fx: PlacementFx::default(),
+                }],
+            },
+            q0s_format::v2::Layer {
+                layer_id: 2,
+                timeline_frame_count: None,
+                name: "child".into(),
+                explicit_keyframes: vec![0],
+                placements: vec![q0s_format::v2::Placement {
+                    pivot: None,
+                    instance_id: 20,
+                    frame: 0,
+                    target: Target::Q0rg(child_q0rg_id),
+                    transform: q0s_format::v2::Transform2D {
+                        tx: 300.0,
+                        ty: 200.0,
+                        ..q0s_format::v2::Transform2D::IDENTITY
+                    },
+                    tween: q0s_format::v2::Tween::None,
+                    fx: PlacementFx::default(),
+                }],
+            },
+        ];
+        q0s_format::parenting::set_parent(&mut app.state.project, q0rg_id, 2, Some(1))
+            .expect("parent child layer to parent layer");
+        let local_before = app.state.project.q0rgs[0].layers[1].placements[0].transform;
+        assert!((local_before.tx - 50.0).abs() < 1.0e-3);
+        assert!((local_before.ty - 20.0).abs() < 1.0e-3);
+
+        app.session.current_q0rg_id = q0rg_id;
+        app.session.current_layer_id = 2;
+        app.session.current_frame = 0;
+        app.session.selection = Selection::Placement {
+            q0rg_id,
+            layer_id: 2,
+            placement_idx: 0,
+        };
+
+        let ctx = egui::Context::default();
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(400.0, 2000.0));
+        let mut toggle_pos = None;
+        // Locate the "Tint Color Effect" widget position from the rendered text galley.
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    placement_properties(&mut app, ui, q0rg_id, 2, 0);
+                });
+            },
+        );
+        for clipped in &output.shapes {
+            if let egui::Shape::Text(text) = &clipped.shape {
+                if text.galley.text().contains("Tint Color Effect") {
+                    toggle_pos = Some(text.pos + egui::vec2(10.0, 6.0));
+                    break;
+                }
+            }
+        }
+        let click_at = toggle_pos.expect("Tint Color Effect toggle must render");
+        for events in [
+            vec![
+                egui::Event::PointerMoved(click_at),
+                egui::Event::PointerButton {
+                    pos: click_at,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            vec![
+                egui::Event::PointerMoved(click_at),
+                egui::Event::PointerButton {
+                    pos: click_at,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        ] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        placement_properties(&mut app, ui, q0rg_id, 2, 0);
+                    });
+                },
+            );
+        }
+
+        let after = &app.state.project.q0rgs[0].layers[1].placements[0];
+        assert!(after.fx.tint.is_some(), "Tint FX must have been enabled");
+        assert!(
+            (after.transform.tx - local_before.tx).abs() < 1.0e-3
+                && (after.transform.ty - local_before.ty).abs() < 1.0e-3,
+            "enabling FX on a parented symbol must keep its parent-local transform ({:?}), got {:?}",
+            local_before,
+            after.transform
+        );
+        let (stage_after, _) =
+            crate::tools::placement_transform_for_edit(&app.state.project, q0rg_id, 2, 0, 0)
+                .expect("stage transform");
+        assert!(
+            (stage_after.tx - 300.0).abs() < 1.0e-3 && (stage_after.ty - 200.0).abs() < 1.0e-3,
+            "parented symbol must stay at (300, 200) on stage after enabling FX, got ({}, {})",
+            stage_after.tx,
+            stage_after.ty
+        );
     }
 }

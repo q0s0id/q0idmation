@@ -26,6 +26,7 @@ pub struct Runtime {
     pub imported_libraries: BTreeSet<String>,
     pub public_functions: BTreeMap<String, FunctionSignature>,
     pub private_functions: BTreeMap<String, FunctionSignature>,
+    data: q0vm::IndexedData,
     compiled_functions: BTreeMap<String, FunctionBytecode>,
     compiled_source_cache: BTreeMap<String, Arc<compiler::CompiledProgram>>,
 }
@@ -38,6 +39,7 @@ impl Runtime {
             imported_libraries: BTreeSet::new(),
             public_functions: BTreeMap::new(),
             private_functions: BTreeMap::new(),
+            data: q0vm::IndexedData::default(),
             compiled_functions: BTreeMap::new(),
             compiled_source_cache: BTreeMap::new(),
         }
@@ -108,6 +110,7 @@ impl Runtime {
         host: &mut dyn HostQuery,
     ) -> ExecutionReport {
         let state = VmState {
+            data: std::mem::take(&mut self.data),
             vars: std::mem::take(&mut self.vars),
             listeners: std::mem::take(&mut self.listeners),
             imported_libraries: std::mem::take(&mut self.imported_libraries),
@@ -137,6 +140,7 @@ impl Runtime {
         }
 
         let state = VmState {
+            data: std::mem::take(&mut self.data),
             vars: std::mem::take(&mut self.vars),
             listeners: std::mem::take(&mut self.listeners),
             imported_libraries: std::mem::take(&mut self.imported_libraries),
@@ -212,6 +216,7 @@ impl Runtime {
         self.imported_libraries = state.imported_libraries;
         self.public_functions = state.public_functions;
         self.private_functions = state.private_functions;
+        self.data = state.data;
         self.compiled_functions = state.functions;
     }
 }
@@ -246,8 +251,64 @@ fn runtime_name(value: &RuntimeValue) -> Option<String> {
     }
 }
 
+fn scene_pose(command: &str, args: &[RuntimeValue]) -> Option<RuntimeAction> {
+    let (target, args) = args.split_first()?;
+    let instance = match target {
+        RuntimeValue::Number(n) if (1.0..=u32::MAX as f64).contains(n) && n.fract() == 0.0 => {
+            InstanceRef::Id(*n as u32)
+        }
+        _ => InstanceRef::Name(runtime_name(target)?),
+    };
+    let pose = match (command, args) {
+        ("hide", []) => None,
+        ("pose", [x, y, sx, sy, rotation, frame, alpha]) => {
+            let number =
+                |v: &RuntimeValue| finite_number(v).map(|n| n as f32).filter(|n| n.is_finite());
+            let frame = finite_number(frame)?;
+            if !(0.0..=u16::MAX as f64).contains(&frame) {
+                return None;
+            }
+            Some(SpritePose {
+                x: number(x)?,
+                y: number(y)?,
+                sx: number(sx)?,
+                sy: number(sy)?,
+                rotation: number(rotation)?,
+                frame: frame as u16,
+                alpha: number(alpha)?.clamp(0.0, 1.0),
+            })
+        }
+        _ => return None,
+    };
+    Some(RuntimeAction::ScenePose { instance, pose })
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum InstanceRef {
+    Id(u32),
+    Name(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpritePose {
+    pub x: f32,
+    pub y: f32,
+    pub sx: f32,
+    pub sy: f32,
+    pub rotation: f32,
+    pub frame: u16,
+    pub alpha: f32,
+}
+
 fn emit_scene_command(command: &str, args: &[RuntimeValue], report: &mut ExecutionReport) {
     match (command, args) {
+        ("pose" | "hide", _) => {
+            match scene_pose(command, args) {
+                Some(action) => report.actions.push(action),
+                None => report.diagnostics.push(RuntimeDiagnostic::at_line(0,
+                    "expected q0scene.hide! instance or q0scene.pose! instance, x, y, sx, sy, radians, frame, alpha")),
+            }
+        }
         ("switch", [alias]) => {
             if let Some(alias) = runtime_name(alias) {
                 report.actions.push(RuntimeAction::SceneSwitch { alias });
@@ -751,6 +812,10 @@ pub enum RuntimeAction {
         command: String,
         args: Vec<RuntimeValue>,
     },
+    ScenePose {
+        instance: InstanceRef,
+        pose: Option<SpritePose>,
+    },
     SceneSwitch {
         alias: String,
     },
@@ -1056,6 +1121,51 @@ impl RuntimeDiagnosticExt for RuntimeDiagnostic {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexed_data_is_sparse_and_survives_calls_and_events() {
+        let mut r = Runtime::new();
+        let init = r.execute_source(
+            r#"import q0.data
+q0data.set("hp", 4294967295, 3)
+pb func hurt key {
+  q0data.set("hp", 4294967295, q0data.get("hp", 4294967295) - 1)
+}
+pb func angle {
+  return atan2(1, 0)
+}
+listen key.down hurt
+"#,
+        );
+        assert!(init.diagnostics.is_empty(), "{:?}", init.diagnostics);
+        assert!(Arc::ptr_eq(
+            &r.compiled_functions["hurt"].chunk,
+            &r.compiled_functions["angle"].chunk
+        ));
+        let event = r.dispatch_event("key.down", &[RuntimeValue::String("a".into())], 100);
+        assert!(event.diagnostics.is_empty());
+        let result = r.execute_source(
+            r#"hp = q0data.get("hp", 4294967295)
+q0data.set("hp", 4294967295, null)
+empty = q0data.get("hp", 4294967295)
+a = angle()"#,
+        );
+        assert!(result.diagnostics.is_empty());
+        assert_eq!(r.vars["hp"], RuntimeValue::Number(2.0));
+        assert_eq!(r.vars["empty"], RuntimeValue::Null);
+        assert_eq!(
+            r.vars["a"],
+            RuntimeValue::Number(std::f64::consts::FRAC_PI_2)
+        );
+        for bad in [
+            r#"q0data.get("hp", -1)"#,
+            r#"q0data.set("hp", 0.1, 3)"#,
+            "q0scene.pose! 0, 1, 1, 1, 1, 0, 0, 1",
+            "q0scene.pose! 1, 1, 1, 1, 1, 0, -1, 1",
+        ] {
+            assert!(!r.execute_source(bad).diagnostics.is_empty(), "{bad}");
+        }
+    }
 
     #[test]
     fn executes_assignments_and_timeline_actions() {

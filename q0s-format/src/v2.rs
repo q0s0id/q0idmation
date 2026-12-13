@@ -151,7 +151,9 @@ pub const Q1S_VERSION_CAMERA_LENGTHS: u16 = 48;
 pub const Q1S_VERSION_RASTER: u16 = 49;
 pub const Q1S_VERSION_LAYER_FX: u16 = 50;
 pub const Q1S_VERSION_OUTLINE_FX: u16 = 51;
-pub const Q1S_VERSION_CURRENT: u16 = Q1S_VERSION_OUTLINE_FX;
+/// v52: 32-bit placement counts per layer (baked particle layers can exceed u16::MAX).
+pub const Q1S_VERSION_WIDE_PLACEMENT_COUNTS: u16 = 52;
+pub const Q1S_VERSION_CURRENT: u16 = Q1S_VERSION_WIDE_PLACEMENT_COUNTS;
 /// A packed `.q1s`: not a body version but a container around one, as
 /// `.q0s` v42 is. After it come the body's own version and length, then the
 /// body, with packed paths, deflated. A tenth of the size or less for most
@@ -282,6 +284,27 @@ pub struct BitmapAsset {
     /// one of them changes the pixels; see `Arc::make_mut`.
     #[cfg_attr(feature = "serde", serde(with = "crate::serde_support::b64_arc"))]
     pub rgba: Arc<Vec<u8>>,
+}
+
+impl BitmapAsset {
+    /// Returns `true` when `local` (in bitmap pixel coordinates `[0, width) × [0, height)`)
+    /// lands on a pixel with non-zero alpha (`alpha > 0`). Completely transparent
+    /// bitmap pixels (`alpha == 0`) are excluded from bitmap hitboxes.
+    pub fn hits_local_point(&self, local: Vec2) -> bool {
+        if !local.x.is_finite()
+            || !local.y.is_finite()
+            || local.x < 0.0
+            || local.y < 0.0
+            || local.x >= f32::from(self.width)
+            || local.y >= f32::from(self.height)
+        {
+            return false;
+        }
+        let x = local.x.floor() as usize;
+        let y = local.y.floor() as usize;
+        let offset = (y * usize::from(self.width) + x) * 4 + 3;
+        self.rgba.get(offset).copied().unwrap_or(0) > 0
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1280,23 +1303,59 @@ impl Q0rgPlayback {
 /// visual state, but do not restart the same symbol/media instance. An absent
 /// instance, changed target or changed playback range starts a new segment.
 pub fn placement_playback_start_frames(layer: &Layer) -> Vec<u16> {
-    let mut frames = std::collections::BTreeMap::<u16, Vec<usize>>::new();
-    for frame in &layer.explicit_keyframes {
-        frames.entry(*frame).or_default();
+    if layer.placements.is_empty() {
+        return Vec::new();
     }
+    let mut by_frame: Vec<(u16, usize)> = Vec::with_capacity(layer.placements.len());
+    let mut is_sorted = true;
+    let mut last_frame = 0u16;
     for (index, placement) in layer.placements.iter().enumerate() {
-        frames.entry(placement.frame).or_default().push(index);
+        if placement.frame < last_frame {
+            is_sorted = false;
+        }
+        last_frame = placement.frame;
+        by_frame.push((placement.frame, index));
     }
-    let mut starts: Vec<u16> = layer
-        .placements
-        .iter()
-        .map(|placement| placement.frame)
-        .collect();
+    if !is_sorted {
+        by_frame.sort_by_key(|&(frame, _)| frame);
+    }
+
+    let mut explicit = layer.explicit_keyframes.clone();
+    explicit.sort_unstable();
+    explicit.dedup();
+
+    let mut starts = vec![0u16; layer.placements.len()];
     let mut previous = HashMap::<(u32, u8, u16, usize), (usize, u16)>::new();
-    for (_, indices) in frames {
-        let mut current = HashMap::with_capacity(indices.len());
-        let mut occurrences = HashMap::<(u8, u16), usize>::new();
-        for index in indices {
+    let mut current = HashMap::<(u32, u8, u16, usize), (usize, u16)>::new();
+    let mut occurrences = HashMap::<(u8, u16), usize>::new();
+
+    let mut explicit_idx = 0usize;
+    let mut pos = 0usize;
+    while pos < by_frame.len() {
+        let frame = by_frame[pos].0;
+        let mut saw_empty_explicit = false;
+        while explicit
+            .get(explicit_idx)
+            .is_some_and(|&candidate| candidate < frame)
+        {
+            saw_empty_explicit = true;
+            explicit_idx += 1;
+        }
+        if saw_empty_explicit {
+            previous.clear();
+        }
+        while explicit.get(explicit_idx) == Some(&frame) {
+            explicit_idx += 1;
+        }
+
+        let end = by_frame[pos..]
+            .iter()
+            .position(|&(candidate, _)| candidate != frame)
+            .map_or(by_frame.len(), |offset| pos + offset);
+
+        current.clear();
+        occurrences.clear();
+        for &(_, index) in &by_frame[pos..end] {
             let placement = &layer.placements[index];
             let target = match placement.target {
                 Target::Asset(id) => (0, id),
@@ -1323,7 +1382,8 @@ pub fn placement_playback_start_frames(layer: &Layer) -> Vec<u16> {
             starts[index] = start;
             current.insert(key, (index, start));
         }
-        previous = current;
+        std::mem::swap(&mut previous, &mut current);
+        pos = end;
     }
     starts
 }
@@ -5046,7 +5106,9 @@ pub(crate) const BODY_FLAG_PACKED_PATHS: u16 = 1;
 
 /// `write`, optionally packing vector paths. Packed bodies are for .q0s.
 pub(crate) fn write_with(project: &ProjectV2, packed: bool) -> Result<Vec<u8>, Error> {
-    let version = if has_instance_outline(project) {
+    let version = if has_wide_placement_count(project) {
+        Q1S_VERSION_WIDE_PLACEMENT_COUNTS
+    } else if has_instance_outline(project) {
         Q1S_VERSION_OUTLINE_FX
     } else if project
         .layer_metadata
@@ -5122,6 +5184,14 @@ pub(crate) fn write_with(project: &ProjectV2, packed: bool) -> Result<Vec<u8>, E
         Q1S_VERSION_LAYER_FRAME_COUNTS
     };
     write_version_with(project, version, packed)
+}
+
+fn has_wide_placement_count(project: &ProjectV2) -> bool {
+    project
+        .q0rgs
+        .iter()
+        .flat_map(|q| &q.layers)
+        .any(|layer| layer.placements.len() > usize::from(u16::MAX))
 }
 
 fn uses_three_d(project: &ProjectV2) -> bool {
@@ -5315,6 +5385,7 @@ fn write_version_with(project: &ProjectV2, version: u16, packed: bool) -> Result
         && version != Q1S_VERSION_RASTER
         && version != Q1S_VERSION_LAYER_FX
         && version != Q1S_VERSION_OUTLINE_FX
+        && version != Q1S_VERSION_WIDE_PLACEMENT_COUNTS
     {
         return Err(Error::UnsupportedVersion(version));
     }
@@ -7568,9 +7639,15 @@ fn write_q0rg(out: &mut Vec<u8>, q0rg: &Q0rg, version: u16) -> Result<(), Error>
         out.extend_from_slice(&layer.layer_id.to_le_bytes());
         write_string_u16(out, &layer.name)?;
 
-        let placement_count = u16::try_from(layer.placements.len())
-            .map_err(|_| Error::Overflow("placement count exceeds u16"))?;
-        out.extend_from_slice(&placement_count.to_le_bytes());
+        if version >= Q1S_VERSION_WIDE_PLACEMENT_COUNTS {
+            let placement_count = u32::try_from(layer.placements.len())
+                .map_err(|_| Error::Overflow("placement count exceeds u32"))?;
+            out.extend_from_slice(&placement_count.to_le_bytes());
+        } else {
+            let placement_count = u16::try_from(layer.placements.len())
+                .map_err(|_| Error::Overflow("placement count exceeds u16"))?;
+            out.extend_from_slice(&placement_count.to_le_bytes());
+        }
 
         let mut placements: Vec<&Placement> = layer.placements.iter().collect();
         placements.sort_by_key(|p| p.frame);
@@ -7728,7 +7805,8 @@ pub(crate) fn is_known_version(version: u16) -> bool {
         && version != Q1S_VERSION_CAMERA_LENGTHS
         && version != Q1S_VERSION_RASTER
         && version != Q1S_VERSION_LAYER_FX
-        && version != Q1S_VERSION_OUTLINE_FX)
+        && version != Q1S_VERSION_OUTLINE_FX
+        && version != Q1S_VERSION_WIDE_PLACEMENT_COUNTS)
 }
 
 /// Parse a project body after a six-byte wrapper header without copying the
@@ -8901,8 +8979,13 @@ fn parse_q0rg(c: &mut Cursor, version: u16) -> Result<Q0rg, Error> {
     for _ in 0..layer_count {
         let layer_id = c.read_u16()?;
         let layer_name = c.read_string_u16()?;
-        let placement_count = c.read_u16()?;
-        let mut placements = Vec::with_capacity(usize::from(placement_count));
+        let placement_count = if version >= Q1S_VERSION_WIDE_PLACEMENT_COUNTS {
+            usize::try_from(c.read_u32()?)
+                .map_err(|_| Error::Validation("placement count does not fit usize"))?
+        } else {
+            usize::from(c.read_u16()?)
+        };
+        let mut placements = Vec::with_capacity(placement_count.min(c.remaining() / 24));
         for _ in 0..placement_count {
             let instance_id = if version >= Q1S_VERSION_RIGGING {
                 c.read_u32()?
@@ -11672,5 +11755,60 @@ mod compatibility_tests {
         assert!(!Arc::ptr_eq(&buffers[0], &buffers[2]));
         assert_eq!(buffers[2].as_slice(), b"other clip");
         assert_eq!(share_identical_media(&mut project), 0, "already shared");
+    }
+
+    #[test]
+    fn wide_placement_counts_roundtrip_in_q1s_and_q0s() {
+        let mut project = legacy_project();
+        project.q0rgs[0].frame_count = 700;
+        let count = usize::from(u16::MAX) + 123;
+        let template = Placement {
+            pivot: None,
+            instance_id: 0,
+            frame: 0,
+            target: Target::Asset(1),
+            transform: Transform2D::IDENTITY,
+            tween: Tween::None,
+            fx: PlacementFx::default(),
+        };
+        let layer = &mut project.q0rgs[0].layers[0];
+        layer.explicit_keyframes = (0..700).collect();
+        layer.placements = (0..count)
+            .map(|i| Placement {
+                frame: (i % 700) as u16,
+                transform: Transform2D {
+                    tx: i as f32,
+                    ..Transform2D::IDENTITY
+                },
+                ..template
+            })
+            .collect();
+
+        // Explicit legacy version still reports u16 overflow.
+        assert_eq!(
+            write_version(&project, Q1S_VERSION_OUTLINE_FX),
+            Err(Error::Overflow("placement count exceeds u16"))
+        );
+
+        // Unpacked .q1s upgrades automatically to v52 and roundtrips.
+        let unpacked = write(&project).expect("unpacked q1s with >u16::MAX placements");
+        assert_eq!(
+            u16::from_le_bytes([unpacked[4], unpacked[5]]),
+            Q1S_VERSION_WIDE_PLACEMENT_COUNTS
+        );
+        let parsed = parse(&unpacked).expect("parse unpacked v52 q1s");
+        assert_eq!(parsed.q0rgs[0].layers[0].placements.len(), count);
+        assert_eq!(parsed.q0rgs[0].layers[0].placements[0].frame, 0);
+        assert_eq!(parsed.q0rgs[0].layers[0].placements[count - 1].frame, 699);
+
+        // Packed .q1s and .q0s roundtrip the full count as well.
+        let packed = write_packed(&project).expect("packed q1s with >u16::MAX placements");
+        let parsed_packed = parse(&packed).expect("parse packed v52 q1s");
+        assert_eq!(parsed_packed.q0rgs[0].layers[0].placements.len(), count);
+
+        let q0s = crate::q0s_v2::write_q0s_v2_with_level(&project, 1)
+            .expect("q0s with >u16::MAX placements");
+        let parsed_q0s = crate::q0s_v2::parse_q0s_v2(&q0s).expect("parse v52 q0s");
+        assert_eq!(parsed_q0s.q0rgs[0].layers[0].placements.len(), count);
     }
 }

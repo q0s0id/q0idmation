@@ -1034,6 +1034,7 @@ impl QirRunning {
             return;
         };
         if !player.uses_mouse_events() || player.format() != PlayerFormat::VectorV2 {
+            super::dispatch_keyboard(player, ctx);
             self.last_pointer_stage = None;
             return;
         }
@@ -1073,8 +1074,11 @@ impl QirRunning {
         };
         let now = (x, y, inside);
         if self.last_pointer_stage != Some(now) || delta != egui::Vec2::ZERO {
+            let modifiers = ctx.input(|i| i.modifiers);
+            player.set_modifiers(modifiers.shift, modifiers.ctrl, modifiers.alt);
             player.dispatch_pointer_event("mouse.move", x, y, inside, 0.0, 0.0);
         }
+        super::dispatch_keyboard(player, ctx);
         if pressed && inside {
             player.dispatch_pointer_event("mouse.down", x, y, true, 0.0, 0.0);
         }
@@ -1084,11 +1088,22 @@ impl QirRunning {
         if clicked && inside {
             player.dispatch_pointer_event("mouse.click", x, y, true, 0.0, 0.0);
         }
+        if inside && ctx.input(|i| i.pointer.secondary_clicked()) {
+            player.dispatch_pointer_event("mouse.right", x, y, true, 0.0, 0.0);
+        }
         if double_clicked && inside {
             player.dispatch_pointer_event("mouse.double", x, y, true, 0.0, 0.0);
         }
         if inside && scroll != egui::Vec2::ZERO {
             player.dispatch_pointer_event("mouse.wheel", x, y, true, scroll.x, scroll.y);
+        }
+        if inside
+            && matches!(
+                player.script_value("mouse.hide_cursor"),
+                Some(q0s_format::q0lang::runtime::RuntimeValue::Bool(true))
+            )
+        {
+            ctx.set_cursor_icon(egui::CursorIcon::None);
         }
         self.last_pointer_stage = Some(now);
     }
@@ -1098,12 +1113,13 @@ impl QirRunning {
             return;
         };
         let image = if player.format() == PlayerFormat::Q0v {
-            let Some((spec, rgba)) = player.q0v_current_frame_rgba() else {
+            let Some((spec, premul)) = player.q0v_current_frame_premul_rgba() else {
                 return;
             };
-            ColorImage::from_rgba_unmultiplied(
-                [spec.width.max(1) as usize, spec.height.max(1) as usize],
-                &rgba,
+            super::render::premul_rgba_to_color_image(
+                spec.width.max(1) as usize,
+                spec.height.max(1) as usize,
+                &premul,
             )
         } else {
             let (w, h) = (self.viewport_px.0.max(1), self.viewport_px.1.max(1));

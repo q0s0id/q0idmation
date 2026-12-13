@@ -14,6 +14,8 @@ pub struct PlacementTransformOverride {
     pub ty: Option<f32>,
     /// Radians; live physics turns bodies with it.
     pub rotation: Option<f32>,
+    pub scale: Option<(f32, f32)>,
+    pub alpha: Option<f32>,
 }
 
 impl PlacementTransformOverride {
@@ -26,6 +28,12 @@ impl PlacementTransformOverride {
         }
         if let Some(rotation) = self.rotation.filter(|value| value.is_finite()) {
             transform.rotation = rotation;
+        }
+        if let Some((sx, sy)) = self.scale {
+            transform.sx = sx;
+            transform.sy = sy;
+            transform.skew_x = 0.;
+            transform.skew_y = 0.;
         }
         transform
     }
@@ -46,6 +54,13 @@ impl PlacementTransformOverride {
             affine.a12 = cos * a12 - sin * a22;
             affine.a21 = sin * a11 + cos * a21;
             affine.a22 = sin * a12 + cos * a22;
+        }
+        if let Some((sx, sy)) = self.scale {
+            let (sin, cos) = self.rotation.unwrap_or_default().sin_cos();
+            affine.a11 = cos * sx;
+            affine.a21 = sin * sx;
+            affine.a12 = -sin * sy;
+            affine.a22 = cos * sy;
         }
         affine
     }
@@ -172,6 +187,27 @@ impl RuntimeSceneState {
             .map_or(authored, |override_| override_.apply_to_affine(authored))
     }
 
+    pub fn instance_alpha(&self, key: InstanceKey) -> f32 {
+        self.placement_transforms
+            .get(&key)
+            .and_then(|p| p.alpha)
+            .unwrap_or(1.0)
+    }
+
+    pub fn set_pose(&mut self, key: InstanceKey, pose: Option<crate::q0lang::runtime::SpritePose>) {
+        let current = self.placement_transforms.entry(key).or_default();
+        if let Some(pose) = pose {
+            current.tx = Some(pose.x);
+            current.ty = Some(pose.y);
+            current.scale = Some((pose.sx, pose.sy));
+            current.rotation = Some(pose.rotation);
+            current.alpha = Some(pose.alpha);
+            self.children.entry(key).or_default().frame = pose.frame;
+        } else {
+            current.alpha = Some(0.0);
+        }
+    }
+
     pub fn set_position(&mut self, key: InstanceKey, x: f32, y: f32) -> bool {
         if !x.is_finite() || !y.is_finite() || key.instance_id == 0 {
             return false;
@@ -179,7 +215,7 @@ impl RuntimeSceneState {
         let next = PlacementTransformOverride {
             tx: Some(x),
             ty: Some(y),
-            rotation: None,
+            ..self.transform_override(key).unwrap_or_default()
         };
         if self.placement_transforms.get(&key).copied() == Some(next) {
             return false;
@@ -198,6 +234,7 @@ impl RuntimeSceneState {
             tx: Some(x),
             ty: Some(y),
             rotation: Some(rotation),
+            ..self.transform_override(key).unwrap_or_default()
         };
         if self.placement_transforms.get(&key).copied() == Some(next) {
             return false;

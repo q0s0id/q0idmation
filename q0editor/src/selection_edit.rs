@@ -199,7 +199,10 @@ fn selected_object_placements(project: &ProjectV2, selection: &Selection) -> Vec
         .collect()
 }
 
-fn selected_raw_vectors(project: &ProjectV2, selection: &Selection) -> Vec<RawVectorClipboard> {
+pub(crate) fn selected_raw_vectors(
+    project: &ProjectV2,
+    selection: &Selection,
+) -> Vec<RawVectorClipboard> {
     if let Selection::RawParts {
         fills,
         strokes,
@@ -378,16 +381,38 @@ fn selected_raw_vectors(project: &ProjectV2, selection: &Selection) -> Vec<RawVe
             let (selected_stroke, remainder_stroke) =
                 crate::tools::clip_stroked_paths_in_region(vector, &clip);
             let whole_fill = source.difference(&clip).unsigned_area() <= 0.05;
+            #[cfg(feature = "appearance-mask-eraser")]
+            let source_appearance = project.asset_appearances.get(&asset_id).cloned();
+            #[cfg(not(feature = "appearance-mask-eraser"))]
+            let source_appearance = None;
             if whole_fill && remainder_stroke.is_empty() {
                 let mut snapshot = vector.clone();
                 snapshot.asset_id = 0;
                 vectors.push(RawVectorClipboard {
                     vector: snapshot,
-                    appearance: None,
+                    appearance: source_appearance,
                 });
                 continue;
             }
             if selected_fill.unsigned_area() > 0.05 {
+                #[cfg(feature = "appearance-mask-eraser")]
+                let fill_appearance = match source_appearance {
+                    Some(appearance) if whole_fill => Some(appearance),
+                    Some(appearance)
+                        if matches!(appearance.material, q0s_format::v2::VectorMaterial::Solid)
+                            && appearance.erase_mask.is_empty()
+                            && appearance.clip_mask.is_empty() =>
+                    {
+                        Some(appearance)
+                    }
+                    Some(appearance) => {
+                        crate::appearance::partition_appearance(&appearance, &vector.paths, &clip)
+                            .map(|(_, selected)| selected)
+                    }
+                    None => None,
+                };
+                #[cfg(not(feature = "appearance-mask-eraser"))]
+                let fill_appearance = source_appearance;
                 vectors.push(RawVectorClipboard {
                     vector: VectorAsset {
                         asset_id: 0,
@@ -404,7 +429,7 @@ fn selected_raw_vectors(project: &ProjectV2, selection: &Selection) -> Vec<RawVe
                         fill: vector.fill,
                         stroke: None,
                     },
-                    appearance: None,
+                    appearance: fill_appearance,
                 });
             }
             if !selected_stroke.is_empty() {
@@ -472,7 +497,12 @@ fn selected_raw_vectors(project: &ProjectV2, selection: &Selection) -> Vec<RawVe
             }
             let selected_appearance = if visible.difference(&clip).unsigned_area() <= 0.05 {
                 let mut frozen = appearance.clone();
-                if frozen.material_source.is_empty() {
+                let plain_gradient_only =
+                    matches!(frozen.material, q0s_format::v2::VectorMaterial::Solid)
+                        && frozen.erase_mask.is_empty()
+                        && frozen.clip_mask.is_empty()
+                        && frozen.material_source.is_empty();
+                if !plain_gradient_only && frozen.material_source.is_empty() {
                     frozen.material_source = vector.paths.clone();
                 }
                 frozen
@@ -648,8 +678,28 @@ pub fn paste_payload_with_depth(
     let mut instance_remap = HashMap::<u32, u32>::new();
     let mut pasted_objects = Vec::with_capacity(payload.placements.len());
     let mut pasted_depths = Vec::with_capacity(payload.placements.len());
+    let mut cloned_groups = HashMap::<u16, u16>::new();
     for (index, source) in payload.placements.iter().enumerate() {
         let mut placement = source.clone();
+        if let Target::Q0rg(target_q0rg_id) = placement.target {
+            if crate::graphics::is_group_id(project, target_q0rg_id) {
+                let fresh_id = if let Some(&mapped) = cloned_groups.get(&target_q0rg_id) {
+                    mapped
+                } else if crate::graphics::q0rg_is_referenced(project, target_q0rg_id) {
+                    if let Some(cloned_id) =
+                        crate::graphics::clone_group_q0rg(project, target_q0rg_id)
+                    {
+                        cloned_groups.insert(target_q0rg_id, cloned_id);
+                        cloned_id
+                    } else {
+                        target_q0rg_id
+                    }
+                } else {
+                    target_q0rg_id
+                };
+                placement.target = Target::Q0rg(fresh_id);
+            }
+        }
         if placement.instance_id != 0 {
             let fresh = match instance_remap.get(&placement.instance_id).copied() {
                 Some(id) => id,
@@ -1339,6 +1389,118 @@ pub(crate) fn move_symbol_content(project: &mut ProjectV2, q0rg_id: u16, offset:
     }
 }
 
+/// Like `move_symbol_content`, but respects internal layer parenting (only
+/// unparented root layers shift so parented children are never double-shifted)
+/// and avoids translating points of rotated/scaled vectors (shifting their
+/// placement translation instead so their pivot and linear transform stay exact).
+pub(crate) fn move_q0rg_unparented_content(project: &mut ProjectV2, q0rg_id: u16, offset: Vec2) {
+    if offset.x == 0.0 && offset.y == 0.0 {
+        return;
+    }
+    let Some(index) = project
+        .q0rgs
+        .iter()
+        .position(|q0rg| q0rg.q0rg_id == q0rg_id)
+    else {
+        return;
+    };
+    let parented_layers: HashSet<u16> = project
+        .runtime
+        .layer_parents
+        .keys()
+        .filter(|key| key.q0rg_id == q0rg_id)
+        .map(|key| key.layer_id)
+        .collect();
+    let is_drawing = |project: &ProjectV2, id: u16| {
+        project
+            .assets
+            .iter()
+            .any(|asset| matches!(asset, Asset::Vector(vector) if vector.asset_id == id))
+    };
+    let linear_is_identity = |t: Transform2D| {
+        (t.sx - 1.0).abs() <= 1e-6
+            && (t.sy - 1.0).abs() <= 1e-6
+            && t.rotation.abs() <= 1e-6
+            && t.skew_x.abs() <= 1e-6
+            && t.skew_y.abs() <= 1e-6
+    };
+    let mut everywhere: HashMap<u16, usize> = HashMap::new();
+    for q0rg in &project.q0rgs {
+        for layer in &q0rg.layers {
+            for placement in &layer.placements {
+                if let Target::Asset(id) = placement.target {
+                    *everywhere.entry(id).or_default() += 1;
+                }
+            }
+        }
+    }
+    let mut here_unparented: HashMap<u16, usize> = HashMap::new();
+    let mut ineligible_vectors: HashSet<u16> = HashSet::new();
+    for layer in &project.q0rgs[index].layers {
+        let is_parented = parented_layers.contains(&layer.layer_id);
+        for placement in &layer.placements {
+            if let Target::Asset(id) = placement.target {
+                if is_parented || !linear_is_identity(placement.transform) {
+                    ineligible_vectors.insert(id);
+                } else {
+                    *here_unparented.entry(id).or_default() += 1;
+                }
+            }
+        }
+    }
+    let drawings: BTreeSet<u16> = here_unparented
+        .keys()
+        .copied()
+        .filter(|id| is_drawing(project, *id) && !ineligible_vectors.contains(id))
+        .collect();
+    let mut moved: HashMap<u16, u16> = HashMap::new();
+    for id in drawings {
+        let Some(mut vector) = project.assets.iter().find_map(|asset| match asset {
+            Asset::Vector(vector) if vector.asset_id == id => Some(vector.clone()),
+            _ => None,
+        }) else {
+            continue;
+        };
+        translate_vector(&mut vector, offset);
+        let shared = everywhere.get(&id) != here_unparented.get(&id);
+        let new_id = if shared { next_asset_id(project) } else { id };
+        vector.asset_id = new_id;
+        #[cfg(feature = "appearance-mask-eraser")]
+        if let Some(appearance) = project.asset_appearances.get(&id) {
+            let moved_app = moved_appearance(appearance, offset);
+            project.asset_appearances.insert(new_id, moved_app);
+        }
+        if shared {
+            if let Some(name) = project.asset_names.get(&id).cloned() {
+                project.asset_names.insert(new_id, name);
+            }
+            project.assets.push(Asset::Vector(vector));
+        } else if let Some(slot) = project.assets.iter_mut().find_map(|asset| match asset {
+            Asset::Vector(slot) if slot.asset_id == id => Some(slot),
+            _ => None,
+        }) {
+            *slot = vector;
+        }
+        moved.insert(id, new_id);
+    }
+    for layer in &mut project.q0rgs[index].layers {
+        if parented_layers.contains(&layer.layer_id) {
+            continue;
+        }
+        for placement in &mut layer.placements {
+            match placement.target {
+                Target::Asset(id) if moved.contains_key(&id) => {
+                    placement.target = Target::Asset(moved[&id]);
+                }
+                _ => {
+                    placement.transform.tx += offset.x;
+                    placement.transform.ty += offset.y;
+                }
+            }
+        }
+    }
+}
+
 /// `appearance` for its drawing's points moved by `offset`, drawing the same
 /// as before. A glow made from the drawing's own outline moves with the
 /// points already, so its field is carried round them (and its masks moved
@@ -1373,6 +1535,9 @@ fn moved_appearance(
     masks.paths = std::mem::take(&mut moved.clip_mask);
     translate_vector(&mut masks, offset);
     moved.clip_mask = masks.paths;
+    if let Some(gradient) = &mut moved.fill_gradient {
+        gradient.transform = Affine::compose(by(offset.x, offset.y), gradient.transform);
+    }
     moved
 }
 
@@ -1665,5 +1830,205 @@ mod tests {
         assert_ne!(pasted_id, 50);
         assert_eq!(project.q0rgs[0].layers[0].placements[0].instance_id, 50);
         q0s_format::v2::validate(&project).expect("fresh pasted identity must validate");
+    }
+
+    #[cfg(feature = "appearance-mask-eraser")]
+    #[test]
+    fn convert_gradient_fill_to_q0rg_preserves_gradient_in_stage_space() {
+        use q0s_format::transform::Affine;
+        use q0s_format::v2::{
+            GradientFill, GradientKind, GradientStop, VectorAppearance, VectorMaterial,
+        };
+
+        let make_grad_app = |with_stroke: bool| {
+            let mut app = crate::EditorApp::default();
+            let grad = GradientFill {
+                kind: GradientKind::Linear,
+                stops: vec![
+                    GradientStop {
+                        position: 0.0,
+                        color: Rgba {
+                            r: 255,
+                            g: 0,
+                            b: 0,
+                            a: 255,
+                        },
+                    },
+                    GradientStop {
+                        position: 1.0,
+                        color: Rgba {
+                            r: 0,
+                            g: 0,
+                            b: 255,
+                            a: 255,
+                        },
+                    },
+                ],
+                transform: Affine {
+                    a11: 80.0,
+                    a12: 0.0,
+                    a21: 0.0,
+                    a22: 80.0,
+                    tx: 380.0,
+                    ty: 280.0,
+                },
+            };
+            let asset_id = 10;
+            app.state.project.assets.push(Asset::Vector(VectorAsset {
+                asset_id,
+                paths: vec![VPath {
+                    anchors: [
+                        Vec2::new(300.0, 200.0),
+                        Vec2::new(460.0, 200.0),
+                        Vec2::new(460.0, 360.0),
+                        Vec2::new(300.0, 360.0),
+                    ]
+                    .into_iter()
+                    .map(|point| Anchor {
+                        point,
+                        in_handle: None,
+                        out_handle: None,
+                    })
+                    .collect(),
+                    closed: true,
+                }],
+                fill: Some(Rgba {
+                    r: 255,
+                    g: 0,
+                    b: 0,
+                    a: 255,
+                }),
+                stroke: with_stroke.then_some(q0s_format::v2::Stroke {
+                    color: Rgba {
+                        r: 255,
+                        g: 255,
+                        b: 255,
+                        a: 255,
+                    },
+                    width: 4.0,
+                    cap: q0s_format::geom::CapShape::Round,
+                    join: q0s_format::geom::JoinShape::Round,
+                }),
+            }));
+            app.state.project.asset_appearances.insert(
+                asset_id,
+                VectorAppearance {
+                    material: VectorMaterial::Solid,
+                    erase_mask: Vec::new(),
+                    material_source: Vec::new(),
+                    clip_mask: Vec::new(),
+                    field_transform: Affine::IDENTITY,
+                    fill_gradient: Some(grad),
+                },
+            );
+            app.state.project.q0rgs[0].layers[0].push_placement(Placement {
+                pivot: None,
+                instance_id: 0,
+                frame: 0,
+                target: Target::Asset(asset_id),
+                transform: Transform2D::IDENTITY,
+                tween: Tween::None,
+                fx: Default::default(),
+            });
+            app
+        };
+
+        let check_converted_symbol = |app: &crate::EditorApp, label: &str| {
+            q0s_format::v2::validate(&app.state.project)
+                .unwrap_or_else(|e| panic!("{label}: project must validate: {e}"));
+            let outer = &app.state.project.q0rgs[0].layers[0].placements[0];
+            let Target::Q0rg(sym_id) = outer.target else {
+                panic!("{label}: expected Q0rg target");
+            };
+            let sym = app
+                .state
+                .project
+                .q0rgs
+                .iter()
+                .find(|q| q.q0rg_id == sym_id)
+                .expect("created symbol");
+            let inner = &sym.layers[0].placements[0];
+            let Target::Asset(inner_asset_id) = inner.target else {
+                panic!("{label}: expected inner vector asset");
+            };
+            let appearance = app
+                .state
+                .project
+                .asset_appearances
+                .get(&inner_asset_id)
+                .unwrap_or_else(|| panic!("{label}: gradient appearance must be preserved"));
+            let effective = crate::paint::effective_fill_gradient(appearance)
+                .unwrap_or_else(|| panic!("{label}: fill_gradient must be preserved"));
+            // Sampling at the left/center/right of the shape in stage space must stay 0.0 / 0.5 / 1.0!
+            let inv_outer = Affine::from_transform(outer.transform).inverse().unwrap();
+            let left_local = inv_outer.apply(Vec2::new(300.0, 280.0));
+            let mid_local = inv_outer.apply(Vec2::new(380.0, 280.0));
+            let right_local = inv_outer.apply(Vec2::new(460.0, 280.0));
+            assert!(
+                (effective.position_at(left_local).unwrap() - 0.0).abs() < 1e-3,
+                "{label}: left edge must stay at t=0.0, got {:?}",
+                effective.position_at(left_local)
+            );
+            assert!(
+                (effective.position_at(mid_local).unwrap() - 0.5).abs() < 1e-3,
+                "{label}: center must stay at t=0.5, got {:?}",
+                effective.position_at(mid_local)
+            );
+            assert!(
+                (effective.position_at(right_local).unwrap() - 1.0).abs() < 1e-3,
+                "{label}: right edge must stay at t=1.0, got {:?}",
+                effective.position_at(right_local)
+            );
+        };
+
+        let ctx = egui::Context::default();
+
+        // Case 1: click-selected raw gradient fill -> Convert to Symbol
+        let mut app1 = make_grad_app(false);
+        app1.session.selection = Selection::RawParts {
+            fills: vec![PathRef {
+                q0rg_id: 1,
+                layer_id: 1,
+                placement_idx: 0,
+                path_idx: 0,
+            }],
+            strokes: Vec::new(),
+            stroke_segments: Vec::new(),
+            objects: Vec::new(),
+        };
+        app1.handle(&ctx, crate::app::Action::ConvertSelectionToQ0rg);
+        check_converted_symbol(&app1, "click-select fill-only");
+
+        // Case 2: marquee RawArea on fill-only gradient -> Convert to Symbol
+        let mut app2 = make_grad_app(false);
+        app2.session.selection = Selection::RawArea {
+            placements: vec![PlacementRef {
+                q0rg_id: 1,
+                layer_id: 1,
+                placement_idx: 0,
+            }],
+            objects: Vec::new(),
+            bounds_min: Vec2::new(290.0, 190.0),
+            bounds_max: Vec2::new(470.0, 370.0),
+            clip_region: None,
+        };
+        app2.handle(&ctx, crate::app::Action::ConvertSelectionToQ0rg);
+        check_converted_symbol(&app2, "marquee fill-only");
+
+        // Case 3: marquee RawArea on filled+stroked gradient -> Convert to Symbol
+        let mut app3 = make_grad_app(true);
+        app3.session.selection = Selection::RawArea {
+            placements: vec![PlacementRef {
+                q0rg_id: 1,
+                layer_id: 1,
+                placement_idx: 0,
+            }],
+            objects: Vec::new(),
+            bounds_min: Vec2::new(290.0, 190.0),
+            bounds_max: Vec2::new(470.0, 370.0),
+            clip_region: None,
+        };
+        app3.handle(&ctx, crate::app::Action::ConvertSelectionToQ0rg);
+        check_converted_symbol(&app3, "marquee fill+stroke");
     }
 }

@@ -977,8 +977,21 @@ fn export_q0v(
             },
             audio_channels: if job.options.q0v_streams.audio { 2 } else { 0 },
         };
-        let mut writer = q0video::q0v::Q0vWriter::new_compressed(file, spec)?;
+        let video_codec = if !spec.video {
+            q0video::q0v::VideoCodec::Png
+        } else if job.options.transparent {
+            q0video::q0v::VideoCodec::H264Alpha
+        } else {
+            q0video::q0v::VideoCodec::H264
+        };
+        let mut writer = q0video::q0v::Q0vWriter::new_video(file, spec, video_codec)?;
         if spec.video {
+            let mut encoder = q0video::h264::H264FrameEncoder::new(
+                job.options.width,
+                job.options.height,
+                spec.fps,
+                job.options.transparent,
+            )?;
             // Held drawings render the same frame again; those skip encoding.
             let mut previous: Option<Vec<u8>> = None;
             for (offset, frame_number) in range.clone().enumerate() {
@@ -992,12 +1005,13 @@ fn export_q0v(
                 if previous.as_ref() == Some(&rgba) {
                     writer.repeat_video_frame(pts)?;
                 } else {
-                    let png = q0video::q0v::encode_frame_png(
-                        &rgba,
-                        job.options.width,
-                        job.options.height,
-                    )?;
-                    writer.write_video_frame(pts, &png)?;
+                    let (payload, is_keyframe) = encoder.encode_rgba(&rgba)?;
+                    let flags = if is_keyframe || offset == 0 {
+                        q0video::q0v::FRAME_FLAG_KEYFRAME
+                    } else {
+                        0
+                    };
+                    writer.write_video_frame_with_flags(pts, &payload, flags)?;
                     previous = Some(rgba);
                 }
                 progress(offset as u32 + 1, total, "writing q0v video frames");
@@ -1096,49 +1110,72 @@ fn mp4_render_workers(options: &ExportOptions, total: u32) -> usize {
 /// Each worker can prepare the frame after its queued result while the
 /// encoder waits for an earlier frame. A slow frame cannot cause an unbounded
 /// backlog, and dropping all receivers releases workers on cancellation or error.
-#[cfg(any(windows, unix, test))]
+#[cfg(test)]
 fn ordered_render_frames<T: Send>(
     range: RangeInclusive<u16>,
     workers: usize,
     cancel: &AtomicBool,
     render: impl Fn(u16) -> Result<T, String> + Sync,
+    consume: impl FnMut(u32, T) -> Result<(), String>,
+) -> Result<WorkerOutcome, String> {
+    ordered_render_frames_chunked(range, workers, 1, cancel, render, consume)
+}
+
+/// Chunked variant of `ordered_render_frames`: assigns contiguous `chunk_frames`
+/// blocks per worker (e.g. one H.264 GOP = 15 frames) with a matching per-worker
+/// channel capacity so inter-frame Q0V decoding stays strictly sequential inside
+/// each worker (zero duplicate GOP decodes) while all workers stay busy.
+#[cfg(any(windows, unix, test))]
+fn ordered_render_frames_chunked<T: Send>(
+    range: RangeInclusive<u16>,
+    workers: usize,
+    chunk_frames: usize,
+    cancel: &AtomicBool,
+    render: impl Fn(u16) -> Result<T, String> + Sync,
     mut consume: impl FnMut(u32, T) -> Result<(), String>,
 ) -> Result<WorkerOutcome, String> {
+    let chunk_frames = chunk_frames.max(1);
     let stopped = AtomicBool::new(false);
     let first = u32::from(*range.start());
     let count = range.count();
-    let workers = workers.max(1).min(count.max(1));
+    let num_chunks = count.div_ceil(chunk_frames).max(1);
+    let workers = workers.max(1).min(num_chunks);
     std::thread::scope(|scope| {
         let mut receivers = Vec::with_capacity(workers);
         for worker in 0..workers {
-            let (sender, receiver) = mpsc::sync_channel(1);
+            let (sender, receiver) = mpsc::sync_channel(chunk_frames);
             receivers.push(receiver);
             let (render, stopped) = (&render, &stopped);
             scope.spawn(move || {
-                for offset in (worker..count).step_by(workers) {
-                    if cancel.load(Ordering::Acquire) || stopped.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let frame = (first + offset as u32) as u16;
-                    let rendered =
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| render(frame)))
+                for chunk in (worker..num_chunks).step_by(workers) {
+                    let start = chunk * chunk_frames;
+                    let end = (start + chunk_frames).min(count);
+                    for offset in start..end {
+                        if cancel.load(Ordering::Acquire) || stopped.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let frame = (first + offset as u32) as u16;
+                        let rendered =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                render(frame)
+                            }))
                             .unwrap_or_else(|_| Err("frame renderer panicked".to_string()));
-                    let failed = rendered.is_err();
-                    if sender.send(rendered).is_err() || failed {
-                        break;
+                        let failed = rendered.is_err();
+                        if sender.send(rendered).is_err() || failed {
+                            return;
+                        }
                     }
                 }
             });
         }
         let result = (|| {
             for offset in 0..count {
+                let worker = (offset / chunk_frames) % workers;
                 let received = loop {
                     if cancel.load(Ordering::Acquire) {
                         return Ok(WorkerOutcome::Cancelled);
                     }
-                    match receivers[offset % workers]
-                        .recv_timeout(std::time::Duration::from_millis(50))
-                    {
+                    match receivers[worker].recv_timeout(std::time::Duration::from_millis(50)) {
                         Ok(item) => break Ok(item),
                         Err(mpsc::RecvTimeoutError::Timeout) => continue,
                         Err(mpsc::RecvTimeoutError::Disconnected) => break Err(()),
@@ -1156,6 +1193,24 @@ fn ordered_render_frames<T: Send>(
         drop(receivers);
         result
     })
+}
+
+#[cfg(any(windows, unix))]
+fn mp4_chunk_frames(project: &ProjectV2, options: &ExportOptions, workers: usize) -> usize {
+    let has_q0v_video = project.assets.iter().any(|asset| match asset {
+        q0s_format::v2::Asset::Q0v(video) => {
+            q0video::q0v::probe_header(&video.bytes).is_ok_and(|header| header.spec.video)
+        }
+        _ => false,
+    });
+    if !has_q0v_video || workers <= 1 {
+        return 1;
+    }
+    let pixels = u64::from(h264_encoded_dimension(options.width))
+        * u64::from(h264_encoded_dimension(options.height));
+    let nv12_bytes = (pixels * 3 / 2).max(1);
+    let max_chunks_in_ram = (320 * 1024 * 1024 / (nv12_bytes * workers as u64)).max(1) as usize;
+    (q0video::h264::DEFAULT_GOP_SIZE as usize).min(max_chunks_in_ram)
 }
 
 #[cfg(any(windows, unix))]
@@ -1188,6 +1243,13 @@ fn export_mp4(
         let has_audio =
             crate::audio::has_audible_timeline_audio(job.snapshot(), job.options.source_q0rg_id);
         #[cfg(not(target_os = "android"))]
+        if has_audio {
+            crate::audio::validate_audible_timeline_audio(
+                job.snapshot(),
+                job.options.source_q0rg_id,
+            )?;
+        }
+        #[cfg(not(target_os = "android"))]
         let mut encoder = Mp4Encoder::create_with_audio(
             &staging,
             spec,
@@ -1205,9 +1267,12 @@ fn export_mp4(
         let project = job.snapshot();
         let rasterizer = q0s_format::raster::FrameRasterizer::new(project);
         let bg = project.meta.background_color;
-        let outcome = ordered_render_frames(
+        let workers = mp4_render_workers(&job.options, total);
+        let chunk_frames = mp4_chunk_frames(project, &job.options, workers);
+        let outcome = ordered_render_frames_chunked(
             range,
-            mp4_render_workers(&job.options, total),
+            workers,
+            chunk_frames,
             cancel,
             |frame_number| {
                 let rgba = rasterizer.render_scaled(
@@ -1241,7 +1306,9 @@ fn export_mp4(
                         source_start + audio_written,
                         frames,
                     )
-                    .ok_or("cannot mix mp4 timeline audio")?;
+                    .unwrap_or_else(|| {
+                        vec![0.0; frames * usize::from(crate::audio::EDITOR_AUDIO_CHANNELS)]
+                    });
                     let pcm: Vec<i16> = mixed
                         .iter()
                         .map(|sample| {
@@ -2567,6 +2634,51 @@ mod tests {
             assert_eq!(bytes.windows(4).any(|data| data == b"mp4a"), !muted);
             std::fs::remove_file(output).unwrap();
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mp4_job_exports_silence_before_delayed_timeline_audio_clip() {
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../q0video/tests/fixtures/tone.mp3");
+        let bytes = crate::audio::transcode_audio_to_q0v(&source).unwrap();
+        let mut project = visual_project(24);
+        project
+            .assets
+            .push(q0s_format::v2::Asset::Q0v(q0s_format::v2::Q0vAsset {
+                asset_id: 77,
+                bytes: bytes.into(),
+            }));
+        // Audio starts at frame 15 while export starts at frame 0 (like guide.q1s).
+        project.audio_clips.push(q0s_format::v2::AudioClip {
+            q0rg_id: 1,
+            layer_id: 1,
+            asset_id: 77,
+            start_frame: 15,
+            gain: 1.0,
+            muted: false,
+            ..Default::default()
+        });
+        let output = unique_output("delayed-aac-audio").with_extension("mp4");
+        let mut state = Q0EncState::default();
+        state.open_for_project(&project, None);
+        state.select_format(ExportFormat::Mp4, None);
+        state.width = 64;
+        state.height = 64;
+        state.supersampling = 1;
+        state.entire_timeline = true;
+        state.output_text = output.display().to_string();
+        state.enqueue(&project).unwrap();
+        state.start_queue();
+        wait_for_queue(&mut state);
+        assert!(
+            matches!(state.queue[0].state, JobState::Completed),
+            "{:?}",
+            state.queue[0].state
+        );
+        let mp4 = std::fs::read(&output).unwrap();
+        assert!(mp4.windows(4).any(|data| data == b"mp4a"));
+        std::fs::remove_file(output).unwrap();
     }
 
     #[test]

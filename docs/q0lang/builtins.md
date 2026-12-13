@@ -9,12 +9,13 @@
 | library | symbols |
 | --- | --- |
 | `q0.core` | `do!`, `listen`, `xlisten`, `pb`, `pr`, `func`, `if`, `else`, `while`, `for`, `in`, `range`, `break`, `continue`, `return`, `true`, `false`, `null`, `and`, `or`, `not` |
-| `q0.math` | `pi`, `tau`, `sin`, `cos`, `tan`, `sqrt`, `abs`, `min`, `max`, `clamp`, `lerp`, `floor`, `ceil`, `round` |
+| `q0.math` | `pi`, `tau`, `sin`, `cos`, `tan`, `atan2`, `sqrt`, `abs`, `min`, `max`, `clamp`, `lerp`, `floor`, `ceil`, `round` |
 | `q0.timeline` | `gorun!`, `gostop!`, `stop!`, `play!`, `gonext!`, `goprev!`, `rootrun!`, `rootstop!`, `frame`, `label` |
 | `q0.object` | `self.x`, `self.y`, `self.frame`, `self.playing`, `self.name`, `self.id`, `self.width`, `self.height`, `self.left`, `self.right`, `self.top`, `self.bottom`, `self.hovered`, `self.mouse_x`, `self.mouse_y` |
-| `q0.mouse` | `mouse.down`, `mouse.up`, `mouse.move`, `mouse.click`, `mouse.double`, `mouse.wheel`, `mouse.over`, `mouse.out` |
-| `q0.input` | `input.left`, `input.right`, `input.jump`, `input.jump_pressed`, `input.up`, `input.down`, `input.action`, `input.action_pressed` |
-| `q0.scene` | `stage.width`, `stage.height`, `player.x`, `player.y`, `player.left`, `player.right`, `player.top`, `player.bottom`, `player.width`, `player.height`, `q0scene.switch!` |
+| `q0.mouse` | `mouse.down`, `mouse.up`, `mouse.move`, `mouse.click`, `mouse.right`, `mouse.hide_cursor`, `mouse.double`, `mouse.wheel`, `mouse.over`, `mouse.out` |
+| `q0.input` | `input.left`, `input.right`, `input.jump`, `input.jump_pressed`, `input.up`, `input.down`, `input.action`, `input.action_pressed`, `input.ctrl`, `input.alt`, `input.shift`, `key.down`, `key.up` |
+| `q0.scene` | `stage.width`, `stage.height`, `player.x`, `player.y`, `player.left`, `player.right`, `player.top`, `player.bottom`, `player.width`, `player.height`, `q0scene.switch!`, `q0scene.pose!`, `q0scene.hide!`, `q0scene.hit` |
+| `q0.data` | `q0data.get`, `q0data.set` |
 | `q0.time` | `time.dt`, `time.tick` |
 | `q0.rig` | `q0rig.position!`, `q0rig.value!`, `q0rig.reset!`, `q0rig.pose!`, `q0rig.pose_reset!` |
 | `q0.physics` | `q0physics.start!`, `q0physics.pause!`, `q0physics.reset!`, `q0physics.push!`, `q0physics.velocity!`, `q0physics.spin!`, `q0physics.teleport!`, `q0physics.gravity!`, `q0physics.cut!` |
@@ -38,6 +39,7 @@ Every function takes exactly the listed number of number arguments and returns a
 | `sin(x)` | sine; x in radians |
 | `cos(x)` | cosine; x in radians |
 | `tan(x)` | tangent; x in radians |
+| `atan2(y, x)` | direction of (x, y) in radians from −π to π |
 | `sqrt(x)` | square root; negative x gives nan |
 | `abs(x)` | absolute value |
 | `floor(x)` | rounds down, floor(-1.2) = -2 |
@@ -60,6 +62,19 @@ limited = clamp(position, 0, 20)
 
 `wave` is about `1`, `position` is `30` and `limited` is `20`. There is no random number generator, no `str()` / `number()` conversion and no string function yet. Strings join with `+`.
 
+## q0.data
+
+Use `q0data.set(column, index, value)` to store a value and `q0data.get(column, index)` to read it. A missing entry yields `null`. Setting an entry to `null` removes it. A successful write returns the supplied value. Each runtime has its own table, shared by its functions and event handlers until reset.
+
+```q0lang
+import q0.data
+q0data.set("health", 4, 3)
+remaining = q0data.get("health", 4) - 1
+q0data.set("health", 4, remaining)
+```
+
+The column is a string of at most 128 UTF-8 bytes. The index is an integer from 0 to 4294967295. Sparse storage allows 65536 occupied entries and 4 MiB of string values per runtime.
+
 ## functions the player answers
 
 These look like math functions and go in expressions, with parentheses and commas, but q0player answers them while the script runs. Elsewhere they give a diagnostic and `null`. Each takes exactly the listed values.
@@ -68,6 +83,7 @@ These look like math functions and go in expressions, with parentheses and comma
 | --- | --- |
 | `q0layer.touches(layer, thing)` | whether anything `thing` draws overlaps anything drawn on the layer |
 | `q0layer.which(layer, thing)` | the instance name of the first object on the layer that `thing` touches, `"drawing"` for unnamed artwork, `null` when nothing |
+| `q0scene.hit(instance, x, y)` | whether a stage point touches an instance by name or id, including pixel alpha for bitmaps and raster art |
 | `q0layer.hit(layer, x, y)` | whether the stage point lies on something drawn on the layer |
 | `q0layer.circle(layer, x, y, radius)` | whether the circle overlaps the layer's drawing |
 | `q0layer.box(layer, left, top, width, height)` | whether the rectangle overlaps it |

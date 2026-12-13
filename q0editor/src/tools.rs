@@ -78,7 +78,9 @@ struct GradientPaint {
 
 fn gradient_paint_begin(app: &mut EditorApp) -> Option<GradientPaint> {
     let slot = match app.session.current_tool {
-        Tool::Pen | Tool::Pencil | Tool::Rectangle | Tool::Oval | Tool::Bucket => PaintSlot::Fill,
+        Tool::Pen | Tool::Pencil | Tool::Rectangle | Tool::Oval | Tool::Polygon | Tool::Bucket => {
+            PaintSlot::Fill
+        }
         Tool::Brush => match app.session.brush_mode {
             crate::advanced_brush::BrushMode::Classic => PaintSlot::ClassicBrush,
             crate::advanced_brush::BrushMode::Advanced => PaintSlot::AdvancedBrush,
@@ -158,12 +160,13 @@ fn gradient_paint_end(app: &mut EditorApp, paint: GradientPaint) {
         match &paint.gradient {
             Some(gradient) => {
                 let bounds = bounds.unwrap_or((Vec2::new(-50.0, -50.0), Vec2::new(50.0, 50.0)));
-                app.state
+                let appearance = app
+                    .state
                     .project
                     .asset_appearances
                     .entry(*asset_id)
-                    .or_insert_with(plain_appearance)
-                    .fill_gradient = Some(gradient.fit(bounds));
+                    .or_insert_with(plain_appearance);
+                crate::paint::set_fill_gradient_local(appearance, gradient.fit(bounds));
             }
             None => {
                 clear_fill_gradient(&mut app.state.project, *asset_id);
@@ -205,7 +208,7 @@ fn gradient_paint_end(app: &mut EditorApp, paint: GradientPaint) {
     );
 }
 
-fn plain_appearance() -> q0s_format::v2::VectorAppearance {
+pub(crate) fn plain_appearance() -> q0s_format::v2::VectorAppearance {
     q0s_format::v2::VectorAppearance {
         material: q0s_format::v2::VectorMaterial::Solid,
         erase_mask: Vec::new(),
@@ -218,19 +221,14 @@ fn plain_appearance() -> q0s_format::v2::VectorAppearance {
 
 /// Takes a drawing's gradient off, and its appearance with it once nothing
 /// else is left in it. Says whether there was one.
-fn clear_fill_gradient(project: &mut ProjectV2, asset_id: u16) -> bool {
+pub(crate) fn clear_fill_gradient(project: &mut ProjectV2, asset_id: u16) -> bool {
     let Some(appearance) = project.asset_appearances.get_mut(&asset_id) else {
         return false;
     };
     if appearance.fill_gradient.take().is_none() {
         return false;
     }
-    if *appearance
-        == (q0s_format::v2::VectorAppearance {
-            fill_gradient: None,
-            ..plain_appearance()
-        })
-    {
+    if crate::paint::is_redundant_solid_appearance(appearance) {
         project.asset_appearances.remove(&asset_id);
     }
     true
@@ -366,6 +364,7 @@ fn handle_tool(
         Tool::Line => line(app, response, cursor_stage, painter, view),
         Tool::Rectangle => primitive_rect(app, response, cursor_stage, painter, view, false),
         Tool::Oval => primitive_rect(app, response, cursor_stage, painter, view, true),
+        Tool::Polygon => primitive_drag(app, response, cursor_stage, view, PrimitiveKind::Polygon),
         Tool::Bucket => bucket(app, response, cursor_stage),
         Tool::Eyedropper => eyedropper(app, response, cursor_stage, view),
         Tool::Text => crate::text_tool::handle_stage(app, response, cursor_stage),
@@ -1065,9 +1064,10 @@ fn handle_curve_drag(app: &mut EditorApp, response: &Response, cursor: Option<Ve
         }
     }
     if response.drag_stopped_by(PointerButton::Primary) {
-        app.session.tool_state = ToolState::Idle;
+        let finished = std::mem::replace(&mut app.session.tool_state, ToolState::Idle);
         app.session.status = "Curve edited".to_string();
         settle_edited_lines(app, &[path]);
+        defer_raw_edit(app, &finished);
     }
     true
 }
@@ -1885,7 +1885,7 @@ fn pick_cursor(
 
     Some(match app.session.current_tool {
         Tool::Hand => CursorIcon::Grab,
-        Tool::Pen | Tool::Line | Tool::Rectangle | Tool::Oval | Tool::Lasso => {
+        Tool::Pen | Tool::Line | Tool::Rectangle | Tool::Oval | Tool::Polygon | Tool::Lasso => {
             CursorIcon::Crosshair
         }
         Tool::Text => CursorIcon::Text,
@@ -1923,7 +1923,10 @@ fn action_cursor(
     if tool == Tool::Knife && matches!(app.session.tool_state, ToolState::KnifeDrawing { .. }) {
         return Some(CursorKind::KnifeCut);
     }
-    let drawing = matches!(tool, Tool::Pen | Tool::Line | Tool::Rectangle | Tool::Oval);
+    let drawing = matches!(
+        tool,
+        Tool::Pen | Tool::Line | Tool::Rectangle | Tool::Oval | Tool::Polygon
+    );
     let moving = matches!(
         app.session.tool_state,
         ToolState::DraggingPlacement { .. }
@@ -1988,6 +1991,7 @@ fn drawn_stage_cursor(tool: Tool, icon: egui::CursorIcon) -> Option<crate::curso
             Tool::Line => CursorKind::Line,
             Tool::Rectangle => CursorKind::Rect,
             Tool::Oval => CursorKind::Oval,
+            Tool::Polygon => CursorKind::Polygon,
             Tool::Lasso => CursorKind::Lasso,
             Tool::Bucket => CursorKind::Bucket,
             Tool::Eyedropper => CursorKind::Eyedropper,
@@ -2022,8 +2026,24 @@ fn resize_cursor_for_handle(handle: Handle) -> egui::CursorIcon {
 }
 
 /// Whether the Select tool shows its transform box. Off, it only moves.
-fn transform_box_shown(app: &EditorApp) -> bool {
+pub(crate) fn transform_box_shown(app: &EditorApp) -> bool {
     app.settings.aids.transform_box || app.session.current_tool != Tool::Select
+}
+
+/// Applies a stage cursor icon using the editor's custom cursor pipeline
+/// (Rotate, Skew, Lasso, etc.) or falls back to the OS cursor icon.
+pub(crate) fn apply_stage_cursor(app: &EditorApp, ctx: &Context, icon: egui::CursorIcon) {
+    let kind = drawn_stage_cursor(app.session.current_tool, icon);
+    match kind {
+        Some(kind) => {
+            let sample = app
+                .session
+                .fill_color
+                .map(|c| egui::Color32::from_rgb(c.r, c.g, c.b));
+            crate::cursors::request_with_sample(ctx, kind, sample);
+        }
+        None => ctx.set_cursor_icon(icon),
+    }
 }
 
 fn selected_transform_hit(
@@ -2275,11 +2295,11 @@ fn shift_step() -> f32 {
     drawing_prefs().shift_angle.clamp(1.0, 180.0).to_radians()
 }
 
-fn selection_color(app: &EditorApp) -> Color32 {
+pub(crate) fn selection_color(app: &EditorApp) -> Color32 {
     app.settings.theme.accent.to_color32()
 }
 
-fn selection_fill_color(app: &EditorApp, alpha: u8) -> Color32 {
+pub(crate) fn selection_fill_color(app: &EditorApp, alpha: u8) -> Color32 {
     let color = selection_color(app);
     Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
 }
@@ -2316,7 +2336,7 @@ fn transform_axis_aligned_bounds(
     result
 }
 
-fn placement_3d_projection_for_ref(
+pub(crate) fn placement_3d_projection_for_ref(
     project: &ProjectV2,
     q0rg_id: u16,
     layer_id: u16,
@@ -2590,6 +2610,135 @@ impl SelectionOverlayGeometry {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn layer_states_scoped(
+        &mut self,
+        project: &ProjectV2,
+        textures: &mut TextureCache,
+        revision: (u64, u64),
+        q0rg_id: u16,
+        layer_id: u16,
+        frame: u16,
+    ) -> Option<LayerStates> {
+        let key = (q0rg_id, layer_id, frame);
+        if let Some(states) = self.layer_states.get(&key) {
+            return Some(states.clone());
+        }
+        let layer = self.bounds.layer(project, q0rg_id, layer_id)?;
+        let states = std::rc::Rc::new(
+            textures.scoped_active_placement_states_at(project, revision, q0rg_id, layer, frame),
+        );
+        self.layer_states.insert(key, states.clone());
+        Some(states)
+    }
+
+    fn shown_frame_scoped(
+        &mut self,
+        project: &ProjectV2,
+        textures: &mut TextureCache,
+        revision: (u64, u64),
+        reference: PlacementRef,
+        frame: u16,
+    ) -> Option<u16> {
+        let layer = self
+            .bounds
+            .layer(project, reference.q0rg_id, reference.layer_id)?;
+        let Target::Q0rg(child_id) = layer.placements.get(reference.placement_idx)?.target else {
+            return None;
+        };
+        let frame_count = self.bounds.q0rg(project, reference.q0rg_id)?.frame_count;
+        let local = if frame_count > 0 {
+            frame % frame_count
+        } else {
+            0
+        };
+        let states = self.layer_states_scoped(
+            project,
+            textures,
+            revision,
+            reference.q0rg_id,
+            reference.layer_id,
+            local,
+        )?;
+        let active = states
+            .iter()
+            .find(|active| active.index == reference.placement_idx)?;
+        let child_frames = self
+            .bounds
+            .q0rg(project, child_id)
+            .map_or(1, |child| child.frame_count);
+        Some(
+            active
+                .fx
+                .q0rg_playback
+                .resolve(local, active.playback_start_frame, child_frames),
+        )
+    }
+
+    fn shown_local_bbox_scoped(
+        &mut self,
+        project: &ProjectV2,
+        textures: &mut TextureCache,
+        revision: (u64, u64),
+        reference: PlacementRef,
+        frame: u16,
+    ) -> Option<(f32, f32, f32, f32)> {
+        let target = self
+            .bounds
+            .layer(project, reference.q0rg_id, reference.layer_id)?
+            .placements
+            .get(reference.placement_idx)?
+            .target;
+        match (
+            target,
+            self.shown_frame_scoped(project, textures, revision, reference, frame),
+        ) {
+            (Target::Q0rg(child_id), Some(shown)) => {
+                self.bounds.q0rg_shown_bbox(project, child_id, shown)
+            }
+            _ => self.bounds.target_local_bbox(project, target),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn shown_placement_bbox_scoped(
+        &mut self,
+        project: &ProjectV2,
+        textures: &mut TextureCache,
+        revision: (u64, u64),
+        reference: PlacementRef,
+        transform: Transform2D,
+        frame: u16,
+    ) -> Option<(f32, f32, f32, f32)> {
+        if self.any_3d(project) {
+            let local_bounds =
+                self.shown_local_bbox_scoped(project, textures, revision, reference, frame);
+            let layer = self
+                .bounds
+                .layer(project, reference.q0rg_id, reference.layer_id)?;
+            if let Some(proj) = crate::render::placement_3d_stage_projection(
+                project,
+                reference.q0rg_id,
+                layer,
+                reference.placement_idx,
+                frame,
+                Some(Affine::from_transform(transform)),
+                local_bounds,
+            ) {
+                return proj.stage_bounds;
+            }
+        }
+        let layer = self
+            .bounds
+            .layer(project, reference.q0rg_id, reference.layer_id)?;
+        let mut visual = layer.placements.get(reference.placement_idx)?.clone();
+        visual.transform = transform;
+        match self.shown_frame_scoped(project, textures, revision, reference, frame) {
+            Some(shown) => self.bounds.placement_frame_bbox(project, &visual, shown),
+            None => self.bounds.placement_bbox(project, &visual),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn active_transform_scoped(
         &mut self,
         project: &ProjectV2,
@@ -2602,14 +2751,12 @@ impl SelectionOverlayGeometry {
     ) -> Option<Transform2D> {
         let key = (q0rg_id, layer_id);
         if !self.active_transforms.contains_key(&key) {
-            let transforms = {
-                let layer = self.bounds.layer(project, q0rg_id, layer_id)?;
-                textures
-                    .scoped_active_placement_states_at(project, revision, q0rg_id, layer, frame)
-                    .into_iter()
-                    .map(|state| (state.index, state.transform))
-                    .collect()
-            };
+            let states =
+                self.layer_states_scoped(project, textures, revision, q0rg_id, layer_id, frame)?;
+            let transforms = states
+                .iter()
+                .map(|state| (state.index, state.transform))
+                .collect();
             self.active_transforms.insert(key, transforms);
         }
         self.active_transforms
@@ -2720,7 +2867,14 @@ impl SelectionOverlayGeometry {
             .and_then(|pose| pose.binding_transform(instance_id))
             .unwrap_or_else(|| Affine::from_transform(transform));
         let base_transform = crate::app::affine_to_transform(base_affine)?;
-        self.shown_placement_bbox(project, reference, base_transform, frame)
+        self.shown_placement_bbox_scoped(
+            project,
+            textures,
+            revision,
+            reference,
+            base_transform,
+            frame,
+        )
     }
 
     #[allow(clippy::type_complexity)]
@@ -2749,13 +2903,8 @@ impl SelectionOverlayGeometry {
             .instance_id;
         // Round what the symbol shows now: the outline, its handles, the hit
         // test and the drag maths all use this one box.
-        let local_bounds = self.bounds.placement_shown_local_bbox(
-            project,
-            reference.q0rg_id,
-            reference.layer_id,
-            reference.placement_idx,
-            frame,
-        );
+        let local_bounds =
+            self.shown_local_bbox_scoped(project, textures, revision, reference, frame);
         let local_frame = self.bounds.q0rg(project, reference.q0rg_id).map(|q0rg| {
             if q0rg.frame_count > 0 {
                 frame % q0rg.frame_count
@@ -2984,7 +3133,9 @@ fn selection_transform_bounds_now(app: &EditorApp) -> Option<(f32, f32, f32, f32
     }
 }
 
-fn selection_transform_bounds_scoped(app: &mut EditorApp) -> Option<(f32, f32, f32, f32)> {
+pub(crate) fn selection_transform_bounds_scoped(
+    app: &mut EditorApp,
+) -> Option<(f32, f32, f32, f32)> {
     #[cfg(not(test))]
     let memo_key = (
         app.active_project_tab_id().unwrap_or(0),
@@ -3646,7 +3797,7 @@ fn pen_segment_screen(a: &Anchor, b: &Anchor, view: &StageView, out: &mut Vec<Po
 
 // ---------------- Freehand Pencil + classic fill Brush ----------------
 
-fn append_freehand_point(points: &mut Vec<Vec2>, point: Vec2, view_scale: f32) {
+pub(crate) fn append_freehand_point(points: &mut Vec<Vec2>, point: Vec2, view_scale: f32) {
     let min_stage_distance = FREEHAND_MIN_SCREEN_DIST / view_scale.abs().max(1.0e-4);
     if points
         .last()
@@ -3656,7 +3807,11 @@ fn append_freehand_point(points: &mut Vec<Vec2>, point: Vec2, view_scale: f32) {
     }
 }
 
-fn raw_freehand_points(ctx: &Context, response: &Response, view: &StageView) -> Vec<Vec2> {
+pub(crate) fn raw_freehand_points(
+    ctx: &Context,
+    response: &Response,
+    view: &StageView,
+) -> Vec<Vec2> {
     advanced_input_samples(ctx, response, view, true, false)
         .into_iter()
         .map(|sample| sample.position)
@@ -4902,8 +5057,8 @@ pub(crate) fn selection_clip_region(
         .unwrap_or_else(|| MultiPolygon(vec![rect_polygon(rect)]))
 }
 
-/// Split raw, unfilled strokes at the freehand boundary. Fully enclosed
-/// contours keep their authored curves; partial pieces use linear segments.
+/// Split raw, unfilled strokes at the freehand boundary while keeping exact
+/// cubic Bezier curves on both selected and remaining pieces.
 pub(crate) fn clip_stroked_paths(
     vector: &VectorAsset,
     region: &Polygon<f64>,
@@ -4917,125 +5072,12 @@ pub(crate) fn clip_stroked_paths_in_region(
 ) -> (Vec<VPath>, Vec<VPath>) {
     let mut selected = Vec::new();
     let mut remainder = Vec::new();
-    let edges: Vec<_> = region
-        .0
-        .iter()
-        .flat_map(|polygon| std::iter::once(polygon.exterior()).chain(polygon.interiors()))
-        .flat_map(|ring| ring.0.windows(2))
-        .collect();
     for path in &vector.paths {
-        let points = flatten_path(path);
-        if points.len() < 2 {
-            remainder.push(path.clone());
-            continue;
-        }
-        let mut inside_pieces = Vec::new();
-        let mut outside_pieces = Vec::new();
-        let mut current: Vec<Vec2> = Vec::new();
-        let mut current_inside = false;
-        let mut any_inside = false;
-        let mut any_outside = false;
-        for segment in points.windows(2) {
-            let a = segment[0];
-            let b = segment[1];
-            let dx = f64::from(b.x - a.x);
-            let dy = f64::from(b.y - a.y);
-            let mut cuts = vec![0.0_f64, 1.0];
-            for edge in &edges {
-                let c = edge[0];
-                let d = edge[1];
-                let ex = d.x - c.x;
-                let ey = d.y - c.y;
-                let denominator = dx * ey - dy * ex;
-                if denominator.abs() < 1.0e-10 {
-                    continue;
-                }
-                let ax = c.x - f64::from(a.x);
-                let ay = c.y - f64::from(a.y);
-                let t = (ax * ey - ay * ex) / denominator;
-                let u = (ax * dy - ay * dx) / denominator;
-                if (-1.0e-9..=1.0 + 1.0e-9).contains(&t) && (-1.0e-9..=1.0 + 1.0e-9).contains(&u) {
-                    cuts.push(t.clamp(0.0, 1.0));
-                }
-            }
-            cuts.sort_by(f64::total_cmp);
-            cuts.dedup_by(|left, right| (*left - *right).abs() < 1.0e-7);
-            for pair in cuts.windows(2) {
-                let (t0, t1) = (pair[0], pair[1]);
-                if t1 - t0 < 1.0e-7 {
-                    continue;
-                }
-                let point_at = |t: f64| {
-                    Vec2::new(
-                        (f64::from(a.x) + dx * t) as f32,
-                        (f64::from(a.y) + dy * t) as f32,
-                    )
-                };
-                let start = point_at(t0);
-                let end = point_at(t1);
-                let middle = point_at((t0 + t1) * 0.5);
-                // The marquee includes its border, including a contour that
-                // lies exactly on one of its edges.
-                let inside =
-                    region.intersects(&Point::new(f64::from(middle.x), f64::from(middle.y)));
-                any_inside |= inside;
-                any_outside |= !inside;
-                if !current.is_empty()
-                    && (inside != current_inside
-                        || distance_sq(*current.last().expect("nonempty stroke"), start) > 1.0e-4)
-                {
-                    let path = linear_stroke_piece(&current);
-                    if let Some(path) = path {
-                        if current_inside {
-                            inside_pieces.push(path);
-                        } else {
-                            outside_pieces.push(path);
-                        }
-                    }
-                    current.clear();
-                }
-                current_inside = inside;
-                if current.is_empty() {
-                    current.push(start);
-                }
-                current.push(end);
-            }
-        }
-        if let Some(piece) = linear_stroke_piece(&current) {
-            if current_inside {
-                inside_pieces.push(piece);
-            } else {
-                outside_pieces.push(piece);
-            }
-        }
-        if !any_inside {
-            remainder.push(path.clone());
-        } else if !any_outside {
-            selected.push(path.clone());
-        } else {
-            selected.extend(inside_pieces);
-            remainder.extend(outside_pieces);
-        }
+        let (inside, outside) = crate::crossings::split_path_by_region(path, region);
+        selected.extend(inside);
+        remainder.extend(outside);
     }
     (selected, remainder)
-}
-
-fn linear_stroke_piece(points: &[Vec2]) -> Option<VPath> {
-    if points.len() < 2 || distance_sq(points[0], *points.last()?) < 1.0e-6 {
-        return None;
-    }
-    Some(VPath {
-        anchors: points
-            .iter()
-            .copied()
-            .map(|point| Anchor {
-                point,
-                in_handle: None,
-                out_handle: None,
-            })
-            .collect(),
-        closed: false,
-    })
 }
 
 fn select_raw_area_by_clip<'a>(
@@ -5605,7 +5647,7 @@ fn remap_object_refs_for_group_transform(
     Some(mapped)
 }
 
-fn cut_raw_areas_for_drag_prepared(
+pub(crate) fn cut_raw_areas_for_drag_prepared(
     app: &mut EditorApp,
     placements: &[PlacementRef],
     rect: (f32, f32, f32, f32),
@@ -7435,6 +7477,17 @@ pub(crate) fn flip_selected_placements(app: &mut EditorApp, horizontal: bool) ->
     }
 
     let previous_selection = app.session.selection.clone();
+    match &previous_selection {
+        Selection::Path { .. }
+        | Selection::Paths(_)
+        | Selection::StrokeSegment(_)
+        | Selection::RawParts { .. }
+        | Selection::RawArea { .. }
+        | Selection::Mixed { .. } => {
+            return flip_raw_or_mixed_selection(app, previous_selection, horizontal);
+        }
+        _ => {}
+    }
     let mut references = match &previous_selection {
         Selection::Placement {
             q0rg_id,
@@ -7447,7 +7500,7 @@ pub(crate) fn flip_selected_placements(app: &mut EditorApp, horizontal: bool) ->
         }],
         Selection::Multi(references) => references.clone(),
         _ => {
-            app.session.status = "select one or more whole objects to flip".to_string();
+            app.session.status = "select graphics or objects to flip".to_string();
             return false;
         }
     };
@@ -7618,6 +7671,258 @@ pub(crate) fn flip_selected_placements(app: &mut EditorApp, horizontal: bool) ->
     true
 }
 
+fn flip_raw_or_mixed_selection(
+    app: &mut EditorApp,
+    previous_selection: Selection,
+    horizontal: bool,
+) -> bool {
+    if app.selection_touches_locked_layer() {
+        app.session.status = "layer is locked".to_string();
+        return false;
+    }
+    let Some(bounds) = selection_transform_bounds_scoped(app) else {
+        app.session.status = "selected graphics are not on this frame".to_string();
+        return false;
+    };
+    let pivot = selection_transform_pivot(app)
+        .unwrap_or_else(|| Vec2::new((bounds.0 + bounds.2) * 0.5, (bounds.1 + bounds.3) * 0.5));
+    let reflection = if horizontal {
+        Affine {
+            a11: -1.0,
+            tx: pivot.x * 2.0,
+            ..Affine::IDENTITY
+        }
+    } else {
+        Affine {
+            a22: -1.0,
+            ty: pivot.y * 2.0,
+            ..Affine::IDENTITY
+        }
+    };
+
+    let (paths, raw_placements, objects, raw_clip, raw_style_parts) = match previous_selection {
+        Selection::Path {
+            q0rg_id,
+            layer_id,
+            placement_idx,
+            path_idx,
+        } => (
+            vec![PathRef {
+                q0rg_id,
+                layer_id,
+                placement_idx,
+                path_idx,
+            }],
+            Vec::new(),
+            Vec::new(),
+            None,
+            None,
+        ),
+        Selection::Paths(paths) => (paths, Vec::new(), Vec::new(), None, None),
+        Selection::StrokeSegment(seg) => (
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            Some((Vec::new(), Vec::new(), vec![seg])),
+        ),
+        Selection::Mixed { paths, objects } => (paths, Vec::new(), objects, None, None),
+        Selection::RawArea {
+            placements,
+            objects,
+            bounds_min,
+            bounds_max,
+            clip_region,
+        } => (
+            Vec::new(),
+            placements,
+            objects,
+            Some((
+                (bounds_min.x, bounds_min.y, bounds_max.x, bounds_max.y),
+                clip_region,
+            )),
+            None,
+        ),
+        Selection::RawParts {
+            fills,
+            strokes,
+            stroke_segments,
+            objects,
+        } => (
+            Vec::new(),
+            Vec::new(),
+            objects,
+            None,
+            Some((fills, strokes, stroke_segments)),
+        ),
+        _ => return false,
+    };
+
+    app.history
+        .snapshot_with_session(&app.state.project, &app.session);
+
+    let (mut paths, raw_placements, objects) =
+        if let Some((fills, strokes, stroke_segments)) = raw_style_parts {
+            let before = if objects.is_empty() {
+                None
+            } else {
+                Some(app.state.project.clone())
+            };
+            let Some(paths) =
+                materialize_raw_style_parts_with_segments(app, &fills, &strokes, &stroke_segments)
+            else {
+                app.session.status = "selected graphics changed before flipping".to_string();
+                return false;
+            };
+            let objects: Vec<_> = if let Some(before) = before {
+                let remapped: Vec<_> = objects
+                    .into_iter()
+                    .map(|mut reference| {
+                        reference.placement_idx = crate::app::remapped_keyframe_placement_index(
+                            &before,
+                            &app.state.project,
+                            reference.q0rg_id,
+                            reference.layer_id,
+                            reference.placement_idx,
+                            app.session.current_frame,
+                        );
+                        reference
+                    })
+                    .collect();
+                let Some(remapped) = remap_object_refs_for_group_transform(
+                    &mut app.state.project,
+                    &remapped,
+                    app.session.current_frame,
+                ) else {
+                    return false;
+                };
+                remapped
+            } else {
+                Vec::new()
+            };
+            (paths, Vec::new(), objects)
+        } else {
+            let Some(mapped) = remap_group_references_for_edit(
+                &mut app.state.project,
+                &paths,
+                &raw_placements,
+                &objects,
+                app.session.current_frame,
+            ) else {
+                app.session.status = "selected graphics changed before flipping".to_string();
+                return false;
+            };
+            mapped
+        };
+
+    if let Some((rect, clip_region)) = raw_clip {
+        paths.extend(cut_raw_areas_for_drag_prepared(
+            app,
+            &raw_placements,
+            rect,
+            clip_region.as_ref(),
+        ));
+    }
+    if !paths.is_empty() {
+        paths = isolate_partial_appearance_raw_refs(app, paths);
+        let Some(isolated) = isolate_raw_refs_for_live_transform(app, paths) else {
+            return false;
+        };
+        paths = isolated;
+    }
+    if paths.is_empty() && objects.is_empty() {
+        app.session.status = "nothing to flip".to_string();
+        return false;
+    }
+
+    if !paths.is_empty() {
+        set_raw_refs_live_transform(&mut app.state.project, &paths, reflection);
+        bake_raw_refs_live_transform(app, &paths);
+    }
+
+    let mut object_locators = Vec::new();
+    if !objects.is_empty() {
+        let frame = app.session.current_frame;
+        let mut geometry = SelectionOverlayGeometry::new(&app.state.project);
+        let mut object_updates: Vec<_> = objects
+            .iter()
+            .copied()
+            .filter_map(|reference| {
+                let source = geometry.edit_transform(&app.state.project, reference, frame)?;
+                Some((reference, source))
+            })
+            .collect();
+        object_updates.sort_by_key(|(reference, _)| {
+            (
+                reference.q0rg_id,
+                placement_rig_hierarchy_depth(&app.state.project, *reference),
+                reference.layer_id,
+                reference.placement_idx,
+            )
+        });
+        let any_3d = q0glblend::free_view().is_some() || app.state.project_uses_3d();
+        for (reference, source) in object_updates {
+            let projection = any_3d
+                .then(|| {
+                    placement_3d_projection_for_ref(
+                        &app.state.project,
+                        reference.q0rg_id,
+                        reference.layer_id,
+                        reference.placement_idx,
+                        frame,
+                        Some(Affine::from_transform(source)),
+                        None,
+                    )
+                })
+                .flatten();
+            let object_reflection = projection
+                .and_then(|proj| {
+                    let inv = proj.plane_to_stage_affine.inverse()?;
+                    Some(Affine::compose(
+                        inv,
+                        Affine::compose(reflection, proj.plane_to_stage_affine),
+                    ))
+                })
+                .unwrap_or(reflection);
+            if let Some(next) = crate::app::affine_to_transform(Affine::compose(
+                object_reflection,
+                Affine::from_transform(source),
+            )) {
+                if set_placement_transform_for_edit(
+                    app,
+                    reference.q0rg_id,
+                    reference.layer_id,
+                    reference.placement_idx,
+                    next,
+                ) {
+                    object_locators.push((
+                        reference.q0rg_id,
+                        reference.layer_id,
+                        reference.placement_idx,
+                    ));
+                }
+            }
+        }
+    }
+
+    app.session.selection = selection_from_group_parts(paths, objects);
+    if !object_locators.is_empty() {
+        object_locators.sort_unstable();
+        object_locators.dedup();
+        app.mark_placement_transforms_changed(&object_locators);
+    }
+    app.state.mark_artwork_dirty();
+    app.textures.invalidate();
+    set_selection_transform_pivot(app, pivot);
+    app.session.status = if horizontal {
+        "flipped horizontally"
+    } else {
+        "flipped vertically"
+    }
+    .to_string();
+    true
+}
+
 fn begin_transforming_raw_area(
     app: &mut EditorApp,
     placements: &[PlacementRef],
@@ -7696,10 +8001,6 @@ fn begin_transforming_raw_area(
         }
     }
     true
-}
-
-fn distance_sq(a: Vec2, b: Vec2) -> f32 {
-    (a.x - b.x).powi(2) + (a.y - b.y).powi(2)
 }
 
 /// Re-export of the canonical `brush_outline` so editor call sites that
@@ -8036,7 +8337,7 @@ pub(crate) fn draw_brush_size_preview(app: &mut EditorApp, painter: &Painter, vi
         }
         BrushSizePreview::StrokeWidth => matches!(
             app.session.current_tool,
-            Tool::Pen | Tool::Pencil | Tool::Line | Tool::Rectangle | Tool::Oval
+            Tool::Pen | Tool::Pencil | Tool::Line | Tool::Rectangle | Tool::Oval | Tool::Polygon
         ),
         BrushSizePreview::KnifeGap => app.session.current_tool == Tool::Knife,
         BrushSizePreview::RasterSize | BrushSizePreview::RasterMinimumSize => {
@@ -8545,12 +8846,12 @@ fn begin_dragging_placement_inner(
 /// How far, in points, the pointer moves on a transform handle before the
 /// handle starts: enough to tell a drag from a click and from a pen tip
 /// settling, and far short of egui's drag threshold.
-const HANDLE_DRAG_START: f32 = 2.0;
+pub(crate) const HANDLE_DRAG_START: f32 = 2.0;
 
 /// How far it moves anywhere else before a drag starts (moving art, or a
 /// marquee): a little more, so a sloppy click still selects rather than
 /// nudges what it clicked.
-const MOVE_DRAG_START: f32 = 3.0;
+pub(crate) const MOVE_DRAG_START: f32 = 3.0;
 
 /// Where the Select tool's gesture is this frame. egui waits for about six
 /// points before calling a press a drag, so whatever was dragged sat still
@@ -10224,16 +10525,42 @@ pub(crate) fn settle_deselected_raw_edit(app: &mut EditorApp) {
             .selection = app.session.selection.clone();
         return;
     }
-    let edit = app
-        .session
-        .pending_raw_edit
-        .take()
-        .expect("pending raw edit");
+    settle_pending_raw_edit_now(app, selection);
+}
+
+pub(crate) fn force_settle_pending_raw_edit(app: &mut EditorApp) {
+    let Some(edit) = &app.session.pending_raw_edit else {
+        return;
+    };
+    if !matches!(app.session.tool_state, ToolState::Idle) {
+        return;
+    }
+    let same_frame =
+        edit.q0rg_id == app.session.current_q0rg_id && edit.frame == app.session.current_frame;
+    let selection = (same_frame && !matches!(app.session.selection, Selection::None)).then(|| {
+        capture_merge_selection_snapshot(&app.state.project, &app.session.selection, edit.frame)
+    });
+    settle_pending_raw_edit_now(app, selection);
+}
+
+fn settle_pending_raw_edit_now(app: &mut EditorApp, selection: Option<MergeSelectionSnapshot>) {
+    let Some(edit) = app.session.pending_raw_edit.take() else {
+        return;
+    };
     let mut reports = Vec::new();
-    let mut changed_strokes = std::collections::BTreeSet::new();
+    let mut changed_assets = std::collections::BTreeSet::new();
+    let mut split_any = false;
     for ((q0rg_id, layer_id), ids) in edit.assets {
+        if crate::brush::split_mixed_raw_drawings(
+            &mut app.state.project,
+            q0rg_id,
+            layer_id,
+            edit.frame,
+        ) {
+            split_any = true;
+        }
         if app.settings.aids.split_crossings {
-            changed_strokes.extend(crate::crossings::part_strokes_at_edited_fills(
+            changed_assets.extend(crate::crossings::part_strokes_at_edited_fills(
                 &mut app.state.project,
                 q0rg_id,
                 layer_id,
@@ -10241,6 +10568,13 @@ pub(crate) fn settle_deselected_raw_edit(app: &mut EditorApp) {
                 &ids,
             ));
         }
+        changed_assets.extend(crate::brush::cut_other_raw_fills_under_edited(
+            &mut app.state.project,
+            q0rg_id,
+            layer_id,
+            edit.frame,
+            &ids,
+        ));
         reports.extend(
             crate::brush::merge_touching_raw_fills_after_edit_focused_with_remap(
                 &mut app.state.project,
@@ -10250,6 +10584,9 @@ pub(crate) fn settle_deselected_raw_edit(app: &mut EditorApp) {
                 &ids,
             ),
         );
+    }
+    if split_any {
+        app.textures.invalidate();
     }
     if !reports.is_empty() {
         invalidate_merge_assets(&mut app.textures, &reports);
@@ -10262,11 +10599,11 @@ pub(crate) fn settle_deselected_raw_edit(app: &mut EditorApp) {
             }
         }
     }
-    if !changed_strokes.is_empty() {
+    if !changed_assets.is_empty() {
         app.textures
-            .invalidate_assets(changed_strokes.iter().copied());
+            .invalidate_assets(changed_assets.iter().copied());
     }
-    if !reports.is_empty() || !changed_strokes.is_empty() {
+    if split_any || !reports.is_empty() || !changed_assets.is_empty() {
         app.state.mark_dirty();
     }
 }
@@ -10685,7 +11022,9 @@ fn raw_edit_assets(project: &ProjectV2, state: &ToolState) -> RawEditAssets {
                 );
             }
         }
-        ToolState::DraggingPathPoints { path, .. } | ToolState::DraggingLineEnd { path, .. } => {
+        ToolState::DraggingPathPoints { path, .. }
+        | ToolState::DraggingLineEnd { path, .. }
+        | ToolState::DraggingCurve { path, .. } => {
             add(path.q0rg_id, path.layer_id, path.placement_idx);
         }
         _ => {}
@@ -12624,7 +12963,7 @@ pub(crate) fn freeze_raw_pose(app: &mut EditorApp, q0rg_id: u16, held: HeldRaw) 
     {
         crate::appearance::clone_asset_appearance(project, held.asset_id, new_id);
         if let Some(appearance) = project.asset_appearances.get_mut(&new_id) {
-            appearance.field_transform = Affine::compose(affine, appearance.field_transform);
+            *appearance = crate::appearance::transform_appearance(appearance, affine);
         }
     }
     app.textures.invalidate_asset(new_id);
@@ -12690,7 +13029,7 @@ fn bake_raw_refs_live_transform(app: &mut EditorApp, refs: &[PathRef]) -> bool {
         }
         #[cfg(feature = "appearance-mask-eraser")]
         if let Some(appearance) = app.state.project.asset_appearances.get_mut(&asset_id) {
-            appearance.field_transform = Affine::compose(affine, appearance.field_transform);
+            *appearance = crate::appearance::transform_appearance(appearance, affine);
             touched = true;
         }
         if let Some(placement) = app
@@ -14493,6 +14832,34 @@ fn selection_paint_parts(
             .collect();
         return selection_paint_parts(project, &Selection::Paths(whole));
     }
+    if matches!(selection, Selection::Placement { .. } | Selection::Multi(_)) {
+        let placements = crate::selection_edit::selected_object_refs(project, selection);
+        let whole: Vec<PathRef> = placements
+            .into_iter()
+            .flat_map(|reference| {
+                let count = raw_placement_asset_id(
+                    project,
+                    reference.q0rg_id,
+                    reference.layer_id,
+                    reference.placement_idx,
+                )
+                .and_then(|asset_id| project.assets.iter().find(|a| a.id() == asset_id))
+                .map_or(0, |asset| match asset {
+                    Asset::Vector(vector) => vector.paths.len(),
+                    _ => 0,
+                });
+                (0..count).map(move |path_idx| PathRef {
+                    q0rg_id: reference.q0rg_id,
+                    layer_id: reference.layer_id,
+                    placement_idx: reference.placement_idx,
+                    path_idx,
+                })
+            })
+            .collect();
+        if !whole.is_empty() {
+            return selection_paint_parts(project, &Selection::Paths(whole));
+        }
+    }
     let (parts, strokes, segments, _) = raw_style_selection_parts(selection).unwrap_or_default();
     if matches!(selection, Selection::RawParts { .. }) {
         return (parts, strokes, segments);
@@ -14573,16 +14940,13 @@ pub(crate) fn selected_paint(project: &ProjectV2, selection: &Selection) -> Sele
             reference.layer_id,
             reference.placement_idx,
         )?;
-        let gradient = project
-            .asset_appearances
-            .get(&asset_id)?
-            .fill_gradient
-            .as_ref()?;
+        let gradient =
+            crate::paint::effective_fill_gradient(project.asset_appearances.get(&asset_id)?)?;
         let bounds = match project.assets.iter().find(|asset| asset.id() == asset_id) {
             Some(Asset::Vector(vector)) => crate::paint::vector_bounds(vector),
             _ => None,
         };
-        Some(crate::paint::PaintGradient::from_fill(gradient, bounds))
+        Some(crate::paint::PaintGradient::from_fill(&gradient, bounds))
     });
     SelectedPaint {
         stroke,
@@ -15214,6 +15578,9 @@ pub(crate) fn set_selected_fill(app: &mut EditorApp, color: Rgba) -> bool {
 }
 
 pub(crate) fn paint_selected_fills(app: &mut EditorApp, paint: FillPaint) -> bool {
+    if app.session.onion.edit_frames && !app.session.frame_edit_selection.is_empty() {
+        return crate::frame_edit::paint_selected_fills(app, paint);
+    }
     materialize_raw_area_selection(app);
     let selection = app.session.selection.clone();
     let (fills, strokes, segments) = selection_paint_parts(&app.state.project, &selection);
@@ -15284,7 +15651,8 @@ pub(crate) fn paint_selected_fills(app: &mut EditorApp, paint: FillPaint) -> boo
                     .asset_appearances
                     .entry(*asset_id)
                     .or_insert_with(plain_appearance);
-                let fill = match (&appearance.fill_gradient, refit) {
+                let current_effective = crate::paint::effective_fill_gradient(appearance);
+                let fill = match (current_effective.as_ref(), refit) {
                     (Some(old), false) if old.kind == pick.kind => q0s_format::v2::GradientFill {
                         kind: pick.kind,
                         stops: pick.stops.clone(),
@@ -15292,8 +15660,8 @@ pub(crate) fn paint_selected_fills(app: &mut EditorApp, paint: FillPaint) -> boo
                     },
                     _ => pick.fit(bounds),
                 };
-                if appearance.fill_gradient.as_ref() != Some(&fill) {
-                    appearance.fill_gradient = Some(fill);
+                if current_effective.as_ref() != Some(&fill) {
+                    crate::paint::set_fill_gradient_local(appearance, fill);
                     changed = true;
                 }
             }
@@ -15411,6 +15779,9 @@ pub(crate) fn restyle_selected_strokes(
     app: &mut EditorApp,
     restyle: impl Fn(&mut VStroke),
 ) -> bool {
+    if app.session.onion.edit_frames && !app.session.frame_edit_selection.is_empty() {
+        return crate::frame_edit::restyle_selected_strokes(app, restyle);
+    }
     let Some(refs) = isolated_selected_strokes(app) else {
         return false;
     };
@@ -16152,11 +16523,11 @@ fn placement_mut(
 /// with a mouse at low zoom.
 const HANDLE_HIT_RADIUS_PX: f32 = 14.0;
 const RAW_HANDLE_HIT_RADIUS_PX: f32 = 10.0;
-const PIVOT_HIT_RADIUS_PX: f32 = 10.0;
+pub(crate) const PIVOT_HIT_RADIUS_PX: f32 = 10.0;
 const SKEW_EDGE_HIT_RADIUS_PX: f32 = 7.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TransformHit {
+pub(crate) enum TransformHit {
     Scale(Handle),
     Rotate(Handle),
     Skew(TransformEdge),
@@ -16169,7 +16540,7 @@ struct TransformFrame {
     center: Vec2,
 }
 
-fn cursor_for_transform_hit(hit: TransformHit) -> egui::CursorIcon {
+pub(crate) fn cursor_for_transform_hit(hit: TransformHit) -> egui::CursorIcon {
     match hit {
         TransformHit::Scale(handle) => resize_cursor_for_handle(handle),
         TransformHit::Rotate(_) => ROTATE_CURSOR,
@@ -16783,6 +17154,7 @@ enum PrimitiveKind {
     Line,
     Rect,
     Oval,
+    Polygon,
 }
 
 fn primitive_kind_for_tool(tool: Tool) -> Option<PrimitiveKind> {
@@ -16790,6 +17162,7 @@ fn primitive_kind_for_tool(tool: Tool) -> Option<PrimitiveKind> {
         Tool::Line => Some(PrimitiveKind::Line),
         Tool::Rectangle => Some(PrimitiveKind::Rect),
         Tool::Oval => Some(PrimitiveKind::Oval),
+        Tool::Polygon => Some(PrimitiveKind::Polygon),
         _ => None,
     }
 }
@@ -16812,7 +17185,7 @@ fn constrain_primitive_end(kind: PrimitiveKind, start: Vec2, end: Vec2, shift: b
 
     let delta = Vec2::new(end.x - start.x, end.y - start.y);
     match kind {
-        PrimitiveKind::Line => {
+        PrimitiveKind::Line | PrimitiveKind::Polygon => {
             let length = (delta.x * delta.x + delta.y * delta.y).sqrt();
             if length <= 1.0e-6 {
                 return end;
@@ -16833,10 +17206,78 @@ fn constrain_primitive_end(kind: PrimitiveKind, start: Vec2, end: Vec2, shift: b
     }
 }
 
+fn polygon_path(center: Vec2, edge: Vec2, sides: u8, star: bool, star_inset: f32) -> Option<VPath> {
+    const MIN_EXTENT: f32 = 1.0e-3;
+    let dx = edge.x - center.x;
+    let dy = edge.y - center.y;
+    let radius = (dx * dx + dy * dy).sqrt();
+    if radius < MIN_EXTENT {
+        return None;
+    }
+    let sides = usize::from(sides.clamp(3, 32));
+    let base_angle = dy.atan2(dx);
+    let step = std::f32::consts::TAU / sides as f32;
+    let mut anchors = Vec::with_capacity(if star { sides * 2 } else { sides });
+    if star {
+        let inner = radius * star_inset.clamp(0.1, 0.9);
+        for i in 0..sides {
+            let outer_a = base_angle + i as f32 * step;
+            let inner_a = outer_a + step * 0.5;
+            anchors.push(anchor(Vec2::new(
+                center.x + outer_a.cos() * radius,
+                center.y + outer_a.sin() * radius,
+            )));
+            anchors.push(anchor(Vec2::new(
+                center.x + inner_a.cos() * inner,
+                center.y + inner_a.sin() * inner,
+            )));
+        }
+    } else {
+        for i in 0..sides {
+            let a = base_angle + i as f32 * step;
+            anchors.push(anchor(Vec2::new(
+                center.x + a.cos() * radius,
+                center.y + a.sin() * radius,
+            )));
+        }
+    }
+    Some(VPath {
+        anchors,
+        closed: true,
+    })
+}
+
+fn primitive_path_for_session(
+    kind: PrimitiveKind,
+    start: Vec2,
+    end: Vec2,
+    from_middle: bool,
+    session: &crate::state::Session,
+) -> Option<VPath> {
+    match kind {
+        PrimitiveKind::Polygon => polygon_path(
+            start,
+            end,
+            session.polygon_sides,
+            session.polygon_star,
+            session.polygon_star_inset,
+        ),
+        _ => {
+            let (a, b) = if from_middle {
+                primitive_from_middle(start, end)
+            } else {
+                (start, end)
+            };
+            primitive_path(kind, a, b)
+        }
+    }
+}
+
 fn primitive_path(kind: PrimitiveKind, a: Vec2, b: Vec2) -> Option<VPath> {
     const MIN_EXTENT: f32 = 1.0e-3;
 
     match kind {
+        PrimitiveKind::Polygon => polygon_path(a, b, 5, false, 0.5),
         PrimitiveKind::Line => {
             let dx = b.x - a.x;
             let dy = b.y - a.y;
@@ -16951,6 +17392,7 @@ fn primitive_drag(
                 PrimitiveKind::Line => "Line: drawing",
                 PrimitiveKind::Rect => "Rectangle: drawing",
                 PrimitiveKind::Oval => "Oval: drawing",
+                PrimitiveKind::Polygon => "Polygon: drawing",
             }
             .to_string();
         }
@@ -16973,12 +17415,9 @@ fn primitive_drag(
         if let ToolState::PrimitiveDrawing { start, end } =
             std::mem::replace(&mut app.session.tool_state, ToolState::Idle)
         {
-            let (start, end) = if from_middle {
-                primitive_from_middle(start, end)
-            } else {
-                (start, end)
-            };
-            if let Some(path) = primitive_path(kind, start, end) {
+            if let Some(path) =
+                primitive_path_for_session(kind, start, end, from_middle, &app.session)
+            {
                 commit_vector_path(app, path, DrawingMode::Merge);
             } else {
                 app.session.status = "Shape too small".to_string();
@@ -17185,7 +17624,7 @@ fn commit_vector_path(app: &mut EditorApp, new_path: VPath, mode: DrawingMode) {
     if prefs.then_select
         && matches!(
             app.session.current_tool,
-            Tool::Rectangle | Tool::Oval | Tool::Line
+            Tool::Rectangle | Tool::Oval | Tool::Polygon | Tool::Line
         )
     {
         app.session.current_tool = Tool::Select;
@@ -17359,7 +17798,7 @@ pub(crate) fn placement_transform_for_edit(
     Some((transform, rig_bound))
 }
 
-fn placement_rig_hierarchy_depth(project: &ProjectV2, reference: PlacementRef) -> usize {
+pub(crate) fn placement_rig_hierarchy_depth(project: &ProjectV2, reference: PlacementRef) -> usize {
     let Some(instance_id) = project
         .q0rgs
         .iter()
@@ -17934,19 +18373,7 @@ fn asset_visible_body_contains_point(
             (-reach..=reach)
                 .any(|dy| (-reach..=reach).any(|dx| raster.pixel(x + dx, y + dy)[3] > 24))
         }
-        Asset::Bitmap(bitmap) => {
-            if local.x < 0.0
-                || local.y < 0.0
-                || local.x >= f32::from(bitmap.width)
-                || local.y >= f32::from(bitmap.height)
-            {
-                return false;
-            }
-            let x = local.x.floor() as usize;
-            let y = local.y.floor() as usize;
-            let offset = (y * usize::from(bitmap.width) + x) * 4 + 3;
-            bitmap.rgba.get(offset).copied().unwrap_or(0) > 0
-        }
+        Asset::Bitmap(bitmap) => bitmap.hits_local_point(local),
         // q0v frames are already bitmap-like display objects and decoding a frame
         // merely for pointer hit-testing would be far more expensive than its
         // ordinary rectangular media semantics.
@@ -18261,8 +18688,16 @@ fn selectable_placement_body_contains_point(
             )
         }
         // Display-object vectors/media keep oriented local-bounds semantics, but
-        // the bounds follow the resolved rig affine rather than the stale placement key.
-        Target::Asset(_) => {
+        // bitmaps only hit pixels with non-zero alpha (`alpha > 0`).
+        Target::Asset(asset_id) => {
+            if let Some(Asset::Bitmap(bitmap)) = bounds_cache.asset(project, asset_id) {
+                let local = if let Some(proj) = proj_3d {
+                    proj.stage_to_local_card(point)
+                } else {
+                    visual_affine.inverse().map(|inv| inv.apply(point))
+                };
+                return local.is_some_and(|p| bitmap.hits_local_point(p));
+            }
             if let Some(proj) = proj_3d {
                 if let Some(eff_bbox) = proj.effective_local_bbox {
                     if affine_local_bbox_contains(eff_bbox, proj.effective_visual_affine, point) {
@@ -18786,12 +19221,9 @@ fn draw_in_progress_overlay(app: &EditorApp, painter: &Painter, view: &StageView
             if let Some(kind) = primitive_kind_for_tool(app.session.current_tool) {
                 let from_middle = app.settings.aids.from_middle
                     || painter.ctx().input(|input| input.modifiers.alt);
-                let (start, end) = if from_middle {
-                    primitive_from_middle(*start, *end)
-                } else {
-                    (*start, *end)
-                };
-                if let Some(path) = primitive_path(kind, start, end) {
+                if let Some(path) =
+                    primitive_path_for_session(kind, *start, *end, from_middle, &app.session)
+                {
                     let points: Vec<Pos2> = flatten_path_for_stroke(&path)
                         .into_iter()
                         .map(|point| stage_to_screen(point, view))
@@ -18823,12 +19255,11 @@ fn draw_in_progress_overlay(app: &EditorApp, painter: &Painter, view: &StageView
                             );
                         }
                     } else if fill != Color32::TRANSPARENT {
-                        painter.add(Shape::Path(PathShape {
-                            points: points.clone(),
-                            closed: path.closed,
-                            fill,
-                            stroke: Stroke::NONE,
-                        }));
+                        if let Some(mesh) =
+                            crate::render::tessellate_screen_polygon_mesh(&points, fill)
+                        {
+                            painter.add(Shape::Mesh(mesh));
+                        }
                     }
                     if app.session.stroke_none {
                         // no stroke: a hairline shows where the fill will go
@@ -21366,8 +21797,288 @@ fn draw_flash_selection_box(
 
 // ---------------- The transform box ----------------
 
-/// The Edit frames box: the same transform box every other selection shows,
-/// on the upright bounds of what is picked across frames, with its anchor.
+/// Sets whether the transform box is hidden (free-move only mode), matching
+/// `draw_selection_overlay`.
+pub(crate) fn set_free_move_flag(ctx: &Context, free_move: bool) {
+    ctx.data_mut(|data| data.insert_temp(egui::Id::new(FREE_MOVE_ID), free_move));
+}
+
+/// Resolved oriented transform frame for a single placement at any frame.
+#[derive(Clone, Copy)]
+pub(crate) struct SinglePlacementFrame {
+    pub local_bbox: Option<(f32, f32, f32, f32)>,
+    pub visual_affine: Affine,
+    pub rig_bound: bool,
+    pub active_transform: Transform2D,
+    pub default_pivot: Option<Vec2>,
+}
+
+/// Exact oriented frame of a single placement at `frame`, matching normal
+/// single-object selection (`Selection::Placement`).
+pub(crate) fn frames_single_placement_frame(
+    app: &mut EditorApp,
+    reference: PlacementRef,
+    frame: u16,
+) -> Option<SinglePlacementFrame> {
+    let revision = (
+        app.active_project_tab_id().unwrap_or(0),
+        app.state.render_revision(),
+    );
+    let project = &app.state.project;
+    let textures = &mut app.textures;
+    let bounds = textures.take_placement_bounds_cache(project, revision);
+    let mut geometry = SelectionOverlayGeometry::with_bounds(bounds);
+    let result =
+        geometry.placement_local_visual_frame_scoped(project, textures, revision, reference, frame);
+    textures.store_placement_bounds_cache(geometry.bounds, revision);
+    let (local_bbox, visual_affine, rig_bound, active_transform) = result?;
+    let default_pivot = local_bbox.map(|bbox| {
+        let local = if q0glblend::free_view().is_some()
+            || textures.scoped_project_uses_3d(project, Some(revision))
+        {
+            placement_default_local_pivot(
+                project,
+                reference.q0rg_id,
+                reference.layer_id,
+                reference.placement_idx,
+                frame,
+            )
+        } else {
+            project
+                .q0rgs
+                .iter()
+                .find(|q| q.q0rg_id == reference.q0rg_id)
+                .and_then(|q| q.layers.iter().find(|l| l.layer_id == reference.layer_id))
+                .and_then(|l| l.placements.get(reference.placement_idx))
+                .and_then(|p| p.pivot)
+        };
+        let local_center =
+            local.unwrap_or_else(|| Vec2::new((bbox.0 + bbox.2) * 0.5, (bbox.1 + bbox.3) * 0.5));
+        visual_affine.apply(local_center)
+    });
+    Some(SinglePlacementFrame {
+        local_bbox,
+        visual_affine,
+        rig_bound,
+        active_transform,
+        default_pivot,
+    })
+}
+
+/// Paints a single placement's oriented transform box (or empty-q0rg origin
+/// marker) identically to normal single-object selection.
+pub(crate) fn paint_oriented_frames_box(
+    app: &EditorApp,
+    painter: &Painter,
+    view: &StageView,
+    frame: SinglePlacementFrame,
+    pivot: Option<Vec2>,
+) {
+    let accent = selection_color(app);
+    let Some(local_bbox) = frame.local_bbox else {
+        let center = stage_to_screen(
+            Vec2::new(frame.visual_affine.tx, frame.visual_affine.ty),
+            view,
+        );
+        painter.circle_stroke(center, 8.0, Stroke::new(2.0_f32, Color32::BLACK));
+        painter.circle_stroke(center, 8.0, Stroke::new(1.0_f32, accent));
+        return;
+    };
+    let boxed = transform_box_shown(app);
+    let box_frame = affine_transform_frame(local_bbox, frame.visual_affine);
+    let corners = box_frame
+        .corners
+        .map(|corner| stage_to_screen(corner, view));
+    let handles = (frame.rig_bound || supports_axis_resize(frame.active_transform)) && boxed;
+    paint_transform_box(app, painter, corners, handles);
+    if boxed && app.session.current_tool == Tool::Select {
+        if let Some(pivot) = pivot {
+            paint_pivot_knob(app, painter, stage_to_screen(pivot, view));
+        }
+    }
+}
+
+/// Hit-tests a single placement's exact oriented transform box, matching
+/// `selected_transform_hit` for `Selection::Placement`.
+pub(crate) fn hit_test_oriented_frames_box(
+    app: &EditorApp,
+    view: &StageView,
+    frame: SinglePlacementFrame,
+    pointer: Pos2,
+) -> Option<TransformHit> {
+    let local_bbox = frame.local_bbox?;
+    if !transform_box_shown(app)
+        || !(frame.rig_bound || supports_axis_resize(frame.active_transform))
+    {
+        return None;
+    }
+    hit_test_transform_frame(
+        affine_transform_frame(local_bbox, frame.visual_affine),
+        view,
+        pointer,
+        HANDLE_HIT_RADIUS_PX,
+        false,
+    )
+}
+
+/// Draws Flash-style stipple fill and stroke highlights for raw vector
+/// placements selected in Edit frames, matching normal raw-graphics selection.
+pub(crate) fn draw_raw_placement_selection_stipple(
+    app: &mut EditorApp,
+    painter: &Painter,
+    view: &StageView,
+    raw_placements: &[PlacementRef],
+) {
+    if raw_placements.is_empty() {
+        return;
+    }
+    let mut path_refs = Vec::new();
+    let mut stroke_paths = Vec::new();
+    for &reference in raw_placements {
+        let Some(asset_id) = raw_placement_asset_id(
+            &app.state.project,
+            reference.q0rg_id,
+            reference.layer_id,
+            reference.placement_idx,
+        ) else {
+            continue;
+        };
+        let Some(Asset::Vector(vector)) = app
+            .state
+            .project
+            .assets
+            .iter()
+            .find(|asset| asset.id() == asset_id)
+        else {
+            continue;
+        };
+        for (path_idx, path) in vector.paths.iter().enumerate() {
+            let pr = PathRef {
+                q0rg_id: reference.q0rg_id,
+                layer_id: reference.layer_id,
+                placement_idx: reference.placement_idx,
+                path_idx,
+            };
+            if vector.fill.is_some() && path.closed {
+                path_refs.push(pr);
+            }
+            if let Some(stroke) = vector.stroke {
+                stroke_paths.push((pr, stroke));
+            }
+        }
+    }
+    if !path_refs.is_empty() {
+        draw_raw_paths_overlay(app, painter, view, &path_refs, false, None);
+    }
+    for (pr, stroke) in stroke_paths {
+        let Some(path) = raw_path_clone(
+            &app.state.project,
+            pr.q0rg_id,
+            pr.layer_id,
+            pr.placement_idx,
+            pr.path_idx,
+        ) else {
+            continue;
+        };
+        let points = flatten_path(&path);
+        if points.len() < 2 {
+            continue;
+        }
+        let screen: Vec<Pos2> = points.iter().map(|p| stage_to_screen(*p, view)).collect();
+        let width = stroke.width.max(1.0) * view.effective_scale().abs();
+        draw_selected_line(app, painter, screen, path.closed, width);
+    }
+}
+
+/// Computes the clipped stage bounds of a single raw vector placement inside
+/// `rect` / `clip_region`, returning `(bounds, is_partial)` so Edit frames can
+/// distinguish partial marquee cuts from fully enclosed contours.
+pub(crate) fn raw_placement_clipped_bounds(
+    project: &ProjectV2,
+    reference: PlacementRef,
+    rect: (f32, f32, f32, f32),
+    clip_region: Option<&MultiPolygon<f64>>,
+) -> Option<((f32, f32, f32, f32), bool)> {
+    let asset_id = raw_placement_asset_id(
+        project,
+        reference.q0rg_id,
+        reference.layer_id,
+        reference.placement_idx,
+    )?;
+    let Asset::Vector(vector) = project.assets.iter().find(|a| a.id() == asset_id)? else {
+        return None;
+    };
+    let region = selection_clip_region(rect, clip_region);
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut found = false;
+    let mut partial = false;
+    if let Some(stroke) = vector.stroke {
+        let (selected, remainder) = clip_stroked_paths_in_region(vector, &region);
+        if !selected.is_empty() {
+            if !remainder.is_empty() {
+                partial = true;
+            }
+            let pad = stroke.width * 0.5;
+            for path in &selected {
+                for pt in flatten_path(path) {
+                    min_x = min_x.min(pt.x - pad);
+                    min_y = min_y.min(pt.y - pad);
+                    max_x = max_x.max(pt.x + pad);
+                    max_y = max_y.max(pt.y + pad);
+                    found = true;
+                }
+            }
+        }
+    }
+    if vector.fill.is_some() {
+        let surface = raw_selectable_fill_surface(project, vector.asset_id, vector);
+        let selected = surface.intersection(&region);
+        if selected.unsigned_area() > 0.05 {
+            if surface.difference(&region).unsigned_area() > 0.05 {
+                partial = true;
+            }
+            if let Some(bounds) = selected.bounding_rect() {
+                min_x = min_x.min(bounds.min().x as f32);
+                min_y = min_y.min(bounds.min().y as f32);
+                max_x = max_x.max(bounds.max().x as f32);
+                max_y = max_y.max(bounds.max().y as f32);
+                found = true;
+            }
+        }
+    }
+    found.then_some(((min_x, min_y, max_x, max_y), partial))
+}
+
+/// Draws Flash-style stipple fill and stroke highlights clipped to `rect` /
+/// `clip_region` for partially marquee-selected raw graphics in Edit frames.
+pub(crate) fn draw_raw_placement_clipped_stipple(
+    app: &mut EditorApp,
+    painter: &Painter,
+    view: &StageView,
+    raw_placements: &[PlacementRef],
+    rect: (f32, f32, f32, f32),
+    clip_region: Option<&MultiPolygon<f64>>,
+) {
+    if raw_placements.is_empty() {
+        return;
+    }
+    draw_raw_area_selection(
+        app,
+        painter,
+        view,
+        raw_placements,
+        Vec2::new(rect.0, rect.1),
+        Vec2::new(rect.2, rect.3),
+        clip_region,
+        false,
+    );
+}
+
+/// The Edit frames box: the same kept/oriented transform box every other group
+/// or raw selection shows, with its anchor.
 pub(crate) fn paint_frames_box(
     app: &EditorApp,
     painter: &Painter,
@@ -21375,34 +22086,37 @@ pub(crate) fn paint_frames_box(
     bounds: (f32, f32, f32, f32),
     pivot: Vec2,
 ) {
-    let frame = axis_aligned_transform_frame(bounds);
-    paint_transform_box(
-        app,
-        painter,
-        frame.corners.map(|corner| stage_to_screen(corner, view)),
-        true,
-    );
-    paint_pivot_knob(app, painter, stage_to_screen(pivot, view));
+    if !transform_box_shown(app) {
+        return;
+    }
+    draw_flash_selection_box(app, painter, view, bounds);
+    if app.session.current_tool == Tool::Select {
+        paint_pivot_knob(app, painter, stage_to_screen(pivot, view));
+    }
 }
 
-/// What a press at `pointer` on the Edit frames box grabs, in the same zones
-/// the transform box has everywhere else: a knob scales, past a corner
-/// turns, along a side slants.
-pub(crate) fn frames_box_operation(
+/// Hit-tests the Edit frames group/raw box using `group_frame_for`, matching
+/// `hit_test_group_transform`.
+pub(crate) fn hit_test_frames_group_box(
+    app: &EditorApp,
     view: &StageView,
     bounds: (f32, f32, f32, f32),
     pointer: Pos2,
+) -> Option<TransformHit> {
+    if !transform_box_shown(app) {
+        return None;
+    }
+    hit_test_group_transform(app, bounds, view, pointer)
+}
+
+/// Converts a `TransformHit` on the Edit frames box into a `GroupTransformOperation`.
+pub(crate) fn frames_hit_to_operation(
+    hit: TransformHit,
+    bounds: (f32, f32, f32, f32),
+    start: Vec2,
     pivot: Vec2,
-) -> Option<GroupTransformOperation> {
-    let hit = hit_test_transform_frame(
-        axis_aligned_transform_frame(bounds),
-        view,
-        pointer,
-        HANDLE_HIT_RADIUS_PX,
-        true,
-    )?;
-    let start = screen_to_stage(pointer, view);
-    Some(match hit {
+) -> GroupTransformOperation {
+    match hit {
         TransformHit::Scale(handle) => GroupTransformOperation::Scale {
             handle,
             start_bounds: bounds,
@@ -21416,29 +22130,6 @@ pub(crate) fn frames_box_operation(
             start_bounds: bounds,
             start_cursor: start,
         },
-    })
-}
-
-/// Lights the zone of the Edit frames box under the pointer and shows its
-/// pointer, as the Select tool does over its own box.
-pub(crate) fn frames_box_hover(
-    ctx: &Context,
-    view: &StageView,
-    bounds: (f32, f32, f32, f32),
-    pointer: Option<Pos2>,
-) {
-    let hit = pointer.and_then(|pointer| {
-        hit_test_transform_frame(
-            axis_aligned_transform_frame(bounds),
-            view,
-            pointer,
-            HANDLE_HIT_RADIUS_PX,
-            true,
-        )
-    });
-    note_frame_hover(ctx, hit);
-    if let Some(hit) = hit {
-        ctx.set_cursor_icon(cursor_for_transform_hit(hit));
     }
 }
 
@@ -21446,7 +22137,7 @@ pub(crate) fn frames_box_hover(
 /// transform left, or its plain bounds. During a transform it follows the
 /// drag.
 fn group_frame_for(app: &EditorApp, bounds: (f32, f32, f32, f32)) -> TransformFrame {
-    if group_drag_in_progress(&app.session.tool_state) {
+    if group_drag_in_progress(&app.session.tool_state) || crate::frame_edit::is_transforming(app) {
         if let (Some(live), Some((_, local))) =
             (app.session.group_frame_live, app.session.group_frame_drag)
         {
@@ -21498,16 +22189,27 @@ fn kept_group_frame(
 
 /// A group or raw transform starts from the box shown: note it, so the drag
 /// can scale and skew along its sides and the box can follow.
-fn start_group_frame_drag(app: &mut EditorApp, bounds: (f32, f32, f32, f32)) {
+pub(crate) fn start_group_frame_drag(app: &mut EditorApp, bounds: (f32, f32, f32, f32)) {
     app.session.group_frame_drag =
         Some(kept_group_frame(app, bounds).unwrap_or((Affine::IDENTITY, bounds)));
+    app.session.group_frame_live = None;
+}
+
+/// Starts a transform drag along an explicit oriented frame (e.g. a single
+/// rotated/skewed placement in Edit frames).
+pub(crate) fn start_oriented_frame_drag(
+    app: &mut EditorApp,
+    affine: Affine,
+    local_bounds: (f32, f32, f32, f32),
+) {
+    app.session.group_frame_drag = Some((affine, local_bounds));
     app.session.group_frame_live = None;
 }
 
 /// [`group_transform_affine`] for a drag on the box it started from, which
 /// may be turned or slanted: scaling and skewing work along its sides, in
 /// its own space. Turning and moving do not care. Notes where the box is.
-fn group_drag_affine(
+pub(crate) fn group_drag_affine(
     app: &mut EditorApp,
     operation: GroupTransformOperation,
     start_pivot: Vec2,
@@ -21578,13 +22280,31 @@ fn keep_group_frame(app: &mut EditorApp, finished: &ToolState, selection_kept: b
     }
 }
 
+/// Keeps the rotated/skewed box left by a finished Edit frames group/raw
+/// transform, identically to `keep_group_frame`.
+pub(crate) fn keep_frame_edit_group_frame(app: &mut EditorApp, keep: bool) {
+    let live = app.session.group_frame_live.take();
+    let start = app.session.group_frame_drag.take();
+    if !keep {
+        return;
+    }
+    if let (Some(affine), Some((_, bounds))) = (live, start) {
+        app.session.group_frame = Some(crate::state::GroupFrame {
+            selection: app.session.selection.clone(),
+            affine,
+            bounds,
+            content_bounds: std::cell::Cell::new(None),
+        });
+    }
+}
+
 const FRAME_HOVER_ID: &str = "q0editor.frame-hover";
 const FRAME_APPEAR_ID: &str = "q0editor.frame-appear";
 const FRAME_ROTATE_DRAG_ID: &str = "q0editor.frame-rotate-drag";
 
 /// Which zone of the transform box the pointer is over, noted while the
 /// cursor is picked, so the box can light it up.
-fn note_frame_hover(ctx: &Context, hit: Option<TransformHit>) {
+pub(crate) fn note_frame_hover(ctx: &Context, hit: Option<TransformHit>) {
     let frame = ctx.frame_nr();
     ctx.data_mut(|data| data.insert_temp(egui::Id::new(FRAME_HOVER_ID), (frame, hit)));
 }
@@ -22226,8 +22946,10 @@ fn paint_transform_box(app: &EditorApp, painter: &Painter, corners: [Pos2; 4], h
     {
         return;
     }
-    let idle = matches!(app.session.tool_state, ToolState::Idle);
-    let rotating = is_rotating_transform(&app.session.tool_state);
+    let idle = matches!(app.session.tool_state, ToolState::Idle)
+        && app.session.frame_edit_gesture.is_none();
+    let rotating =
+        is_rotating_transform(&app.session.tool_state) || crate::frame_edit::is_rotating(app);
     let arrive = frame_appear(ctx, &app.session.selection, idle);
     let accent = selection_color(app).gamma_multiply(arrive);
     let colors = app.settings.theme.cursor_colors();
@@ -22248,7 +22970,8 @@ fn paint_transform_box(app: &EditorApp, painter: &Painter, corners: [Pos2; 4], h
         }
     });
 
-    let held = frame_held(&app.session.tool_state);
+    let held =
+        frame_held(&app.session.tool_state).or_else(|| crate::frame_edit::held_transform_hit(app));
     let hover = if idle { frame_hover(ctx) } else { None };
     let lit = held.or(hover);
     let pointer_hover = ctx.pointer_hover_pos().filter(|_| idle);
@@ -39940,5 +40663,409 @@ mod user_project_probe {
                 "screen_rect {screen_rect:?} failed to enclose rotated corner {p:?}"
             );
         }
+    }
+
+    #[test]
+    fn polygon_tool_builds_regular_polygons_and_stars_with_canonical_winding() {
+        let poly = polygon_path(
+            Vec2::new(100.0, 100.0),
+            Vec2::new(150.0, 100.0),
+            6,
+            false,
+            0.5,
+        )
+        .expect("hexagon");
+        assert!(poly.closed);
+        assert_eq!(poly.anchors.len(), 6);
+        let area: f32 = (0..poly.anchors.len())
+            .map(|i| {
+                let a = poly.anchors[i].point;
+                let b = poly.anchors[(i + 1) % poly.anchors.len()].point;
+                a.x * b.y - b.x * a.y
+            })
+            .sum::<f32>()
+            * 0.5;
+        assert!(
+            area > 0.0,
+            "expected canonical CW winding (area > 0), got {area}"
+        );
+
+        let star = polygon_path(
+            Vec2::new(100.0, 100.0),
+            Vec2::new(150.0, 100.0),
+            5,
+            true,
+            0.4,
+        )
+        .expect("5-point star");
+        assert!(star.closed);
+        assert_eq!(star.anchors.len(), 10);
+        let outer_dist =
+            ((star.anchors[0].point.x - 100.0).hypot(star.anchors[0].point.y - 100.0) - 50.0).abs();
+        let inner_dist =
+            ((star.anchors[1].point.x - 100.0).hypot(star.anchors[1].point.y - 100.0) - 20.0).abs();
+        assert!(outer_dist < 1e-3 && inner_dist < 1e-3);
+    }
+
+    #[test]
+    fn moving_rectangle_fill_onto_other_color_cuts_underneath_on_deselect() {
+        let mut app = EditorApp::default();
+        app.state.project.assets.clear();
+        app.state.project.q0rgs[0].layers[0].placements.clear();
+        app.session.current_q0rg_id = app.state.project.q0rgs[0].q0rg_id;
+        app.session.current_layer_id = app.state.project.q0rgs[0].layers[0].layer_id;
+        app.session.current_frame = 0;
+        app.session.stroke_none = true;
+
+        let blue = Rgba {
+            r: 40,
+            g: 80,
+            b: 220,
+            a: 255,
+        };
+        let red = Rgba {
+            r: 220,
+            g: 40,
+            b: 40,
+            a: 255,
+        };
+        app.session.fill_color = Some(blue);
+        let blue_rect = primitive_path(
+            PrimitiveKind::Rect,
+            Vec2::new(0.0, 0.0),
+            Vec2::new(100.0, 100.0),
+        )
+        .unwrap();
+        commit_vector_path(&mut app, blue_rect, DrawingMode::Merge);
+
+        app.session.fill_color = Some(red);
+        let red_rect = primitive_path(
+            PrimitiveKind::Rect,
+            Vec2::new(150.0, 0.0),
+            Vec2::new(200.0, 50.0),
+        )
+        .unwrap();
+        commit_vector_path(&mut app, red_rect, DrawingMode::Merge);
+
+        let red_placement_idx = app.state.project.q0rgs[0].layers[0]
+            .placements
+            .iter()
+            .position(|p| match p.target {
+                Target::Asset(id) => app.state.project.assets.iter().any(
+                    |a| matches!(a, Asset::Vector(v) if v.asset_id == id && v.fill == Some(red)),
+                ),
+                _ => false,
+            })
+            .expect("red placement");
+        app.session.selection = Selection::Path {
+            q0rg_id: app.session.current_q0rg_id,
+            layer_id: app.session.current_layer_id,
+            placement_idx: red_placement_idx,
+            path_idx: 0,
+        };
+        assert!(nudge_selection(&mut app, Vec2::new(-125.0, 25.0)));
+        // Deselect so the moved rectangle settles onto the layer.
+        app.session.selection = Selection::None;
+        settle_deselected_raw_edit(&mut app);
+
+        let blue_asset = app
+            .state
+            .project
+            .assets
+            .iter()
+            .find_map(|a| match a {
+                Asset::Vector(v) if v.fill == Some(blue) => Some(v),
+                _ => None,
+            })
+            .expect("blue fill remains");
+        let blue_surface = crate::brush::vector_fill_geometry(blue_asset);
+        // Original 100x100 = 10_000 minus 50x50 = 2_500 -> 7_500.
+        assert!(
+            (blue_surface.unsigned_area() - 7_500.0).abs() < 2.0,
+            "expected blue fill cut to 7500, got {}",
+            blue_surface.unsigned_area()
+        );
+        assert!(
+            !blue_surface.contains(&geo::Point::new(50.0, 50.0)),
+            "blue fill should be cut under the settled red rectangle"
+        );
+    }
+
+    #[test]
+    fn moving_rectangle_fill_onto_same_color_merges_when_switching_tools() {
+        let mut app = EditorApp::default();
+        app.state.project.assets.clear();
+        app.state.project.q0rgs[0].layers[0].placements.clear();
+        app.session.current_q0rg_id = app.state.project.q0rgs[0].q0rg_id;
+        app.session.current_layer_id = app.state.project.q0rgs[0].layers[0].layer_id;
+        app.session.current_frame = 0;
+        app.session.current_tool = Tool::Select;
+        app.session.stroke_none = true;
+
+        let red = Rgba {
+            r: 220,
+            g: 40,
+            b: 40,
+            a: 255,
+        };
+        app.session.fill_color = Some(red);
+        let first = primitive_path(
+            PrimitiveKind::Rect,
+            Vec2::new(0.0, 0.0),
+            Vec2::new(100.0, 100.0),
+        )
+        .unwrap();
+        commit_vector_path(&mut app, first, DrawingMode::Merge);
+        let second = primitive_path(
+            PrimitiveKind::Rect,
+            Vec2::new(150.0, 0.0),
+            Vec2::new(200.0, 50.0),
+        )
+        .unwrap();
+        commit_vector_path(&mut app, second, DrawingMode::Merge);
+
+        app.session.selection = Selection::Path {
+            q0rg_id: app.session.current_q0rg_id,
+            layer_id: app.session.current_layer_id,
+            placement_idx: 1,
+            path_idx: 0,
+        };
+        assert!(nudge_selection(&mut app, Vec2::new(-80.0, 25.0)));
+        // Switch directly to Brush without first clicking empty stage.
+        app.handle(
+            &egui::Context::default(),
+            crate::app::Action::SelectTool(Tool::Brush),
+        );
+
+        let fill_count = app.state.project.q0rgs[0].layers[0].placements.len();
+        assert_eq!(
+            fill_count, 1,
+            "switching tools should settle and merge touching same-color rectangle fills"
+        );
+    }
+
+    #[test]
+    fn clipping_an_oval_stroke_preserves_smooth_cubic_curves() {
+        let oval = primitive_path(
+            PrimitiveKind::Oval,
+            Vec2::new(0.0, 0.0),
+            Vec2::new(100.0, 100.0),
+        )
+        .unwrap();
+        let vector = VectorAsset {
+            asset_id: 1,
+            paths: vec![oval],
+            fill: None,
+            stroke: Some(VStroke {
+                color: Rgba {
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                    a: 255,
+                },
+                width: 2.0,
+                cap: q0s_format::geom::CapShape::Round,
+                join: q0s_format::geom::JoinShape::Round,
+            }),
+        };
+        let right_half = MultiPolygon(vec![rect_polygon((50.0, -10.0, 120.0, 110.0))]);
+        let (selected, remainder) = clip_stroked_paths_in_region(&vector, &right_half);
+        assert_eq!(selected.len(), 1, "selected right arc: {selected:?}");
+        assert_eq!(remainder.len(), 1, "remaining left arc: {remainder:?}");
+        assert!(
+            selected[0].anchors.len() <= 5,
+            "selected oval arc shattered into {} anchors",
+            selected[0].anchors.len()
+        );
+        assert!(
+            remainder[0].anchors.len() <= 5,
+            "remaining oval arc shattered into {} anchors",
+            remainder[0].anchors.len()
+        );
+        assert!(
+            selected[0]
+                .anchors
+                .iter()
+                .any(|a| a.in_handle.is_some() || a.out_handle.is_some()),
+            "selected oval arc lost its Bezier curve handles"
+        );
+        assert!(
+            remainder[0]
+                .anchors
+                .iter()
+                .any(|a| a.in_handle.is_some() || a.out_handle.is_some()),
+            "remaining oval arc lost its Bezier curve handles"
+        );
+    }
+
+    #[test]
+    fn settling_oval_fill_does_not_shatter_its_oval_stroke() {
+        let mut app = EditorApp::default();
+        app.state.project.assets.clear();
+        app.state.project.q0rgs[0].layers[0].placements.clear();
+        app.session.current_q0rg_id = app.state.project.q0rgs[0].q0rg_id;
+        app.session.current_layer_id = app.state.project.q0rgs[0].layers[0].layer_id;
+        app.session.current_frame = 0;
+        app.settings.aids.split_crossings = true;
+        app.session.stroke_none = false;
+        app.session.stroke_width = 2.0;
+        app.session.fill_color = Some(Rgba {
+            r: 200,
+            g: 50,
+            b: 50,
+            a: 255,
+        });
+
+        let oval = primitive_path(
+            PrimitiveKind::Oval,
+            Vec2::new(50.0, 50.0),
+            Vec2::new(150.0, 150.0),
+        )
+        .unwrap();
+        commit_vector_path(&mut app, oval, DrawingMode::Merge);
+
+        let fill_id = app
+            .state
+            .project
+            .assets
+            .iter()
+            .find_map(|a| match a {
+                Asset::Vector(v) if v.fill.is_some() => Some(v.asset_id),
+                _ => None,
+            })
+            .expect("oval fill");
+        let changed = crate::crossings::part_strokes_at_edited_fills(
+            &mut app.state.project,
+            app.session.current_q0rg_id,
+            app.session.current_layer_id,
+            0,
+            &std::collections::BTreeSet::from([fill_id]),
+        );
+        assert!(
+            changed.is_empty(),
+            "oval's own fill should not shatter its oval stroke: {changed:?}"
+        );
+        let stroke_asset = app
+            .state
+            .project
+            .assets
+            .iter()
+            .find_map(|a| match a {
+                Asset::Vector(v) if v.stroke.is_some() => Some(v),
+                _ => None,
+            })
+            .expect("oval stroke");
+        assert_eq!(stroke_asset.paths.len(), 1);
+        assert_eq!(stroke_asset.paths[0].anchors.len(), 4);
+    }
+
+    #[test]
+    fn direct_bitmap_and_transparent_q0rg_hit_test_respect_only_bitmap_alpha() {
+        let mut project = crate::state::default_project();
+        // 20x20 bitmap:
+        // - top-left  (0..10, 0..10): alpha == 0
+        // - top-right (10..20, 0..10): alpha == 1
+        // - bottom    (0..20, 10..20): alpha == 255
+        let mut rgba = vec![0_u8; 20 * 20 * 4];
+        for y in 0..20 {
+            for x in 0..20 {
+                let off = (y * 20 + x) * 4;
+                if y >= 10 {
+                    rgba[off..off + 4].copy_from_slice(&[255, 0, 0, 255]);
+                } else if x >= 10 {
+                    rgba[off..off + 4].copy_from_slice(&[0, 255, 0, 1]);
+                }
+            }
+        }
+        project
+            .assets
+            .push(Asset::Bitmap(q0s_format::v2::BitmapAsset {
+                asset_id: 1,
+                width: 20,
+                height: 20,
+                rgba: rgba.into(),
+            }));
+        project.q0rgs.push(q0s_format::v2::Q0rg {
+            q0rg_id: 2,
+            name: "BitmapSym".into(),
+            frame_count: 1,
+            script: String::new(),
+            layers: vec![q0s_format::v2::Layer {
+                layer_id: 1,
+                timeline_frame_count: None,
+                name: "Layer".into(),
+                explicit_keyframes: vec![],
+                placements: vec![Placement {
+                    pivot: None,
+                    instance_id: 1,
+                    frame: 0,
+                    target: Target::Asset(1),
+                    transform: Transform2D::IDENTITY,
+                    tween: Tween::None,
+                    fx: Default::default(),
+                }],
+            }],
+        });
+
+        // Placement 0: direct bitmap at (10, 10)
+        project.q0rgs[0].layers[0].push_placement(Placement {
+            pivot: None,
+            instance_id: 1,
+            frame: 0,
+            target: Target::Asset(1),
+            transform: Transform2D {
+                tx: 10.0,
+                ty: 10.0,
+                ..Transform2D::IDENTITY
+            },
+            tween: Tween::None,
+            fx: Default::default(),
+        });
+        // Placement 1: opacity=0 q0rg containing the bitmap at (50, 10)
+        project.q0rgs[0].layers[0].push_placement(Placement {
+            pivot: None,
+            instance_id: 2,
+            frame: 0,
+            target: Target::Q0rg(2),
+            transform: Transform2D {
+                tx: 50.0,
+                ty: 10.0,
+                ..Transform2D::IDENTITY
+            },
+            tween: Tween::None,
+            fx: q0s_format::v2::PlacementFx {
+                opacity: 0.0,
+                ..Default::default()
+            },
+        });
+
+        // Direct bitmap on stage:
+        assert_eq!(
+            hit_test_selectable_placement(&project, 1, 0, Vec2::new(13.0, 13.0)),
+            None,
+            "transparent alpha=0 corner of direct bitmap must not hit"
+        );
+        assert_eq!(
+            hit_test_selectable_placement(&project, 1, 0, Vec2::new(25.0, 15.0)),
+            Some((1, 0)),
+            "alpha=1 pixel of direct bitmap must hit"
+        );
+        assert_eq!(
+            hit_test_selectable_placement(&project, 1, 0, Vec2::new(20.0, 25.0)),
+            Some((1, 0)),
+            "alpha=255 pixel of direct bitmap must hit"
+        );
+
+        // Opacity=0 q0rg containing the bitmap:
+        assert_eq!(
+            hit_test_selectable_placement(&project, 1, 0, Vec2::new(53.0, 13.0)),
+            None,
+            "transparent bitmap pixel inside opacity=0 q0rg must not hit"
+        );
+        assert_eq!(
+            hit_test_selectable_placement(&project, 1, 0, Vec2::new(65.0, 15.0)),
+            Some((1, 1)),
+            "alpha=1 bitmap pixel inside opacity=0 q0rg must hit (ignoring q0rg opacity)"
+        );
     }
 }

@@ -1,4 +1,7 @@
 //! Small, font-independent controls shared by the editor's working panels.
+pub(crate) mod pasteboard;
+mod surfaces;
+
 use egui::epaint::CubicBezierShape;
 use egui::{pos2, vec2, Color32, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, Ui};
 
@@ -271,6 +274,72 @@ pub(crate) struct Chrome {
     pub selected: [Color32; 2],
     pub accent: Color32,
     pub text: Color32,
+    pub stroke_dark: Color32,
+    pub panel_flat: Color32,
+    pub window_flat: Color32,
+    pub deep_flat: Color32,
+    pub dark: bool,
+    pub ui_style: crate::settings::UiStyle,
+    pub surface: crate::settings::SurfaceStyle,
+    pub timeline_style: crate::settings::TimelineStyle,
+    pub toolbar_style: crate::settings::ToolbarStyle,
+    pub stage_style: crate::settings::StageStyle,
+    pub ui_density: crate::settings::UiDensity,
+    pub panel_borders: crate::settings::PanelBorders,
+    pub control_shape: crate::settings::ControlShape,
+}
+
+/// Paint a classic 3D chisel bevel along the inner edges of `rect`.
+pub(crate) fn paint_bevel(
+    painter: &Painter,
+    rect: Rect,
+    sunken: bool,
+    double: bool,
+    dark_theme: bool,
+    stroke_dark: Color32,
+) {
+    let hi = if dark_theme {
+        Color32::from_white_alpha(48)
+    } else {
+        Color32::from_white_alpha(200)
+    };
+    let lo = if stroke_dark == Color32::TRANSPARENT {
+        Color32::from_black_alpha(if dark_theme { 130 } else { 85 })
+    } else {
+        stroke_dark
+    };
+    let (tl, br) = if sunken { (lo, hi) } else { (hi, lo) };
+    let r = rect.shrink(0.5);
+    if r.width() <= 1.0 || r.height() <= 1.0 {
+        return;
+    }
+    painter.line_segment([r.left_top(), r.right_top()], Stroke::new(1.0_f32, tl));
+    painter.line_segment([r.left_top(), r.left_bottom()], Stroke::new(1.0_f32, tl));
+    painter.line_segment(
+        [r.left_bottom(), r.right_bottom()],
+        Stroke::new(1.0_f32, br),
+    );
+    painter.line_segment([r.right_top(), r.right_bottom()], Stroke::new(1.0_f32, br));
+    if double {
+        let r2 = rect.shrink(1.5);
+        if r2.width() > 2.0 && r2.height() > 2.0 {
+            let (tl2, br2) = if sunken {
+                (Color32::from_black_alpha(60), hi.gamma_multiply(0.55))
+            } else {
+                (hi.gamma_multiply(0.5), Color32::from_black_alpha(55))
+            };
+            painter.line_segment([r2.left_top(), r2.right_top()], Stroke::new(1.0_f32, tl2));
+            painter.line_segment([r2.left_top(), r2.left_bottom()], Stroke::new(1.0_f32, tl2));
+            painter.line_segment(
+                [r2.left_bottom(), r2.right_bottom()],
+                Stroke::new(1.0_f32, br2),
+            );
+            painter.line_segment(
+                [r2.right_top(), r2.right_bottom()],
+                Stroke::new(1.0_f32, br2),
+            );
+        }
+    }
 }
 
 impl Chrome {
@@ -318,6 +387,16 @@ pub(crate) fn gradient_shape(
     if top == bottom || rect.height() <= 0.0 || rect.width() <= 0.0 {
         return Shape::rect_filled(rect, rounding, top);
     }
+    if rounding == egui::Rounding::ZERO {
+        let mut mesh = egui::epaint::Mesh::default();
+        mesh.colored_vertex(rect.left_top(), top);
+        mesh.colored_vertex(rect.right_top(), top);
+        mesh.colored_vertex(rect.right_bottom(), bottom);
+        mesh.colored_vertex(rect.left_bottom(), bottom);
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(0, 2, 3);
+        return Shape::mesh(mesh);
+    }
     let mut outline = Vec::new();
     egui::epaint::tessellator::path::rounded_rectangle(&mut outline, rect, rounding);
     let mut tessellator = egui::epaint::Tessellator::new(
@@ -349,100 +428,359 @@ pub(crate) fn paint_gradient(painter: &Painter, rect: Rect, rounding: f32, stops
 /// clip rect is not the panel, it reaches over the panels above).
 pub(crate) fn paint_bar(ui: &Ui) {
     let chrome = chrome(ui.ctx());
-    if chrome.enabled {
-        let margin = egui::Frame::side_top_panel(ui.style()).inner_margin;
-        let content = ui.max_rect();
-        let panel = Rect::from_min_max(
-            content.min - vec2(margin.left, margin.top),
-            content.max + vec2(margin.right, margin.bottom),
-        );
-        paint_gradient(ui.painter(), panel, 0.0, chrome.bar);
-    }
-}
-
-/// Height of the dock's tab strips; `workspace` sets the dock style from it.
-pub(crate) const TAB_BAR_HEIGHT: f32 = 26.0;
-
-const TAB_BARS_ID: &str = "q0editor_tab_bars";
-
-/// Called first thing inside a docked panel: paints the panel gradient
-/// behind its contents (unless `body` is false) and notes where its tab
-/// strip is, for `paint_tab_bars`.
-pub(crate) fn panel_backdrop(ui: &Ui, body: bool) {
-    let chrome = chrome(ui.ctx());
-    if !chrome.enabled {
-        return;
-    }
-    let rect = ui.clip_rect();
-    if body {
-        paint_gradient(ui.painter(), rect, 0.0, chrome.panel);
-    }
-    let bar = Rect::from_min_max(
-        pos2(rect.left(), rect.top() - TAB_BAR_HEIGHT),
-        pos2(rect.right(), rect.top()),
+    let margin = egui::Frame::side_top_panel(ui.style()).inner_margin;
+    let content = ui.max_rect();
+    let panel = Rect::from_min_max(
+        content.min - vec2(margin.left, margin.top),
+        content.max + vec2(margin.right, margin.bottom),
     );
-    let layer = ui.layer_id();
-    ui.ctx().data_mut(|data| {
-        data.get_temp_mut_or_default::<Vec<(egui::LayerId, Rect)>>(egui::Id::new(TAB_BARS_ID))
-            .push((layer, bar));
-    });
-}
-
-/// Fills `slot`, reserved on `ui`'s layer before the dock drew, with this
-/// frame's tab strips, so they sit under the tabs.
-pub(crate) fn paint_tab_bars(ui: &Ui, slot: egui::layers::ShapeIdx) {
-    let bars: Vec<(egui::LayerId, Rect)> = ui
-        .ctx()
-        .data_mut(|data| data.remove_temp(egui::Id::new(TAB_BARS_ID)))
-        .unwrap_or_default();
-    let chrome = chrome(ui.ctx());
-    if !chrome.enabled {
-        return;
+    chrome.paint_surface(ui.painter(), panel, true);
+    match chrome.ui_style {
+        crate::settings::UiStyle::Modern => {}
+        crate::settings::UiStyle::ClassicFlash | crate::settings::UiStyle::RetroBevel => {
+            let hi = if chrome.dark {
+                Color32::from_white_alpha(28)
+            } else {
+                Color32::from_white_alpha(180)
+            };
+            ui.painter().line_segment(
+                [
+                    pos2(panel.left(), panel.top() + 0.5),
+                    pos2(panel.right(), panel.top() + 0.5),
+                ],
+                Stroke::new(1.0_f32, hi),
+            );
+            ui.painter().line_segment(
+                [
+                    pos2(panel.left(), panel.bottom() - 0.5),
+                    pos2(panel.right(), panel.bottom() - 0.5),
+                ],
+                Stroke::new(1.0_f32, chrome.stroke_dark),
+            );
+        }
+        crate::settings::UiStyle::ProStudio => {
+            ui.painter().line_segment(
+                [
+                    pos2(panel.left(), panel.bottom() - 0.5),
+                    pos2(panel.right(), panel.bottom() - 0.5),
+                ],
+                Stroke::new(1.0_f32, chrome.stroke_dark),
+            );
+        }
+        crate::settings::UiStyle::MinimalFlat => {
+            ui.painter().line_segment(
+                [
+                    pos2(panel.left(), panel.bottom() - 0.5),
+                    pos2(panel.right(), panel.bottom() - 0.5),
+                ],
+                Stroke::new(1.0_f32, chrome.stroke_dark.gamma_multiply(0.35)),
+            );
+        }
+        crate::settings::UiStyle::GlassSoft => {
+            let rim = if chrome.dark {
+                Color32::from_white_alpha(24)
+            } else {
+                Color32::from_white_alpha(165)
+            };
+            ui.painter().line_segment(
+                [
+                    pos2(panel.left(), panel.top() + 0.5),
+                    pos2(panel.right(), panel.top() + 0.5),
+                ],
+                Stroke::new(1.0_f32, rim),
+            );
+            ui.painter().line_segment(
+                [
+                    pos2(panel.left(), panel.bottom() - 0.5),
+                    pos2(panel.right(), panel.bottom() - 0.5),
+                ],
+                Stroke::new(1.0_f32, chrome.stroke_dark.gamma_multiply(0.45)),
+            );
+        }
+        crate::settings::UiStyle::Industrial => {
+            ui.painter().line_segment(
+                [
+                    pos2(panel.left(), panel.bottom() - 1.5),
+                    pos2(panel.right(), panel.bottom() - 1.5),
+                ],
+                Stroke::new(1.0_f32, chrome.stroke_dark),
+            );
+            ui.painter().line_segment(
+                [
+                    pos2(panel.left(), panel.bottom() - 0.5),
+                    pos2(panel.right(), panel.bottom() - 0.5),
+                ],
+                Stroke::new(
+                    1.0_f32,
+                    if chrome.dark {
+                        Color32::from_white_alpha(18)
+                    } else {
+                        Color32::from_black_alpha(35)
+                    },
+                ),
+            );
+        }
     }
-    let shapes = bars
-        .into_iter()
-        .filter(|(layer, _)| *layer == ui.layer_id())
-        .map(|(_, rect)| gradient_shape(ui.ctx(), rect, 0.0, chrome.bar))
-        .collect();
-    ui.painter().set(slot, Shape::Vec(shapes));
 }
 
-/// The soft gradient a button wears: the selection, or the hover at
-/// `strength` (0…1, eased in and out by the caller).
+/// Painted before the contents, including the stage toolbar. The canvas
+/// itself covers the backdrop with its own pasteboard.
+pub(crate) fn panel_backdrop(ui: &Ui) {
+    let ch = chrome(ui.ctx());
+    ch.paint_surface(ui.painter(), ui.clip_rect(), false);
+}
+
+fn resolved_control_rounding(chrome: Chrome, default_r: f32, rect: Rect) -> f32 {
+    match chrome.control_shape {
+        crate::settings::ControlShape::Auto => default_r,
+        crate::settings::ControlShape::Sharp => 0.0,
+        crate::settings::ControlShape::Soft => 6.0_f32.min(rect.height() * 0.5),
+        crate::settings::ControlShape::Pill => (rect.height() * 0.5).min(rect.width() * 0.5),
+    }
+}
+
+/// The surface a tool or icon button wears, styled by `chrome.ui_style`.
 fn paint_button_surface(ui: &Ui, rect: Rect, rounding: f32, selected: bool, strength: f32) {
     let chrome = chrome(ui.ctx());
-    if selected {
-        let stops = chrome.pick(chrome.selected, ui.visuals().selection.bg_fill);
-        paint_gradient(ui.painter(), rect, rounding, stops);
-        // A hairline of light along the top edge, and the accent around it.
-        let accent = if chrome.accent == Color32::TRANSPARENT {
-            ui.visuals().selection.bg_fill
-        } else {
-            chrome.accent
-        };
-        ui.painter().rect_stroke(
-            rect,
-            rounding,
-            Stroke::new(1.0_f32, accent.gamma_multiply(0.7)),
-        );
-        ui.painter().line_segment(
-            [
-                pos2(rect.left() + rounding, rect.top() + 1.0),
-                pos2(rect.right() - rounding, rect.top() + 1.0),
-            ],
-            Stroke::new(1.0_f32, Color32::from_white_alpha(28)),
-        );
-    } else if strength > 0.0 {
-        let [top, bottom] = chrome.pick(chrome.hover, ui.visuals().widgets.hovered.weak_bg_fill);
-        paint_gradient(
-            ui.painter(),
-            rect,
-            rounding,
-            [
-                top.gamma_multiply(strength),
-                bottom.gamma_multiply(strength),
-            ],
-        );
+    let accent = if chrome.accent == Color32::TRANSPARENT {
+        ui.visuals().selection.bg_fill
+    } else {
+        chrome.accent
+    };
+    match chrome.ui_style {
+        crate::settings::UiStyle::Modern => {
+            let r = resolved_control_rounding(chrome, rounding, rect);
+            if selected {
+                let stops = chrome.pick(chrome.selected, ui.visuals().selection.bg_fill);
+                paint_gradient(ui.painter(), rect, r, stops);
+                ui.painter()
+                    .rect_stroke(rect, r, Stroke::new(1.0_f32, accent.gamma_multiply(0.7)));
+                if rect.width() > r * 2.0 + 2.0 {
+                    ui.painter().line_segment(
+                        [
+                            pos2(rect.left() + r, rect.top() + 1.0),
+                            pos2(rect.right() - r, rect.top() + 1.0),
+                        ],
+                        Stroke::new(1.0_f32, Color32::from_white_alpha(28)),
+                    );
+                }
+            } else if strength > 0.0 {
+                let [top, bottom] =
+                    chrome.pick(chrome.hover, ui.visuals().widgets.hovered.weak_bg_fill);
+                paint_gradient(
+                    ui.painter(),
+                    rect,
+                    r,
+                    [
+                        top.gamma_multiply(strength),
+                        bottom.gamma_multiply(strength),
+                    ],
+                );
+            }
+        }
+        crate::settings::UiStyle::ClassicFlash => {
+            // Flash 8 / CS3-CS6: sunken bevel well when selected, crisp raised
+            // bevel tile when hovered.
+            let r = resolved_control_rounding(chrome, 1.5, rect);
+            if selected {
+                let well = if chrome.dark {
+                    mix_premultiplied(chrome.deep_flat, accent, 0.22)
+                } else {
+                    mix_premultiplied(chrome.panel_flat, accent, 0.25)
+                };
+                ui.painter().rect_filled(rect, r, well);
+                paint_bevel(
+                    ui.painter(),
+                    rect,
+                    true,
+                    false,
+                    chrome.dark,
+                    chrome.stroke_dark,
+                );
+                // Crisp bottom accent marker bar inside the sunken tool well.
+                ui.painter().rect_filled(
+                    Rect::from_min_max(
+                        pos2(rect.left() + 2.0, rect.bottom() - 2.5),
+                        pos2(rect.right() - 2.0, rect.bottom() - 1.0),
+                    ),
+                    0.0,
+                    accent,
+                );
+            } else if strength > 0.05 {
+                let fill = chrome.pick(chrome.hover, ui.visuals().widgets.hovered.weak_bg_fill);
+                paint_gradient(
+                    ui.painter(),
+                    rect,
+                    r,
+                    [
+                        fill[0].gamma_multiply(strength),
+                        fill[1].gamma_multiply(strength),
+                    ],
+                );
+                paint_bevel(
+                    ui.painter(),
+                    rect,
+                    false,
+                    false,
+                    chrome.dark,
+                    chrome.stroke_dark,
+                );
+            }
+        }
+        crate::settings::UiStyle::ProStudio => {
+            let r = resolved_control_rounding(chrome, 2.0, rect);
+            if selected {
+                let fill = mix_premultiplied(chrome.panel_flat, accent, 0.24);
+                ui.painter().rect_filled(rect, r, fill);
+                ui.painter().rect_stroke(
+                    rect,
+                    r,
+                    Stroke::new(1.0_f32, accent.gamma_multiply(0.85)),
+                );
+                ui.painter().rect_filled(
+                    Rect::from_min_max(
+                        pos2(rect.left() + 1.0, rect.top() + 3.0),
+                        pos2(rect.left() + 3.0, rect.bottom() - 3.0),
+                    ),
+                    0.0,
+                    accent,
+                );
+            } else if strength > 0.05 {
+                ui.painter().rect_filled(
+                    rect,
+                    r,
+                    chrome.panel_flat.gamma_multiply(0.55 * strength),
+                );
+                ui.painter().rect_stroke(
+                    rect,
+                    r,
+                    Stroke::new(1.0_f32, chrome.stroke_dark.gamma_multiply(strength)),
+                );
+            }
+        }
+        crate::settings::UiStyle::RetroBevel => {
+            // Macromedia MX / Win2000 hard 3D double-bevel button.
+            let r = resolved_control_rounding(chrome, 0.0, rect);
+            if selected {
+                let well = mix_premultiplied(chrome.deep_flat, accent, 0.28);
+                ui.painter().rect_filled(rect, r, well);
+                paint_bevel(
+                    ui.painter(),
+                    rect,
+                    true,
+                    true,
+                    chrome.dark,
+                    chrome.stroke_dark,
+                );
+            } else if strength > 0.05 {
+                ui.painter()
+                    .rect_filled(rect, r, chrome.panel_flat.gamma_multiply(strength));
+                paint_bevel(
+                    ui.painter(),
+                    rect,
+                    false,
+                    true,
+                    chrome.dark,
+                    chrome.stroke_dark,
+                );
+            } else {
+                ui.painter()
+                    .rect_filled(rect, r, chrome.panel_flat.gamma_multiply(0.45));
+                paint_bevel(
+                    ui.painter(),
+                    rect,
+                    false,
+                    false,
+                    chrome.dark,
+                    chrome.stroke_dark,
+                );
+            }
+        }
+        crate::settings::UiStyle::MinimalFlat => {
+            let r = resolved_control_rounding(chrome, 4.0, rect);
+            if selected {
+                let fill = mix_premultiplied(chrome.window_flat, accent, 0.26);
+                ui.painter().rect_filled(rect, r, fill);
+            } else if strength > 0.03 {
+                let wash = mix_premultiplied(chrome.window_flat, chrome.text, 0.09);
+                ui.painter()
+                    .rect_filled(rect, r, wash.gamma_multiply(strength));
+            }
+        }
+        crate::settings::UiStyle::GlassSoft => {
+            let r = resolved_control_rounding(chrome, rounding.max(7.5), rect);
+            let rim = if chrome.dark {
+                Color32::from_white_alpha(50)
+            } else {
+                Color32::from_white_alpha(190)
+            };
+            if selected {
+                let stops = [
+                    mix_premultiplied(chrome.panel_flat, accent, 0.36),
+                    mix_premultiplied(chrome.window_flat, accent, 0.22),
+                ];
+                paint_gradient(ui.painter(), rect, r, stops);
+                ui.painter().rect_stroke(
+                    rect,
+                    r,
+                    Stroke::new(1.0_f32, accent.gamma_multiply(0.75)),
+                );
+                if rect.width() > r * 1.6 + 4.0 {
+                    ui.painter().line_segment(
+                        [
+                            pos2(rect.left() + r * 0.7, rect.top() + 1.2),
+                            pos2(rect.right() - r * 0.7, rect.top() + 1.2),
+                        ],
+                        Stroke::new(1.0_f32, rim),
+                    );
+                }
+            } else if strength > 0.03 {
+                let fill = mix_premultiplied(
+                    chrome.panel_flat,
+                    Color32::WHITE,
+                    if chrome.dark { 0.08 } else { 0.35 },
+                );
+                ui.painter()
+                    .rect_filled(rect, r, fill.gamma_multiply(0.75 * strength));
+                ui.painter().rect_stroke(
+                    rect,
+                    r,
+                    Stroke::new(1.0_f32, rim.gamma_multiply(0.55 * strength)),
+                );
+            }
+        }
+        crate::settings::UiStyle::Industrial => {
+            let r = resolved_control_rounding(chrome, 1.0, rect);
+            if selected {
+                let well = mix_premultiplied(chrome.deep_flat, accent, 0.16);
+                ui.painter().rect_filled(rect, r, well);
+                ui.painter()
+                    .rect_stroke(rect, r, Stroke::new(1.0_f32, chrome.stroke_dark));
+                // Glowing hardware LED strip across the top of the keycap.
+                ui.painter().rect_filled(
+                    Rect::from_min_max(
+                        pos2(rect.left() + 2.0, rect.top() + 1.0),
+                        pos2(rect.right() - 2.0, rect.top() + 3.0),
+                    ),
+                    0.0,
+                    accent,
+                );
+            } else if strength > 0.05 {
+                ui.painter()
+                    .rect_filled(rect, r, chrome.deep_flat.gamma_multiply(0.6 * strength));
+                ui.painter().rect_stroke(
+                    rect,
+                    r,
+                    Stroke::new(1.0_f32, accent.gamma_multiply(0.55 * strength)),
+                );
+            } else {
+                ui.painter().rect_stroke(
+                    rect,
+                    r,
+                    Stroke::new(1.0_f32, chrome.stroke_dark.gamma_multiply(0.4)),
+                );
+            }
+        }
     }
 }
 
@@ -709,28 +1047,81 @@ fn paint_switch(ui: &Ui, response: &Response, rect: Rect, on: bool, mixed: bool)
         .circle_filled(pos2(x, rect.center().y), radius - 3.0, knob);
 }
 
-/// A section title in an inspector panel: an accent tick and the title.
+/// A section title in an inspector panel, styled by `chrome.ui_style`.
 /// Put buttons after it in the same row when the section has actions.
 pub(crate) fn section_title(ui: &mut Ui, title: &str) -> Response {
     let color = ui.visuals().strong_text_color();
-    let galley =
-        ui.painter()
-            .layout_no_wrap(title.to_owned(), egui::FontId::proportional(13.5), color);
-    let size = vec2(galley.size().x + 10.0, galley.size().y.max(18.0));
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let galley = ui.painter().layout_no_wrap(title.to_owned(), font, color);
+    let size = vec2(galley.size().x + 12.0, galley.size().y.max(18.0));
     let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
     if ui.is_rect_visible(rect) {
-        let tick =
-            Rect::from_center_size(pos2(rect.left() + 1.5, rect.center().y), vec2(3.0, 12.0));
-        ui.painter().rect_filled(tick, 1.5, accent(ui));
-        let at = pos2(rect.left() + 10.0, rect.center().y - galley.size().y * 0.5);
-        ui.painter().galley(at, galley, color);
+        let ch = chrome(ui.ctx());
+        match ch.ui_style {
+            crate::settings::UiStyle::Modern => {
+                let tick = Rect::from_center_size(
+                    pos2(rect.left() + 1.5, rect.center().y),
+                    vec2(3.0, 12.0),
+                );
+                ui.painter().rect_filled(tick, 1.5, accent(ui));
+                let at = pos2(rect.left() + 10.0, rect.center().y - galley.size().y * 0.5);
+                ui.painter().galley(at, galley, color);
+            }
+            crate::settings::UiStyle::ClassicFlash | crate::settings::UiStyle::RetroBevel => {
+                // Classic Flash small right-pointing disclosure triangle before title.
+                let cy = rect.center().y;
+                let lx = rect.left() + 2.0;
+                ui.painter().add(Shape::convex_polygon(
+                    vec![pos2(lx, cy - 3.5), pos2(lx + 5.0, cy), pos2(lx, cy + 3.5)],
+                    accent(ui),
+                    Stroke::NONE,
+                ));
+                let at = pos2(rect.left() + 11.0, cy - galley.size().y * 0.5);
+                ui.painter().galley(at, galley, color);
+            }
+            crate::settings::UiStyle::ProStudio => {
+                let tick = Rect::from_center_size(
+                    pos2(rect.left() + 1.5, rect.center().y),
+                    vec2(2.0, 14.0),
+                );
+                ui.painter().rect_filled(tick, 0.0, accent(ui));
+                let at = pos2(rect.left() + 8.0, rect.center().y - galley.size().y * 0.5);
+                ui.painter().galley(at, galley, color);
+            }
+            crate::settings::UiStyle::MinimalFlat => {
+                ui.painter().circle_filled(
+                    pos2(rect.left() + 3.0, rect.center().y),
+                    2.4,
+                    accent(ui),
+                );
+                let at = pos2(rect.left() + 10.0, rect.center().y - galley.size().y * 0.5);
+                ui.painter().galley(at, galley, color);
+            }
+            crate::settings::UiStyle::GlassSoft => {
+                let pill = Rect::from_center_size(
+                    pos2(rect.left() + 2.5, rect.center().y),
+                    vec2(4.0, 12.0),
+                );
+                ui.painter().rect_filled(pill, 2.0, accent(ui));
+                let at = pos2(rect.left() + 10.0, rect.center().y - galley.size().y * 0.5);
+                ui.painter().galley(at, galley, color);
+            }
+            crate::settings::UiStyle::Industrial => {
+                let led = Rect::from_center_size(
+                    pos2(rect.left() + 3.0, rect.center().y),
+                    vec2(4.5, 4.5),
+                );
+                ui.painter().rect_filled(led, 0.0, accent(ui));
+                let at = pos2(rect.left() + 10.0, rect.center().y - galley.size().y * 0.5);
+                ui.painter().galley(at, galley, color);
+            }
+        }
     }
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, title));
     response
 }
 
-/// Opens a section of an inspector panel: the title, then a hairline to
-/// the panel's edge. It stands in for a bold label after a separator.
+/// Opens a section of an inspector panel, styled by `chrome.ui_style`.
 pub(crate) fn section_header(ui: &mut Ui, title: &str) {
     // In a row, a rule to the edge would push what follows past it, and a
     // window sized to its contents would widen every frame to fit.
@@ -738,18 +1129,200 @@ pub(crate) fn section_header(ui: &mut Ui, title: &str) {
         section_title(ui, title);
         return;
     }
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        section_title(ui, title);
-        let width = ui.available_width().max(0.0);
-        let (rect, _) = ui.allocate_exact_size(vec2(width, 18.0), Sense::hover());
-        ui.painter().hline(
-            rect.x_range(),
-            rect.center().y.round() + 0.5,
-            ui.visuals().widgets.noninteractive.bg_stroke,
-        );
-    });
-    ui.add_space(2.0);
+    let ch = chrome(ui.ctx());
+    match ch.ui_style {
+        crate::settings::UiStyle::Modern => {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                section_title(ui, title);
+                let width = ui.available_width().max(0.0);
+                let (rect, _) = ui.allocate_exact_size(vec2(width, 18.0), Sense::hover());
+                ui.painter().hline(
+                    rect.x_range(),
+                    rect.center().y.round() + 0.5,
+                    ui.visuals().widgets.noninteractive.bg_stroke,
+                );
+            });
+            ui.add_space(2.0);
+        }
+        crate::settings::UiStyle::ClassicFlash => {
+            // Classic Macromedia/Flash CS3-CS6 full-width shaded inspector header bar.
+            ui.add_space(5.0);
+            let font = egui::TextStyle::Body.resolve(ui.style());
+            let color = ui.visuals().strong_text_color();
+            let galley = ui.painter().layout_no_wrap(title.to_owned(), font, color);
+            let height = (galley.size().y + 6.0).max(21.0);
+            let width = ui.available_width().max(galley.size().x + 20.0);
+            let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+            if ui.is_rect_visible(rect) {
+                let stops = ch.pick(ch.bar, ch.panel_flat);
+                paint_gradient(ui.painter(), rect, 1.0, stops);
+                paint_bevel(ui.painter(), rect, false, false, ch.dark, ch.stroke_dark);
+                let cy = rect.center().y;
+                let lx = rect.left() + 6.0;
+                ui.painter().add(Shape::convex_polygon(
+                    vec![pos2(lx, cy - 3.5), pos2(lx + 5.0, cy), pos2(lx, cy + 3.5)],
+                    accent(ui),
+                    Stroke::NONE,
+                ));
+                ui.painter().galley(
+                    pos2(rect.left() + 16.0, cy - galley.size().y * 0.5),
+                    galley,
+                    color,
+                );
+            }
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, title));
+            ui.add_space(3.0);
+        }
+        crate::settings::UiStyle::ProStudio => {
+            // Crisp recessed studio subheader strip with left accent bar and bottom rule.
+            ui.add_space(5.0);
+            let font = egui::TextStyle::Body.resolve(ui.style());
+            let color = ui.visuals().strong_text_color();
+            let galley = ui.painter().layout_no_wrap(title.to_owned(), font, color);
+            let height = (galley.size().y + 5.0).max(20.0);
+            let width = ui.available_width().max(galley.size().x + 16.0);
+            let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+            if ui.is_rect_visible(rect) {
+                ui.painter().rect_filled(
+                    rect,
+                    0.0,
+                    mix_premultiplied(ch.window_flat, ch.panel_flat, 0.65),
+                );
+                ui.painter().rect_filled(
+                    Rect::from_min_max(rect.left_top(), pos2(rect.left() + 3.0, rect.bottom())),
+                    0.0,
+                    accent(ui),
+                );
+                ui.painter().hline(
+                    rect.x_range(),
+                    rect.bottom() - 0.5,
+                    Stroke::new(1.0_f32, ch.stroke_dark),
+                );
+                ui.painter().galley(
+                    pos2(rect.left() + 9.0, rect.center().y - galley.size().y * 0.5),
+                    galley,
+                    color,
+                );
+            }
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, title));
+            ui.add_space(3.0);
+        }
+        crate::settings::UiStyle::RetroBevel => {
+            // Bold classic MX / Win2000 title bar filled with the theme's accent.
+            ui.add_space(5.0);
+            let font = egui::TextStyle::Body.resolve(ui.style());
+            let bar_accent = accent(ui);
+            let ink = crate::theme::on_accent(bar_accent);
+            let galley = ui.painter().layout_no_wrap(title.to_owned(), font, ink);
+            let height = (galley.size().y + 5.0).max(20.0);
+            let width = ui.available_width().max(galley.size().x + 16.0);
+            let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+            if ui.is_rect_visible(rect) {
+                let stops = [
+                    mix_premultiplied(bar_accent, Color32::WHITE, 0.14),
+                    mix_premultiplied(bar_accent, Color32::BLACK, 0.18),
+                ];
+                paint_gradient(ui.painter(), rect, 0.0, stops);
+                paint_bevel(ui.painter(), rect, false, false, ch.dark, ch.stroke_dark);
+                ui.painter().galley(
+                    pos2(rect.left() + 7.0, rect.center().y - galley.size().y * 0.5),
+                    galley,
+                    ink,
+                );
+            }
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, title));
+            ui.add_space(3.0);
+        }
+        crate::settings::UiStyle::MinimalFlat => {
+            // Swiss flat hairline header with quiet bottom rule and accent dot.
+            ui.add_space(7.0);
+            let font = egui::TextStyle::Body.resolve(ui.style());
+            let color = ui.visuals().strong_text_color();
+            let galley = ui.painter().layout_no_wrap(title.to_owned(), font, color);
+            let height = (galley.size().y + 6.0).max(20.0);
+            let width = ui.available_width().max(galley.size().x + 16.0);
+            let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+            if ui.is_rect_visible(rect) {
+                let cy = rect.center().y - 1.5;
+                ui.painter()
+                    .circle_filled(pos2(rect.left() + 3.0, cy), 2.3, accent(ui));
+                ui.painter().galley(
+                    pos2(rect.left() + 10.0, cy - galley.size().y * 0.5),
+                    galley,
+                    color,
+                );
+                ui.painter().hline(
+                    rect.x_range(),
+                    rect.bottom() - 0.5,
+                    Stroke::new(1.0_f32, ch.stroke_dark.gamma_multiply(0.35)),
+                );
+            }
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, title));
+            ui.add_space(3.0);
+        }
+        crate::settings::UiStyle::GlassSoft => {
+            // Rounded frosted capsule header with luminous specular top highlight.
+            ui.add_space(6.0);
+            let font = egui::TextStyle::Body.resolve(ui.style());
+            let color = ui.visuals().strong_text_color();
+            let galley = ui.painter().layout_no_wrap(title.to_owned(), font, color);
+            let height = (galley.size().y + 7.0).max(22.0);
+            let width = ui.available_width().max(galley.size().x + 20.0);
+            let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+            if ui.is_rect_visible(rect) {
+                let r = 7.0_f32;
+                let tint = mix_premultiplied(ch.panel_flat, accent(ui), 0.14);
+                ui.painter().rect_filled(rect, r, tint);
+                let rim = if ch.dark {
+                    Color32::from_white_alpha(38)
+                } else {
+                    Color32::from_white_alpha(180)
+                };
+                ui.painter()
+                    .rect_stroke(rect, r, Stroke::new(1.0_f32, rim.gamma_multiply(0.55)));
+                let pill = Rect::from_center_size(
+                    pos2(rect.left() + 7.5, rect.center().y),
+                    vec2(3.5, 11.0),
+                );
+                ui.painter().rect_filled(pill, 1.75, accent(ui));
+                ui.painter().galley(
+                    pos2(rect.left() + 15.0, rect.center().y - galley.size().y * 0.5),
+                    galley,
+                    color,
+                );
+            }
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, title));
+            ui.add_space(3.0);
+        }
+        crate::settings::UiStyle::Industrial => {
+            // Recessed broadcast console bar with square accent status LED.
+            ui.add_space(5.0);
+            let font = egui::TextStyle::Body.resolve(ui.style());
+            let color = ui.visuals().strong_text_color();
+            let galley = ui.painter().layout_no_wrap(title.to_owned(), font, color);
+            let height = (galley.size().y + 5.0).max(20.0);
+            let width = ui.available_width().max(galley.size().x + 18.0);
+            let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+            if ui.is_rect_visible(rect) {
+                ui.painter().rect_filled(rect, 0.0, ch.deep_flat);
+                ui.painter()
+                    .rect_stroke(rect, 0.0, Stroke::new(1.0_f32, ch.stroke_dark));
+                let led = Rect::from_center_size(
+                    pos2(rect.left() + 7.5, rect.center().y),
+                    vec2(4.5, 4.5),
+                );
+                ui.painter().rect_filled(led, 0.0, accent(ui));
+                ui.painter().galley(
+                    pos2(rect.left() + 15.0, rect.center().y - galley.size().y * 0.5),
+                    galley,
+                    color,
+                );
+            }
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, title));
+            ui.add_space(3.0);
+        }
+    }
 }
 
 /// Spacing for the inspector panels (Properties, Library): a little more

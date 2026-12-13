@@ -58,7 +58,7 @@ impl ShellHost {
                 RuntimeAction::GoRun(_) | RuntimeAction::GoStop(_) => {
                     log.push("timeline actions are unavailable in q0shell".to_string());
                 }
-                RuntimeAction::SceneSwitch { .. } => {
+                RuntimeAction::ScenePose { .. } | RuntimeAction::SceneSwitch { .. } => {
                     log.push("scene actions are unavailable in q0shell".to_string());
                 }
                 RuntimeAction::RigSetPosition { .. }

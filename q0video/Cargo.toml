@@ -8,9 +8,10 @@ repository.workspace = true
 homepage.workspace = true
 description = "q0v container and MP4 import/export support for q0idmation."
 [dependencies]
-image = { version = "0.24.9", default-features = false, features = ["png"] }
+image = { version = "0.24.9", default-features = false, features = ["png", "gif"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 symphonia = { version = "0.5.5", default-features = false, features = ["mp3", "flac", "ogg", "vorbis", "wav", "pcm"] }
+rusty_h264 = { version = "0.17.4", default-features = false, features = ["std", "asm"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [

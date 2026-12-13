@@ -191,6 +191,7 @@ pub enum Tool {
     Line,
     Rectangle,
     Oval,
+    Polygon,
     Bucket,
     Eyedropper,
     Text,
@@ -198,7 +199,7 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [Tool; 16] = [
+    pub const ALL: [Tool; 17] = [
         Tool::Select,
         Tool::Lasso,
         Tool::Hand,
@@ -211,6 +212,7 @@ impl Tool {
         Tool::Line,
         Tool::Rectangle,
         Tool::Oval,
+        Tool::Polygon,
         Tool::Bucket,
         Tool::Eyedropper,
         Tool::Text,
@@ -231,6 +233,7 @@ impl Tool {
             Tool::Line => "Line",
             Tool::Rectangle => "Rectangle",
             Tool::Oval => "Oval",
+            Tool::Polygon => "Polygon",
             Tool::Bucket => "Paint Bucket",
             Tool::Eyedropper => "Eyedropper",
             Tool::Text => "Text",
@@ -252,6 +255,7 @@ impl Tool {
             Tool::Line => "N",
             Tool::Rectangle => "R",
             Tool::Oval => "O",
+            Tool::Polygon => "Shift+R",
             Tool::Bucket => "K",
             Tool::Eyedropper => "I",
             Tool::Text => "T",
@@ -1143,6 +1147,7 @@ pub struct Session {
     pub selection_history_gesture: Option<(HistoryPivotState, bool)>,
     pub(crate) frame_edit_gesture: Option<crate::frame_edit::Gesture>,
     pub(crate) frame_edit_selection: Vec<crate::frame_edit::FrameRef>,
+    pub(crate) frame_edit_clip: Option<crate::frame_edit::FrameEditClip>,
     #[allow(clippy::type_complexity)]
     pub symbol_edit_click: Option<(u16, Option<(u16, usize)>, f64, egui::Pos2)>,
     pub timeline_horizontal_scroll: f32,
@@ -1184,6 +1189,8 @@ pub struct Session {
     pub last_held_key: Option<f64>,
     /// Whether this hold already recorded a keyframe, and so an undo step.
     pub held_run_keyed: bool,
+    /// Whether live audio preview is currently playing for an active `record_held` drag.
+    pub record_held_audio_active: bool,
     pub last_tick: Instant,
     /// Persistent q0lang state for editor playback preview. Scrubbing does not
     /// execute it; playback/frame-runtime transitions do.
@@ -1193,12 +1200,18 @@ pub struct Session {
     pub preview_frame_script_entries: u64,
     pub preview_audio_resync_needed: bool,
     pub audio_scrubbing: bool,
+    /// True while the user is actively dragging the timeline playhead or
+    /// sweeping frames on the timeline so heavy video decodes stay off the UI thread.
+    pub timeline_scrubbing: bool,
     pub status: String,
     pub stroke_color: Rgba,
     /// The stroke is none: closed shapes get their fill alone, and lines,
     /// which are nothing but stroke, are not drawn. `stroke_color` is kept.
     pub stroke_none: bool,
     pub stroke_width: f32,
+    pub polygon_sides: u8,
+    pub polygon_star: bool,
+    pub polygon_star_inset: f32,
     /// `None` when the fill is none.
     pub fill_color: Option<Rgba>,
     /// The fill colour put away while the fill is none, so turning it back
@@ -1383,6 +1396,7 @@ impl Session {
             self.selection_history_gesture = None;
             self.frame_edit_gesture = None;
             self.frame_edit_selection.clear();
+            self.frame_edit_clip = None;
             self.symbol_edit_click = None;
             self.transform_pivot = None;
             self.reconcile_with(project);
@@ -1404,6 +1418,7 @@ impl Session {
         self.selection_history_gesture = None;
         self.frame_edit_gesture = None;
         self.frame_edit_selection.clear();
+        self.frame_edit_clip = None;
         self.symbol_edit_click = None;
         self.reconcile_with(project);
         self.transform_pivot = state
@@ -1489,6 +1504,7 @@ impl Session {
             selection_history_gesture: None,
             frame_edit_gesture: None,
             frame_edit_selection: Vec::new(),
+            frame_edit_clip: None,
             symbol_edit_click: None,
             pending_raw_edit: None,
             timeline_horizontal_scroll: 0.0,
@@ -1521,6 +1537,7 @@ impl Session {
             record_held: false,
             last_held_key: None,
             held_run_keyed: false,
+            record_held_audio_active: false,
             last_tick: Instant::now(),
             preview_q0lang_runtime: q0s_format::q0lang::runtime::Runtime::new(),
             preview_q0lang_initialized: false,
@@ -1528,10 +1545,14 @@ impl Session {
             preview_frame_script_entries: 0,
             preview_audio_resync_needed: false,
             audio_scrubbing: true,
+            timeline_scrubbing: false,
             status: "ready".to_string(),
             stroke_color: DEFAULT_STROKE,
             stroke_none: false,
             stroke_width: 1.0,
+            polygon_sides: 5,
+            polygon_star: false,
+            polygon_star_inset: 0.5,
             // Shapes come with a fill and a stroke, as in Animate.
             fill_color: Some(DEFAULT_FILL),
             fill_kept: DEFAULT_FILL,
@@ -2004,17 +2025,24 @@ impl Session {
         }
         let frame = self.current_frame;
         let current_q0rg_id = self.current_q0rg_id;
-        let placement_on_current_frame = |r: PlacementRef| {
-            r.q0rg_id == current_q0rg_id
-                && project
-                    .q0rgs
-                    .iter()
-                    .find(|q| q.q0rg_id == r.q0rg_id)
-                    .and_then(|q| q.layers.iter().find(|l| l.layer_id == r.layer_id))
-                    .map(|layer| {
-                        crate::render::placement_is_active_at(layer, r.placement_idx, frame)
-                    })
-                    .unwrap_or(false)
+        let current_q0rg = project.q0rgs.iter().find(|q| q.q0rg_id == current_q0rg_id);
+        let mut active_keyframes = std::collections::BTreeMap::<u16, Option<u16>>::new();
+        let mut placement_on_current_frame = |r: PlacementRef| {
+            if r.q0rg_id != current_q0rg_id {
+                return false;
+            }
+            let Some(layer) =
+                current_q0rg.and_then(|q| q.layers.iter().find(|l| l.layer_id == r.layer_id))
+            else {
+                return false;
+            };
+            let Some(placement) = layer.placements.get(r.placement_idx) else {
+                return false;
+            };
+            let keyframe = *active_keyframes
+                .entry(r.layer_id)
+                .or_insert_with(|| crate::render::layer_active_keyframe_at(layer, frame));
+            keyframe == Some(placement.frame)
         };
 
         let selection_is_already_valid = match &self.selection {

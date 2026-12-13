@@ -1,17 +1,36 @@
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
 
+use crate::h264::{premultiply_srgb_rgba, H264DecoderCache, H264_DECODER_SLOTS};
+
 pub const MAGIC: [u8; 4] = *b"Q0V\0";
-pub const VERSION: u16 = 2;
+pub const VERSION: u16 = 3;
 pub const MEDIA_TICKS_PER_SECOND: u64 = 10_000_000;
 const HEADER_SIZE: u64 = 80;
 const INDEX_ENTRY_SIZE: u64 = 24;
 const FLAG_VIDEO: u16 = 1;
 const FLAG_AUDIO: u16 = 2;
+
+/// Frame index flag: this frame is an independent IDR keyframe (carries SPS+PPS).
+pub const FRAME_FLAG_KEYFRAME: u32 = 1;
+/// Frame index flag: this frame repeats the previous reconstructed picture
+/// without storing or decoding another bitstream access unit.
+pub const FRAME_FLAG_REPEAT: u32 = 2;
+const KNOWN_FRAME_FLAGS: u32 = FRAME_FLAG_KEYFRAME | FRAME_FLAG_REPEAT;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoCodec {
+    /// Lossless PNG per frame (v1/v2 legacy & explicit lossless).
+    Png = 0,
+    /// Inter-frame H.264 Annex-B (opaque BT.601 full-range YUV420, no B-frames).
+    H264 = 1,
+    /// Inter-frame H.264 color + companion grayscale H.264 alpha per frame.
+    H264Alpha = 2,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioCodec {
@@ -24,10 +43,21 @@ fn audio_codec(bytes: &[u8]) -> Result<AudioCodec, String> {
     let version = read_u16(bytes, 4)?;
     let codec = read_u32(bytes, 36)?;
     match (version, codec) {
-        (1 | 2, 0) => Ok(AudioCodec::Pcm16),
-        (2, 1) => Ok(AudioCodec::DeflatePcm16),
-        (2, 2) => Ok(AudioCodec::Source),
+        (1..=3, 0) => Ok(AudioCodec::Pcm16),
+        (2 | 3, 1) => Ok(AudioCodec::DeflatePcm16),
+        (2 | 3, 2) => Ok(AudioCodec::Source),
         _ => Err("unsupported q0v audio codec".into()),
+    }
+}
+
+fn video_codec(bytes: &[u8]) -> Result<VideoCodec, String> {
+    let version = read_u16(bytes, 4)?;
+    let codec = read_u32(bytes, 72)?;
+    match (version, codec) {
+        (1..=3, 0) => Ok(VideoCodec::Png),
+        (3, 1) => Ok(VideoCodec::H264),
+        (3, 2) => Ok(VideoCodec::H264Alpha),
+        _ => Err("unsupported q0v video codec".into()),
     }
 }
 
@@ -130,6 +160,10 @@ pub fn probe_header(bytes: &[u8]) -> Result<Q0vHeader, String> {
     if !audio && codec != AudioCodec::Pcm16 {
         return Err("q0v has an audio codec without audio".into());
     }
+    let v_codec = video_codec(bytes)?;
+    if !video && v_codec != VideoCodec::Png {
+        return Err("q0v has a video codec without video".into());
+    }
     let audio_bits = read_u16(bytes, 34)?;
     if audio && audio_bits != 16 {
         return Err("q0v audio must be signed 16-bit PCM".to_string());
@@ -152,6 +186,7 @@ pub struct FrameIndex {
     pub pts_ticks: u64,
     pub offset: u64,
     pub length: u32,
+    pub flags: u32,
 }
 
 /// Encodes one video frame for q0v as small as PNG gets while keeping every
@@ -219,13 +254,12 @@ pub struct Q0vWriter<W: Write + Seek> {
     writer: W,
     spec: Q0vSpec,
     frames: Vec<FrameIndex>,
-    /// Payloads already in the file. A frame that repeats one points at it
-    /// instead of storing it again; every index entry still names one whole
-    /// PNG, so seeking stays a single decode.
+    /// Payloads already in the file (used for PNG deduplication).
     stored: HashMap<PayloadKey, (u64, u32)>,
     audio_offset: Option<u64>,
     audio_samples_per_channel: u64,
     audio_codec: AudioCodec,
+    video_codec: VideoCodec,
     finished: bool,
 }
 
@@ -247,6 +281,7 @@ impl<W: Write + Seek> Q0vWriter<W> {
             audio_offset: None,
             audio_samples_per_channel: 0,
             audio_codec: AudioCodec::Pcm16,
+            video_codec: VideoCodec::Png,
             finished: false,
         })
     }
@@ -256,6 +291,18 @@ impl<W: Write + Seek> Q0vWriter<W> {
         let mut writer = Self::new(writer, spec)?;
         if spec.audio {
             writer.audio_codec = AudioCodec::DeflatePcm16;
+        }
+        Ok(writer)
+    }
+
+    /// Create a `q0v` writer with an explicit video codec (`H264`, `H264Alpha`,
+    /// or `Png`) and compressed audio when an audio stream is present.
+    pub fn new_video(writer: W, spec: Q0vSpec, video_codec: VideoCodec) -> Result<Self, String> {
+        let mut writer = Self::new_compressed(writer, spec)?;
+        if spec.video {
+            writer.video_codec = video_codec;
+        } else if video_codec != VideoCodec::Png {
+            return Err("cannot set non-default video codec without a video stream".into());
         }
         Ok(writer)
     }
@@ -306,42 +353,95 @@ impl<W: Write + Seek> Q0vWriter<W> {
             .frames
             .last()
             .ok_or_else(|| "q0v has no frame to repeat".to_string())?;
-        let (offset, length) = (previous.offset, previous.length);
-        self.frames.push(FrameIndex {
-            pts_ticks,
-            offset,
-            length,
-        });
-        Ok(())
-    }
-
-    pub fn write_video_frame(&mut self, pts_ticks: u64, png: &[u8]) -> Result<(), String> {
-        self.check_video_frame()?;
-        if png.len() > u32::MAX as usize {
-            return Err("q0v frame payload is too large".to_string());
-        }
-        let key = PayloadKey::of(png);
-        if let Some(&(offset, length)) = self.stored.get(&key) {
+        if self.video_codec == VideoCodec::Png {
+            let (offset, length) = (previous.offset, previous.length);
             self.frames.push(FrameIndex {
                 pts_ticks,
                 offset,
                 length,
+                flags: 0,
             });
+        } else {
+            let offset = previous.offset;
+            self.frames.push(FrameIndex {
+                pts_ticks,
+                offset,
+                length: 0,
+                flags: FRAME_FLAG_REPEAT,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn write_video_frame(&mut self, pts_ticks: u64, payload: &[u8]) -> Result<(), String> {
+        let flags = if self.video_codec != VideoCodec::Png && self.frames.is_empty() {
+            FRAME_FLAG_KEYFRAME
+        } else {
+            0
+        };
+        self.write_video_frame_with_flags(pts_ticks, payload, flags)
+    }
+
+    pub fn write_video_frame_with_flags(
+        &mut self,
+        pts_ticks: u64,
+        payload: &[u8],
+        flags: u32,
+    ) -> Result<(), String> {
+        self.check_video_frame()?;
+        if flags & !KNOWN_FRAME_FLAGS != 0 {
+            return Err("q0v frame has unknown flags".to_string());
+        }
+        if payload.len() > u32::MAX as usize {
+            return Err("q0v frame payload is too large".to_string());
+        }
+        if self.video_codec == VideoCodec::Png {
+            let key = PayloadKey::of(payload);
+            if let Some(&(offset, length)) = self.stored.get(&key) {
+                self.frames.push(FrameIndex {
+                    pts_ticks,
+                    offset,
+                    length,
+                    flags,
+                });
+                return Ok(());
+            }
+            let offset = self
+                .writer
+                .stream_position()
+                .map_err(|error| format!("query q0v frame offset: {error}"))?;
+            self.writer
+                .write_all(payload)
+                .map_err(|error| format!("write q0v frame: {error}"))?;
+            self.frames.push(FrameIndex {
+                pts_ticks,
+                offset,
+                length: payload.len() as u32,
+                flags,
+            });
+            self.stored.insert(key, (offset, payload.len() as u32));
             return Ok(());
+        }
+
+        if self.frames.is_empty() && (flags & FRAME_FLAG_KEYFRAME == 0) {
+            return Err("first q0v H.264 video frame must be a keyframe".to_string());
+        }
+        if flags & FRAME_FLAG_REPEAT != 0 {
+            return self.repeat_video_frame(pts_ticks);
         }
         let offset = self
             .writer
             .stream_position()
             .map_err(|error| format!("query q0v frame offset: {error}"))?;
         self.writer
-            .write_all(png)
+            .write_all(payload)
             .map_err(|error| format!("write q0v frame: {error}"))?;
         self.frames.push(FrameIndex {
             pts_ticks,
             offset,
-            length: png.len() as u32,
+            length: payload.len() as u32,
+            flags,
         });
-        self.stored.insert(key, (offset, png.len() as u32));
         Ok(())
     }
 
@@ -438,7 +538,7 @@ impl<W: Write + Seek> Q0vWriter<W> {
             write_u64(&mut self.writer, frame.pts_ticks)?;
             write_u64(&mut self.writer, frame.offset)?;
             write_u32(&mut self.writer, frame.length)?;
-            write_u32(&mut self.writer, 0)?;
+            write_u32(&mut self.writer, frame.flags)?;
         }
         let end = self
             .writer
@@ -450,14 +550,14 @@ impl<W: Write + Seek> Q0vWriter<W> {
         self.writer
             .write_all(&MAGIC)
             .map_err(|error| format!("write q0v magic: {error}"))?;
-        write_u16(
-            &mut self.writer,
-            if self.audio_codec == AudioCodec::Pcm16 {
-                1
-            } else {
-                VERSION
-            },
-        )?;
+        let header_version = if self.video_codec != VideoCodec::Png {
+            VERSION
+        } else if self.audio_codec == AudioCodec::Pcm16 {
+            1
+        } else {
+            2
+        };
+        write_u16(&mut self.writer, header_version)?;
         let flags = if self.spec.video { FLAG_VIDEO } else { 0 }
             | if self.spec.audio { FLAG_AUDIO } else { 0 };
         write_u16(&mut self.writer, flags)?;
@@ -489,7 +589,8 @@ impl<W: Write + Seek> Q0vWriter<W> {
         write_u64(&mut self.writer, index_offset)?;
         write_u32(&mut self.writer, self.frames.len() as u32)?;
         write_u32(&mut self.writer, HEADER_SIZE as u32)?;
-        write_u64(&mut self.writer, 0)?;
+        write_u32(&mut self.writer, self.video_codec as u32)?;
+        write_u32(&mut self.writer, 0)?;
         self.writer
             .seek(SeekFrom::Start(end))
             .map_err(|error| format!("restore q0v end: {error}"))?;
@@ -509,6 +610,7 @@ struct ParsedQ0vLayout {
     audio_offset: usize,
     audio_length: usize,
     audio_codec: AudioCodec,
+    video_codec: VideoCodec,
 }
 
 fn parse_layout(bytes: &[u8]) -> Result<ParsedQ0vLayout, String> {
@@ -540,6 +642,10 @@ fn parse_layout(bytes: &[u8]) -> Result<ParsedQ0vLayout, String> {
     };
     spec.validate()?;
     let codec = audio_codec(bytes)?;
+    let v_codec = video_codec(bytes)?;
+    if !video && v_codec != VideoCodec::Png {
+        return Err("q0v has a video codec without a video stream".to_string());
+    }
     let video_frames = read_u32(bytes, 24)?;
     let audio_bits = read_u16(bytes, 34)?;
     if audio && audio_bits != 16 {
@@ -611,11 +717,22 @@ fn parse_layout(bytes: &[u8]) -> Result<ParsedQ0vLayout, String> {
     let mut frames: Vec<FrameIndex> = Vec::with_capacity(index_entries as usize);
     for index in 0..index_entries {
         let base = index_offset as usize + index as usize * INDEX_ENTRY_SIZE as usize;
+        let frame_flags = read_u32(bytes, base + 20)?;
+        if frame_flags & !KNOWN_FRAME_FLAGS != 0 {
+            return Err("q0v frame index contains unknown flags".to_string());
+        }
         let frame = FrameIndex {
             pts_ticks: read_u64(bytes, base)?,
             offset: read_u64(bytes, base + 8)?,
             length: read_u32(bytes, base + 16)?,
+            flags: frame_flags,
         };
+        if index == 0 && v_codec != VideoCodec::Png && (frame.flags & FRAME_FLAG_KEYFRAME == 0) {
+            return Err("first q0v H.264 video frame must be a keyframe".to_string());
+        }
+        if index == 0 && (frame.flags & FRAME_FLAG_REPEAT != 0) {
+            return Err("first q0v video frame cannot be a repeat frame".to_string());
+        }
         let end = frame
             .offset
             .checked_add(u64::from(frame.length))
@@ -638,6 +755,7 @@ fn parse_layout(bytes: &[u8]) -> Result<ParsedQ0vLayout, String> {
         audio_offset: audio_offset as usize,
         audio_length: audio_length as usize,
         audio_codec: codec,
+        video_codec: v_codec,
     })
 }
 
@@ -808,7 +926,10 @@ pub struct Q0vFile {
     audio_offset: usize,
     audio_length: usize,
     audio_codec: AudioCodec,
+    video_codec: VideoCodec,
     decoded_audio: Arc<OnceLock<Result<Vec<u8>, String>>>,
+    gop_starts: Arc<Vec<usize>>,
+    h264_decoders: Arc<[Mutex<H264DecoderCache>; H264_DECODER_SLOTS]>,
 }
 
 impl Q0vFile {
@@ -819,6 +940,20 @@ impl Q0vFile {
     /// Index immutable embedded media without copying its complete payload.
     pub fn parse_shared(bytes: Arc<Vec<u8>>) -> Result<Self, String> {
         let layout = parse_layout(&bytes)?;
+        let gop_starts = if layout.video_codec != VideoCodec::Png {
+            let mut starts: Vec<usize> = layout
+                .frames
+                .iter()
+                .enumerate()
+                .filter_map(|(i, f)| (f.flags & FRAME_FLAG_KEYFRAME != 0).then_some(i))
+                .collect();
+            if starts.is_empty() && !layout.frames.is_empty() {
+                starts.push(0);
+            }
+            starts
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             bytes,
             spec: layout.spec,
@@ -827,28 +962,115 @@ impl Q0vFile {
             audio_offset: layout.audio_offset,
             audio_length: layout.audio_length,
             audio_codec: layout.audio_codec,
+            video_codec: layout.video_codec,
             decoded_audio: Arc::new(OnceLock::new()),
+            gop_starts: Arc::new(gop_starts),
+            h264_decoders: Arc::new(std::array::from_fn(|_| {
+                Mutex::new(H264DecoderCache::default())
+            })),
         })
     }
 
-    pub fn frame_png(&self, index: usize) -> Option<&[u8]> {
+    pub fn video_codec(&self) -> VideoCodec {
+        self.video_codec
+    }
+
+    /// Monotonic GOP index for `frame_index`. Frames with the same GOP index
+    /// share an inter-frame H.264 DPB and should be decoded in ascending order
+    /// on the same worker; frames with different GOP indices are independent
+    /// and decode concurrently on separate decoder slots without lock contention.
+    pub fn gop_index(&self, frame_index: usize) -> usize {
+        if self.video_codec == VideoCodec::Png || self.gop_starts.is_empty() {
+            return frame_index;
+        }
+        self.gop_starts
+            .partition_point(|&kf| kf <= frame_index)
+            .saturating_sub(1)
+    }
+
+    /// Raw stored payload bytes for frame `index` (regardless of codec).
+    pub fn frame_payload(&self, index: usize) -> Option<&[u8]> {
         let frame = self.frames.get(index)?;
         let start = frame.offset as usize;
         let end = start.checked_add(frame.length as usize)?;
         self.bytes.get(start..end)
     }
 
-    pub fn decode_frame_rgba(&self, index: usize) -> Result<Vec<u8>, String> {
-        let payload = self
-            .frame_png(index)
-            .ok_or_else(|| "q0v frame index is out of range".to_string())?;
-        let decoded = image::load_from_memory_with_format(payload, image::ImageFormat::Png)
-            .map_err(|error| format!("decode q0v frame png: {error}"))?
-            .into_rgba8();
-        if decoded.dimensions() != (self.spec.width, self.spec.height) {
-            return Err("q0v frame dimensions disagree with the container".to_string());
+    /// Returns the raw PNG slice for `VideoCodec::Png` frames (`None` for H.264 frames).
+    pub fn frame_png(&self, index: usize) -> Option<&[u8]> {
+        if self.video_codec != VideoCodec::Png {
+            return None;
         }
-        Ok(decoded.into_raw())
+        self.frame_payload(index)
+    }
+
+    /// Returns a PNG representation of frame `index`: zero-copy clone for PNG
+    /// containers, or decoded and re-encoded to PNG for H.264 containers.
+    pub fn encode_frame_as_png(&self, index: usize) -> Result<Vec<u8>, String> {
+        if let Some(png) = self.frame_png(index) {
+            return Ok(png.to_vec());
+        }
+        let rgba = self.decode_frame_rgba(index)?;
+        encode_frame_png(&rgba, self.spec.width, self.spec.height)
+    }
+
+    pub fn decode_frame_rgba(&self, index: usize) -> Result<Vec<u8>, String> {
+        match self.video_codec {
+            VideoCodec::Png => {
+                let payload = self
+                    .frame_png(index)
+                    .ok_or_else(|| "q0v frame index is out of range".to_string())?;
+                let decoded = image::load_from_memory_with_format(payload, image::ImageFormat::Png)
+                    .map_err(|error| format!("decode q0v frame png: {error}"))?
+                    .into_rgba8();
+                if decoded.dimensions() != (self.spec.width, self.spec.height) {
+                    return Err("q0v frame dimensions disagree with the container".to_string());
+                }
+                Ok(decoded.into_raw())
+            }
+            VideoCodec::H264 | VideoCodec::H264Alpha => {
+                let slot = self.gop_index(index) % H264_DECODER_SLOTS;
+                let mut cache = self.h264_decoders[slot]
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                cache.decode_frame(
+                    &self.bytes,
+                    &self.frames,
+                    index,
+                    self.spec.width,
+                    self.spec.height,
+                    self.video_codec == VideoCodec::H264Alpha,
+                )
+            }
+        }
+    }
+
+    /// Decode frame `index` directly into sRGB-premultiplied RGBA bytes
+    /// matching `egui::Color32::from_rgba_unmultiplied` bit-for-bit.
+    /// For H.264+Alpha clips this fuses YUV->RGB and LUT premultiplication in
+    /// one pass and skips transparent blocks, avoiding a separate 8 MiB pass.
+    pub fn decode_frame_premul_rgba(&self, index: usize) -> Result<Vec<u8>, String> {
+        match self.video_codec {
+            VideoCodec::Png => {
+                let mut rgba = self.decode_frame_rgba(index)?;
+                premultiply_srgb_rgba(&mut rgba);
+                Ok(rgba)
+            }
+            VideoCodec::H264 | VideoCodec::H264Alpha => {
+                let slot = self.gop_index(index) % H264_DECODER_SLOTS;
+                let mut cache = self.h264_decoders[slot]
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                cache.decode_frame_premul(
+                    &self.bytes,
+                    &self.frames,
+                    index,
+                    self.spec.width,
+                    self.spec.height,
+                    self.video_codec == VideoCodec::H264Alpha,
+                )
+            }
+        }
     }
 
     pub fn audio_pcm_le_bytes(&self) -> Result<&[u8], String> {
@@ -1172,5 +1394,104 @@ mod tests {
         };
         assert_eq!(spec.expected_audio_samples_per_channel(), 97_600);
         assert_eq!(spec.duration_ticks(), 20_333_333);
+    }
+
+    #[test]
+    fn h264_v3_roundtrip_supports_alpha_repeats_odd_dims_and_random_seeking() {
+        use crate::h264::H264FrameEncoder;
+        use std::io::Cursor;
+
+        // Odd dimensions exercise edge padding & exact crop-back on decode.
+        let (width, height) = (37_u32, 29_u32);
+        let total_frames = 35_u32; // crosses GOP boundary at frame 30
+        let spec = Q0vSpec {
+            width,
+            height,
+            fps: 30,
+            timeline_frames: total_frames,
+            video: true,
+            audio: false,
+            audio_sample_rate: 0,
+            audio_channels: 0,
+        };
+        let mut enc = H264FrameEncoder::new(width, height, spec.fps, true).unwrap();
+        let mut writer =
+            Q0vWriter::new_video(Cursor::new(Vec::new()), spec, VideoCodec::H264Alpha).unwrap();
+
+        let make_frame = |idx: u32| -> Vec<u8> {
+            let mut rgba = vec![0_u8; (width * height * 4) as usize];
+            for y in 0..height {
+                for x in 0..width {
+                    let off = ((y * width + x) * 4) as usize;
+                    if x < width / 2 {
+                        // Left half: opaque moving gradient
+                        rgba[off] = ((x * 5 + idx * 7) % 256) as u8;
+                        rgba[off + 1] = ((y * 7 + idx * 3) % 256) as u8;
+                        rgba[off + 2] = 180;
+                        rgba[off + 3] = 255;
+                    } else {
+                        // Right half: fully transparent
+                        rgba[off] = 0;
+                        rgba[off + 1] = 0;
+                        rgba[off + 2] = 0;
+                        rgba[off + 3] = 0;
+                    }
+                }
+            }
+            rgba
+        };
+
+        for idx in 0..total_frames {
+            let pts = u64::from(idx) * MEDIA_TICKS_PER_SECOND / 30;
+            if idx == 5 || idx == 6 {
+                writer.repeat_video_frame(pts).unwrap();
+                continue;
+            }
+            let rgba = make_frame(idx);
+            let (payload, is_keyframe) = enc.encode_rgba(&rgba).unwrap();
+            let flags = if is_keyframe { FRAME_FLAG_KEYFRAME } else { 0 };
+            writer
+                .write_video_frame_with_flags(pts, &payload, flags)
+                .unwrap();
+        }
+        let bytes = writer.finish().unwrap().into_inner();
+        assert_eq!(read_u16(&bytes, 4).unwrap(), 3);
+        let parsed = Q0vFile::parse(bytes).unwrap();
+        assert_eq!(parsed.video_codec(), VideoCodec::H264Alpha);
+        assert!(parsed.frame_png(0).is_none());
+
+        // Check sequential decode, repeat frames, cross-GOP seek, and backward seek.
+        for &target in &[0, 4, 5, 6, 34, 15, 31, 0] {
+            let decoded = parsed.decode_frame_rgba(target).unwrap();
+            assert_eq!(decoded.len(), (width * height * 4) as usize);
+            // Left interior pixel should be opaque.
+            let left_off = ((14 * width + 6) * 4) as usize;
+            assert!(
+                decoded[left_off + 3] >= 240,
+                "frame {target} left alpha should be opaque, got {}",
+                decoded[left_off + 3]
+            );
+            // Right interior pixel should be cleanly transparent.
+            let right_off = ((14 * width + (width - 4)) * 4) as usize;
+            assert_eq!(
+                decoded[right_off + 3],
+                0,
+                "frame {target} right alpha should be transparent"
+            );
+        }
+
+        // Repeat frames 5 and 6 must match frame 4 identically.
+        assert_eq!(
+            parsed.decode_frame_rgba(4).unwrap(),
+            parsed.decode_frame_rgba(5).unwrap()
+        );
+        assert_eq!(
+            parsed.decode_frame_rgba(4).unwrap(),
+            parsed.decode_frame_rgba(6).unwrap()
+        );
+
+        // PNG extraction helper still works on H.264 frames (for canripper).
+        let png = parsed.encode_frame_as_png(0).unwrap();
+        assert!(png.starts_with(&[137, 80, 78, 71]));
     }
 }

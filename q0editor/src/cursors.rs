@@ -61,6 +61,7 @@ pub(crate) enum CursorKind {
     Line,
     Rect,
     Oval,
+    Polygon,
     LibraryDrop,
     PenClose,
     ScreenPick,
@@ -153,7 +154,7 @@ impl CursorKind {
             Self::Eyedropper => "eyedropper",
             Self::Knife => "knife",
             Self::Lasso => "lasso",
-            Self::Line | Self::Rect | Self::Oval => "shapes",
+            Self::Line | Self::Rect | Self::Oval | Self::Polygon => "shapes",
             Self::LibraryDrop => "library_drop",
             Self::PenClose => "pen_close",
             Self::ScreenPick => "screen_pick",
@@ -195,7 +196,9 @@ impl CursorKind {
             Self::Eyedropper => "Eyedropper",
             Self::Knife => "Knife",
             Self::Lasso => "Lasso",
-            Self::Line | Self::Rect | Self::Oval => "Line, rectangle, oval",
+            Self::Line | Self::Rect | Self::Oval | Self::Polygon => {
+                "Line, rectangle, oval, polygon"
+            }
             Self::LibraryDrop => "Drop from the Library",
             Self::PenClose => "Close the path",
             Self::ScreenPick => "Pick from the screen",
@@ -238,7 +241,7 @@ impl CursorKind {
             Self::Eyedropper => "The Eyedropper and screen colour picks. Holds the fill colour; a press draws more up the tube.",
             Self::Knife => "The Knife. Still, with a glint along the edge as you cut.",
             Self::Lasso => "The Lasso. The loop spins on arrival and turns as it is carried, its rope trails behind, and it cinches while you draw.",
-            Self::Line | Self::Rect | Self::Oval => "The Line, Rectangle and Oval tools: a crosshair with a badge of the shape that pops in.",
+            Self::Line | Self::Rect | Self::Oval | Self::Polygon => "The Line, Rectangle, Oval and Polygon tools: a crosshair with a badge of the shape that pops in.",
             Self::LibraryDrop => "Dragging a Library item over the stage or the timeline: letting go places it there. Its card drops in, hangs from the pointer and swings as you move.",
             Self::PenClose => "The Pen over the first point of the path you are drawing: a click closes the shape. A ring draws itself shut around the nib, then pulses once.",
             Self::ScreenPick => "Dragging the Eyedropper, or a colour button off its panel: a loupe holding the colour under it, live. It zooms in and its notches turn as you sweep.",
@@ -284,6 +287,7 @@ impl CursorKind {
             | Self::Line
             | Self::Rect
             | Self::Oval
+            | Self::Polygon
             | Self::PenClose
             | Self::ScreenPick
             | Self::KnifeCut
@@ -331,6 +335,7 @@ impl CursorKind {
             | Self::Line
             | Self::Rect
             | Self::Oval
+            | Self::Polygon
             | Self::Subselect => 0.32,
             Self::ResizeNwSe | Self::ResizeNeSw | Self::Grabbing => 0.4,
             Self::Grab | Self::Rotate | Self::SkewH | Self::SkewV | Self::Pen => 0.45,
@@ -361,7 +366,7 @@ impl CursorKind {
             Self::Eyedropper => vec2(6.2, -6.6),
             Self::Knife => vec2(5.0, -8.6),
             Self::Lasso => vec2(5.2, -5.4),
-            Self::Line | Self::Rect | Self::Oval => vec2(3.0, 3.0),
+            Self::Line | Self::Rect | Self::Oval | Self::Polygon => vec2(3.0, 3.0),
             Self::LibraryDrop => vec2(5.4, 10.8),
             Self::PenClose => vec2(4.0, -5.0),
             Self::ScreenPick => vec2(3.2, 3.2),
@@ -1221,7 +1226,9 @@ fn draw(c: &mut Canvas, kind: CursorKind, m: &Motion) {
         CursorKind::Eyedropper => eyedropper(c, m),
         CursorKind::Knife => knife(c, m),
         CursorKind::Lasso => lasso(c, m),
-        CursorKind::Line | CursorKind::Rect | CursorKind::Oval => shape_tool(c, m, kind),
+        CursorKind::Line | CursorKind::Rect | CursorKind::Oval | CursorKind::Polygon => {
+            shape_tool(c, m, kind)
+        }
         CursorKind::LibraryDrop => library_drop(c, m),
         CursorKind::PenClose => pen_close(c, m),
         CursorKind::ScreenPick => screen_pick(c, m),
@@ -2037,6 +2044,14 @@ fn shape_tool(c: &mut Canvas, m: &Motion, kind: CursorKind) {
             CursorKind::Oval => {
                 let ring = arc(Vec2::ZERO, 3.3, 2.5, 0.0, TAU, 20);
                 c.line(&ring, 1.3, accent);
+            }
+            CursorKind::Polygon => {
+                let mut poly = Vec::with_capacity(6);
+                for i in 0..=5 {
+                    let a = -FRAC_PI_2 + (i % 5) as f32 * TAU / 5.0;
+                    poly.push(v(3.2 * a.cos(), 3.2 * a.sin()));
+                }
+                c.line(&poly, 1.3, accent);
             }
             _ => {
                 let square = [
@@ -3126,7 +3141,7 @@ mod tests {
         shapes
     }
 
-    const ALL: [CursorKind; 38] = [
+    const ALL: [CursorKind; 39] = [
         CursorKind::Arrow,
         CursorKind::Subselect,
         CursorKind::Link,
@@ -3152,6 +3167,7 @@ mod tests {
         CursorKind::Line,
         CursorKind::Rect,
         CursorKind::Oval,
+        CursorKind::Polygon,
         CursorKind::LibraryDrop,
         CursorKind::PenClose,
         CursorKind::ScreenPick,
@@ -3219,27 +3235,69 @@ mod tests {
     fn the_screen_pick_loupe_leaves_the_sampled_pixel_alone() {
         let at = pos2(100.0, 100.0);
         let pal = Palette::from_theme(&crate::settings::Theme::default());
-        for time in [0.05, 0.3, 1.3, 2.0] {
-            let mut shapes = Vec::new();
-            paint_standard(
-                &mut shapes,
-                CursorKind::ScreenPick,
-                at,
-                (1.75, Xf::ID),
-                pal,
-                &Motion::demo(time),
-            );
-            for shape in &shapes {
-                let bounds = shape.visual_bounding_rect();
-                if let Shape::Path(path) = shape {
-                    for p in &path.points {
-                        assert!(
-                            p.distance(at) > 4.0,
-                            "a point of the loupe sits on the pixel it reads"
-                        );
+        for pack in CursorPack::ALL {
+            let prefs = CursorSettings {
+                pack,
+                ..CursorSettings::default()
+            };
+            for time in [0.05, 0.3, 1.3, 2.0] {
+                let mut shapes = Vec::new();
+                paint(
+                    &mut shapes,
+                    &prefs,
+                    CursorKind::ScreenPick,
+                    at,
+                    (1.75, Xf::ID),
+                    pal,
+                    &Motion::demo(time),
+                );
+                for shape in &shapes {
+                    match shape {
+                        Shape::Path(path) => {
+                            for p in &path.points {
+                                assert!(
+                                    p.distance(at) > 4.0,
+                                    "{pack:?}: a point of the loupe sits on the pixel it reads"
+                                );
+                            }
+                        }
+                        Shape::Circle(circle) => {
+                            let d = circle.center.distance(at);
+                            if circle.fill.a() > 0 {
+                                assert!(
+                                    d > circle.radius + circle.stroke.width + 2.0,
+                                    "{pack:?}: a filled circle covers the sampled pixel at {at:?}"
+                                );
+                            }
+                            if circle.stroke.width > 0.0 {
+                                assert!(
+                                    (d - circle.radius).abs() > circle.stroke.width * 0.5 + 1.0,
+                                    "{pack:?}: a ring stroke covers the sampled pixel at {at:?}"
+                                );
+                            }
+                        }
+                        Shape::Mesh(mesh) => {
+                            for tri in mesh.indices.chunks_exact(3) {
+                                let a = mesh.vertices[tri[0] as usize].pos;
+                                let b = mesh.vertices[tri[1] as usize].pos;
+                                let c = mesh.vertices[tri[2] as usize].pos;
+                                let tri_rect = egui::Rect::from_points(&[a, b, c]);
+                                assert!(
+                                    !tri_rect.contains(at),
+                                    "{pack:?}: a pixel sprite cell covers the sampled pixel"
+                                );
+                            }
+                        }
+                        _ => {
+                            let bounds = shape.visual_bounding_rect();
+                            if bounds.is_positive() {
+                                assert!(
+                                    !bounds.shrink(0.5).contains(at),
+                                    "{pack:?}: shape covers the sampled pixel"
+                                );
+                            }
+                        }
                     }
-                } else if bounds.is_positive() {
-                    assert!(!bounds.shrink(0.5).contains(at) || matches!(shape, Shape::Path(_)));
                 }
             }
         }

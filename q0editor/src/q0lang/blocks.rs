@@ -215,6 +215,12 @@ macro_rules! entry {
 const ENTRIES: &[Entry] = &[
     // stage
     entry!("q0scene.switch!", "SWITCH SCENE {alias}", Stage, "alias": Scene),
+    entry!("q0scene.pose!", "POSE {item} AT {x} {y} SCALE {sx} {sy} ANGLE {r} FRAME {f} ALPHA {a}", Stage, "item": Thing, "x": Num, "y": Num, "sx": Num, "sy": Num, "r": Num, "f": Num, "a": Num),
+    entry!("q0scene.hide!", "HIDE {item}", Stage, "item": Thing),
+    entry!("q0scene.hit", "{item} AT {x} {y}", Stage, "item": Thing, "x": Num, "y": Num),
+    entry!("q0data.get", "GET {column} AT {i}", Data, "column": Text, "i": Num),
+    entry!("q0data.set", "SET {column} AT {i} TO {value}", Data, "column": Text, "i": Num, "value": Any),
+    entry!("atan2", "ATAN2 {y} {x}", Math, "y": Num, "x": Num),
     // layers
     entry!("q0layer.hide!", "HIDE LAYER {layer}", Layer, "layer": Layer),
     entry!("q0layer.show!", "SHOW LAYER {layer}", Layer, "layer": Layer),
@@ -294,7 +300,8 @@ fn entry(name: &str) -> Option<&'static Entry> {
 fn library_of(name: &str) -> Option<&'static str> {
     let prefix = name.split('.').next().unwrap_or_default();
     Some(match prefix {
-        "input" => "q0.input",
+        "input" | "key" => "q0.input",
+        "q0data" => "q0.data",
         "mouse" => "q0.mouse",
         "self" => "q0.object",
         "q0layer" => "q0.layer",
@@ -730,6 +737,7 @@ fn is_boolean(value: &Value) -> bool {
             name.as_str(),
             "q0layer.touches"
                 | "q0layer.hit"
+                | "q0scene.hit"
                 | "q0layer.circle"
                 | "q0layer.box"
                 | "q0layer.visible"
@@ -1913,6 +1921,8 @@ fn palette_sources(
             out.push(("\"text\"".into(), true));
             out.push(("true".into(), true));
             out.push(("null".into(), true));
+            out.push((r#"q0data.get("hp", 0)"#.into(), true));
+            out.push((r#"q0data.set("hp", 0, 3)"#.into(), false));
         }
         Cat::Math => {
             for source in [
@@ -1953,17 +1963,18 @@ fn palette_sources(
                 .first()
                 .map_or("on_click".to_string(), |(name, _)| name.clone());
             out.push((format!("listen time.tick {handler}"), false));
-            out.push((format!("listen mouse.click {handler}"), false));
+            for event in ["mouse.click", "mouse.right", "key.down", "key.up"] {
+                out.push((format!("listen {event} {handler}"), false));
+            }
             out.push((format!("xlisten mouse.click {handler}"), false));
         }
         Cat::Stage => {
             statements(&["gorun! 0", "gostop! 0"], &mut out);
             out.push((format!("{bare_thing}.x = {bare_thing}.x + 5"), false));
             out.push((format!("{bare_thing}.y = {bare_thing}.y + 5"), false));
-            out.push((
-                entry_source(entry("q0scene.switch!").expect("entry"), names),
-                false,
-            ));
+            for item in ENTRIES.iter().filter(|e| e.cat == Cat::Stage) {
+                out.push((entry_source(item, names), !item.name.ends_with('!')));
+            }
             for name in &names.instances {
                 for property in [
                     "x", "y", "left", "right", "top", "bottom", "width", "height",
@@ -1976,6 +1987,9 @@ fn palette_sources(
                 "input.right",
                 "input.jump",
                 "input.jump_pressed",
+                "input.shift",
+                "input.ctrl",
+                "input.alt",
                 "mouse.x",
                 "mouse.y",
                 "mouse.inside",
@@ -2058,11 +2072,7 @@ fn payload_imports(payload: &Payload) -> Vec<&'static str> {
             match statement {
                 Statement::Assignment { name, .. } => out.extend(library_of(name)),
                 Statement::Listen { event, .. } | Statement::Unlisten { event, .. } => {
-                    out.push(if event == "time.tick" {
-                        "q0.time"
-                    } else {
-                        "q0.mouse"
-                    })
+                    out.extend(library_of(event))
                 }
                 Statement::TimelineSignal { .. } => out.push("q0.timeline"),
                 _ => {}

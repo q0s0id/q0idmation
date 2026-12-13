@@ -29,11 +29,7 @@ pub struct AudioClipRef {
 pub fn is_supported_audio_path(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| {
-            ["wav", "mp3", "ogg", "flac"]
-                .iter()
-                .any(|candidate| extension.eq_ignore_ascii_case(candidate))
-        })
+        .is_some_and(q0video::import::is_supported_audio_extension)
 }
 
 pub fn q0v_is_audio_only_bytes(bytes: &[u8]) -> bool {
@@ -69,7 +65,17 @@ pub fn transcode_audio_to_q0v(path: &Path) -> Result<Vec<u8>, String> {
         return Err("audio import exceeds the 240 MiB project media limit".into());
     }
     let source = std::fs::read(path).map_err(|error| format!("read audio file: {error}"))?;
-    let decoded = q0video::audio::decode_source(&source)?;
+    let (decoded, decoded_via_symphonia) = match q0video::audio::decode_source(&source) {
+        Ok(decoded) => (decoded, true),
+        Err(symphonia_err) => match q0video::import::decode_audio_via_ffmpeg(path) {
+            Ok(decoded) => (decoded, false),
+            Err(ffmpeg_err) => {
+                return Err(format!(
+                    "{symphonia_err}; ffmpeg fallback failed: {ffmpeg_err}"
+                ));
+            }
+        },
+    };
     let frames = decoded.samples_per_channel();
     let timeline_frames = u32::try_from(frames)
         .map_err(|_| "audio is too long for the q0v timeline clock".to_string())?;
@@ -88,14 +94,15 @@ pub fn transcode_audio_to_q0v(path: &Path) -> Result<Vec<u8>, String> {
         audio_channels: decoded.channels,
     };
     let mut writer = q0video::q0v::Q0vWriter::new_compressed(Cursor::new(Vec::new()), spec)?;
-    let compressed_source = path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| {
-            ["mp3", "ogg", "flac"]
-                .iter()
-                .any(|kind| extension.eq_ignore_ascii_case(kind))
-        });
+    let compressed_source = decoded_via_symphonia
+        && path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| {
+                ["mp3", "ogg", "flac"]
+                    .iter()
+                    .any(|kind| extension.eq_ignore_ascii_case(kind))
+            });
     if compressed_source {
         writer.write_audio_encoded(&source, frames)?;
     } else {
@@ -609,6 +616,31 @@ pub fn has_audible_timeline_audio(project: &ProjectV2, q0rg_id: u16) -> bool {
     })
 }
 
+/// Validates and warms the decoded PCM cache for all audible audio clips on
+/// `q0rg_id`, returning the underlying decode error if an audio asset is damaged.
+pub(crate) fn validate_audible_timeline_audio(
+    project: &ProjectV2,
+    q0rg_id: u16,
+) -> Result<(), String> {
+    let needed: std::collections::HashSet<u16> = project
+        .audio_clips
+        .iter()
+        .filter(|clip| clip.q0rg_id == q0rg_id && !clip.muted && clip.gain > 0.0)
+        .map(|clip| clip.asset_id)
+        .collect();
+    for asset in &project.assets {
+        if let Asset::Q0v(media) = asset {
+            if needed.contains(&media.asset_id) {
+                let header = q0video::q0v::probe_header(&media.bytes)?;
+                if header.spec.audio && !header.spec.video {
+                    let _ = q0video::q0v::audio_view_shared(&media.bytes)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn timeline_total_sample_frames(project: &ProjectV2, q0rg_id: u16) -> Option<u64> {
     let q0rg = project.q0rgs.iter().find(|q0rg| q0rg.q0rg_id == q0rg_id)?;
     let host_fps = u64::from(project.meta.fps.max(1));
@@ -852,6 +884,7 @@ pub struct EditorAudioPlayback {
     q0rg_id: Option<u16>,
     next_sample_frame: u64,
     total_sample_frames: u64,
+    wrap_timeline: bool,
     last_scrub: Option<std::time::Instant>,
 }
 
@@ -866,6 +899,7 @@ impl EditorAudioPlayback {
             q0rg_id: None,
             next_sample_frame: 0,
             total_sample_frames: 0,
+            wrap_timeline: true,
             last_scrub: None,
         })
     }
@@ -876,6 +910,17 @@ impl EditorAudioPlayback {
         q0rg_id: u16,
         start_frame: u16,
         playing: bool,
+    ) -> Result<(), String> {
+        self.sync_with_wrap(project, q0rg_id, start_frame, playing, true)
+    }
+
+    pub fn sync_with_wrap(
+        &mut self,
+        project: &ProjectV2,
+        q0rg_id: u16,
+        start_frame: u16,
+        playing: bool,
+        wrap_timeline: bool,
     ) -> Result<(), String> {
         self.stop();
         if !has_audible_timeline_audio(project, q0rg_id) {
@@ -894,7 +939,12 @@ impl EditorAudioPlayback {
         }
         self.sink = Some(sink);
         self.q0rg_id = Some(q0rg_id);
-        self.next_sample_frame = start_sample_frame % total_sample_frames;
+        self.wrap_timeline = wrap_timeline;
+        self.next_sample_frame = if wrap_timeline {
+            start_sample_frame % total_sample_frames
+        } else {
+            start_sample_frame
+        };
         self.total_sample_frames = total_sample_frames;
         self.pump(project, q0rg_id);
         Ok(())
@@ -917,7 +967,7 @@ impl EditorAudioPlayback {
             q0rg_id,
             start,
             PLAYBACK_CHUNK_SAMPLE_FRAMES,
-            true,
+            self.wrap_timeline,
         ) else {
             return;
         };
@@ -929,8 +979,12 @@ impl EditorAudioPlayback {
             EDITOR_AUDIO_SAMPLE_RATE,
             samples,
         ));
-        self.next_sample_frame =
-            start.saturating_add(PLAYBACK_CHUNK_SAMPLE_FRAMES as u64) % self.total_sample_frames;
+        let next = start.saturating_add(PLAYBACK_CHUNK_SAMPLE_FRAMES as u64);
+        self.next_sample_frame = if self.wrap_timeline {
+            next % self.total_sample_frames
+        } else {
+            next
+        };
     }
 
     pub fn scrub(&mut self, project: &ProjectV2, q0rg_id: u16, frame: u16) -> Result<(), String> {

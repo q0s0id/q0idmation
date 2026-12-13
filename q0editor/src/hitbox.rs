@@ -54,6 +54,13 @@ pub fn object_loops(
         return Vec::new();
     };
     for layer in &q0rg.layers {
+        if !layer
+            .placements
+            .iter()
+            .any(|placement| placement.instance_id == instance_id)
+        {
+            continue;
+        }
         for state in q0s_format::raster::active_placement_states_at(layer, frame) {
             let Some(placement) = layer.placements.get(state.index) else {
                 continue;

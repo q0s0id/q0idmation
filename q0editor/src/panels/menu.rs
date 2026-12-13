@@ -407,6 +407,21 @@ pub fn menus(app: &mut EditorApp, ui: &mut Ui) {
             }
             if ui
                 .add_enabled(
+                    can_convert,
+                    shortcut_button_widget(
+                        "Group",
+                        app.settings
+                            .hotkeys
+                            .display(ShortcutCommand::GroupSelection),
+                    ),
+                )
+                .clicked()
+            {
+                app.queue(Action::GroupSelection);
+                ui.close_menu();
+            }
+            if ui
+                .add_enabled(
                     app.can_break_apart_selection(),
                     shortcut_button_widget(
                         "Break Apart",
@@ -864,6 +879,7 @@ fn action_for_shortcut(command: ShortcutCommand) -> Option<Action> {
         C::Duplicate => Action::DuplicateSelection,
         C::Delete => Action::DeleteSelection,
         C::ConvertToSymbol => Action::PromptSymbol(crate::symbol_prompt::SymbolRequest::Convert),
+        C::GroupSelection => Action::GroupSelection,
         C::BreakApart => Action::BreakApartSelection,
         C::FlipHorizontal => Action::FlipHorizontal,
         C::FlipVertical => Action::FlipVertical,
@@ -898,6 +914,7 @@ fn action_for_shortcut(command: ShortcutCommand) -> Option<Action> {
         C::ToolLine => Action::SelectTool(crate::state::Tool::Line),
         C::ToolRectangle => Action::SelectTool(crate::state::Tool::Rectangle),
         C::ToolOval => Action::SelectTool(crate::state::Tool::Oval),
+        C::ToolPolygon => Action::SelectTool(crate::state::Tool::Polygon),
         C::ToolBucket => Action::SelectTool(crate::state::Tool::Bucket),
         C::ToolEyedropper => Action::SelectTool(crate::state::Tool::Eyedropper),
         C::ToolText => Action::SelectTool(crate::state::Tool::Text),
@@ -1048,6 +1065,7 @@ pub fn handle_global_shortcuts(app: &mut EditorApp, ctx: &egui::Context) {
         if !typing {
             test(ShortcutCommand::Undo);
             test(ShortcutCommand::Redo);
+            test(ShortcutCommand::GroupSelection);
             test(ShortcutCommand::ConvertToSymbol);
             test(ShortcutCommand::BreakApart);
             test(ShortcutCommand::FlipHorizontal);
@@ -1103,6 +1121,7 @@ pub fn handle_global_shortcuts(app: &mut EditorApp, ctx: &egui::Context) {
                 ShortcutCommand::ToolLine,
                 ShortcutCommand::ToolRectangle,
                 ShortcutCommand::ToolOval,
+                ShortcutCommand::ToolPolygon,
                 ShortcutCommand::ToolBucket,
                 ShortcutCommand::ToolEyedropper,
                 ShortcutCommand::ToolText,

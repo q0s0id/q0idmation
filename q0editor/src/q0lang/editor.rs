@@ -501,7 +501,8 @@ pub fn render(app: &mut EditorApp, ctx: &Context) {
     }
 
     if let Some(name) = new_font_name {
-        let installed = super::fonts::install(ctx, &name);
+        let (_, installed) =
+            super::fonts::install_with_ui(ctx, app.settings.theme.ui_font.as_deref(), &name);
         app.settings.q0lang_font_name = name.clone();
         app.settings.save();
         app.session.status = if installed {
@@ -1349,6 +1350,7 @@ fn runtime_action_label(action: &super::runtime::RuntimeAction) -> String {
     match action {
         RuntimeAction::GoRun(target) => format!("gorun! {}", timeline_target_label(target)),
         RuntimeAction::GoStop(target) => format!("gostop! {}", timeline_target_label(target)),
+        RuntimeAction::ScenePose { instance, pose } => format!("scene {instance:?} {pose:?}"),
         RuntimeAction::SceneSwitch { alias } => format!("q0scene.switch! {:?}", alias),
         RuntimeAction::ShellCommand { command, args } => {
             let args = args

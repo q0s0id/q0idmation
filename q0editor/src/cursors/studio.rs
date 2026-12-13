@@ -569,7 +569,7 @@ fn loupe(ink: &mut Ink) {
     // The middle stays clear: the picker reads the pixel under it.
     ink.stroke_in(&arc(Vec2::ZERO, 7.0, 7.0, 0.0, TAU, 32), true, ink.light);
     for way in [v2(1.0, 0.0), v2(-1.0, 0.0), v2(0.0, 1.0), v2(0.0, -1.0)] {
-        ink.line(&[way * 2.2, way * 4.4]);
+        ink.line(&[way * 4.5, way * 6.5]);
     }
     ink.line(&[v2(5.0, 5.0), v2(10.0, 10.0)]);
 }
@@ -581,6 +581,15 @@ fn shape_badge(ink: &mut Ink, kind: CursorKind) {
             ink.outline(&[v2(-3.4, -2.6), v2(3.4, -2.6), v2(3.4, 2.6), v2(-3.4, 2.6)])
         }
         CursorKind::Oval => ink.ring(Vec2::ZERO, 3.6, 2.6),
+        CursorKind::Polygon => {
+            let poly: Vec<Vec2> = (0..5)
+                .map(|i| {
+                    let a = -FRAC_PI_2 + i as f32 * TAU / 5.0;
+                    v2(3.4 * a.cos(), 3.4 * a.sin())
+                })
+                .collect();
+            ink.outline(&poly);
+        }
         CursorKind::Snap => {
             ink.line(&arc(v2(0.0, 0.4), 3.0, 3.0, 0.0, PI, 10));
             ink.line(&[v2(-3.0, 0.4), v2(-3.0, -2.8)]);
@@ -602,7 +611,11 @@ pub(super) fn paint(
     m: &Motion,
 ) {
     let appear = ease_out(m.enter / 0.18);
-    let slide = (1.0 - appear) * 2.2;
+    let slide = if kind == CursorKind::ScreenPick {
+        0.0
+    } else {
+        (1.0 - appear) * 2.2
+    };
     let press = m.press().clamp(0.0, 1.0);
     let tap = press * 0.9;
     let mut ink = Ink::new(at + vec2(slide, slide) * scale, scale, pal, appear);
@@ -651,7 +664,11 @@ pub(super) fn paint(
             pail(&mut ink, press, colour);
         }
         CursorKind::Lasso => rope(&mut ink, if m.held { 0.6 } else { 0.0 }),
-        CursorKind::Line | CursorKind::Rect | CursorKind::Oval | CursorKind::Snap => {
+        CursorKind::Line
+        | CursorKind::Rect
+        | CursorKind::Oval
+        | CursorKind::Polygon
+        | CursorKind::Snap => {
             crosshair(&mut ink, press);
             badge(&mut ink, v2(9.0, 9.0), |ink| shape_badge(ink, kind));
         }

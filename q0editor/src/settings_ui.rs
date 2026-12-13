@@ -9,6 +9,8 @@ use crate::app::{Action, EditorApp};
 use crate::cursors::{CursorKind, CursorSettings};
 use crate::settings::{ColorRgb, PersistFontSize, Theme};
 
+mod looks;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Page {
     #[default]
@@ -69,7 +71,7 @@ impl Page {
                 "physics particles light lights extra tools vsync vertical sync display stutter refresh restart fps frame rate counter frames per second performance lag"
             }
             Self::Appearance => {
-                "theme colour color palette preset q7s gradient canvas photo stage border background onion tint syntax accent dark light window cursor cursors pointer mouse arrow animated animation wrap number drag blender squash stretch subselect library preview checkerboard checker interface ui size scale zoom resolution dpi bigger smaller"
+                "theme colour color palette preset q7s gradient canvas photo stage border background onion tint syntax accent dark light window cursor cursors pointer mouse arrow animated animation wrap number drag blender squash stretch subselect library preview checkerboard checker interface ui size scale zoom resolution dpi bigger smaller font typeface typography flash classic retro studio bevel chrome toolbar timeline workspace looks matte drafting grid cinema aurora blueprint pixel arcade swiss glass cyber hud animator desk broadcast nle tab trim rulers"
             }
             Self::Drawing => "arrow keys nudge move selection shift angle degree guide readout turn snap reach pick lines click pencil join ends close select drawn back to select rotate rotation handle grip corner circles circle ring outer visible visibility mode style turn size brush eraser",
             Self::Timeline => {
@@ -313,7 +315,10 @@ fn row<R>(
             } else {
                 label.on_hover_text(hint)
             };
-            (label, ui.horizontal_wrapped(control).inner)
+            let inner = ui
+                .push_id(name, |ui| ui.horizontal_wrapped(control).inner)
+                .inner;
+            (label, inner)
         })
         .inner;
     ui.separator();
@@ -435,8 +440,226 @@ fn general(app: &mut EditorApp, ui: &mut Ui) {
     }
 }
 
+fn style_choice_row<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    id_salt: &str,
+    title: &str,
+    value: &mut T,
+    options: &[T],
+    label_of: impl Fn(T) -> &'static str,
+    hint_of: impl Fn(T) -> &'static str,
+) {
+    row(ui, title, hint_of(*value), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
+            let visuals = ui.visuals().clone();
+            let accent = crate::ui::chrome(ui.ctx()).accent;
+            let accent = if accent == egui::Color32::TRANSPARENT {
+                visuals.selection.bg_fill
+            } else {
+                accent
+            };
+            let font = egui::FontId::proportional(if crate::touch::ENABLED { 13.5 } else { 12.0 });
+            let height = if crate::touch::ENABLED { 28.0 } else { 22.0 };
+            for (idx, &option) in options.iter().enumerate() {
+                let text = label_of(option);
+                let on = *value == option;
+                let text_color = if on {
+                    visuals.selection.stroke.color
+                } else {
+                    visuals.text_color()
+                };
+                let galley = ui
+                    .painter()
+                    .layout_no_wrap(text.to_owned(), font.clone(), text_color);
+                let size = egui::vec2((galley.size().x + 18.0).max(52.0), height);
+                let (chip_id, rect) = ui.allocate_space(size);
+                let response = ui
+                    .interact(
+                        rect,
+                        chip_id.with(("style_chip", id_salt, idx)),
+                        egui::Sense::click(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(hint_of(option));
+                if ui.is_rect_visible(rect) {
+                    let fill = if on {
+                        visuals.selection.bg_fill
+                    } else if response.hovered() {
+                        visuals.widgets.hovered.weak_bg_fill
+                    } else {
+                        visuals.widgets.inactive.bg_fill
+                    };
+                    let stroke = if on {
+                        egui::Stroke::new(1.25_f32, accent)
+                    } else if response.hovered() {
+                        egui::Stroke::new(1.0_f32, accent.gamma_multiply(0.6))
+                    } else {
+                        visuals.widgets.inactive.bg_stroke
+                    };
+                    let rounding = visuals
+                        .widgets
+                        .inactive
+                        .rounding
+                        .nw
+                        .max(4.0)
+                        .min(height * 0.5);
+                    ui.painter().rect(rect, rounding, fill, stroke);
+                    ui.painter()
+                        .galley(rect.center() - galley.size() * 0.5, galley, text_color);
+                }
+                if response.clicked() && !on {
+                    *value = option;
+                }
+            }
+        });
+    });
+    note(ui, hint_of(*value));
+}
+
 fn appearance(app: &mut EditorApp, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
+    let mut t = app.settings.theme.clone();
+    group(
+        ui,
+        "Workspace look",
+        "Change the layout and details while keeping your theme colours. Saved in .q7s.",
+    );
+    {
+        use crate::settings::{
+            ControlShape, PanelBorders, StageStyle, SurfaceStyle, TimelineStyle, ToolbarStyle,
+            UiDensity, UiStyle,
+        };
+        looks::picker(ui, &mut t);
+        ui.add_space(6.0);
+
+        egui::CollapsingHeader::new("Individual look settings")
+            .id_source("workspace_look_individual_settings")
+            .default_open(false)
+            .show(ui, |ui| {
+                note(
+                    ui,
+                    "Mix tab details, chrome, timeline, toolbar and stage styles.",
+                );
+                ui.add_space(2.0);
+                style_choice_row(
+                    ui,
+                    "ui_style",
+                    "UI chrome",
+                    &mut t.ui_style,
+                    &UiStyle::ALL,
+                    UiStyle::label,
+                    UiStyle::hint,
+                );
+                style_choice_row(
+                    ui,
+                    "surface_style",
+                    "Tab trim",
+                    &mut t.surface_style,
+                    &SurfaceStyle::ALL,
+                    SurfaceStyle::label,
+                    SurfaceStyle::hint,
+                );
+                style_choice_row(
+                    ui,
+                    "timeline_style",
+                    "Timeline look",
+                    &mut t.timeline_style,
+                    &TimelineStyle::ALL,
+                    TimelineStyle::label,
+                    TimelineStyle::hint,
+                );
+                style_choice_row(
+                    ui,
+                    "toolbar_style",
+                    "Toolbar layout",
+                    &mut t.toolbar_style,
+                    &ToolbarStyle::ALL,
+                    ToolbarStyle::label,
+                    ToolbarStyle::hint,
+                );
+                style_choice_row(
+                    ui,
+                    "stage_style",
+                    "Stage matte",
+                    &mut t.stage_style,
+                    &StageStyle::ALL,
+                    StageStyle::label,
+                    StageStyle::hint,
+                );
+                style_choice_row(
+                    ui,
+                    "ui_density",
+                    "Layout density",
+                    &mut t.ui_density,
+                    &UiDensity::ALL,
+                    UiDensity::label,
+                    UiDensity::hint,
+                );
+                style_choice_row(
+                    ui,
+                    "panel_borders",
+                    "Panel borders",
+                    &mut t.panel_borders,
+                    &PanelBorders::ALL,
+                    PanelBorders::label,
+                    PanelBorders::hint,
+                );
+                style_choice_row(
+                    ui,
+                    "control_shape",
+                    "Control corners",
+                    &mut t.control_shape,
+                    &ControlShape::ALL,
+                    ControlShape::label,
+                    ControlShape::hint,
+                );
+            });
+    }
+
+    ui.add_space(6.0);
+    ui.separator();
+    appearance_section(ui, "presets", |ui| presets(app, ui, &mut t));
+    appearance_section(ui, "typography", |ui| typography(app, ui, &mut t));
+    appearance_section(ui, "colours", |ui| colours(app, ui, &mut t));
+    appearance_section(ui, "cursors", |ui| cursors(app, ui, &mut t));
+    if t != app.settings.theme {
+        app.settings.theme = t;
+        app.settings.theme.apply(&ctx);
+        app.settings.save();
+    }
+}
+
+/// Keep the measured space for clipped sections so the scrollbar stays stable.
+/// Always visit controls during keyboard navigation, popups and active drags.
+fn appearance_section(ui: &mut Ui, key: &'static str, draw: impl FnOnce(&mut Ui)) {
+    let id = ui.make_persistent_id(("appearance_section", key));
+    let width = ui.available_width();
+    let layout = [
+        width,
+        ui.text_style_height(&egui::TextStyle::Body),
+        ui.spacing().item_spacing.y,
+    ];
+    let cached = ui.data(|d| d.get_temp::<([f32; 3], f32)>(id));
+    if let Some((previous, height)) = cached {
+        let size = vec2(width, height);
+        let bounds = Rect::from_min_size(ui.next_widget_position(), size);
+        if previous == layout
+            && !ui.is_rect_visible(bounds.expand(4.0))
+            && !ui.memory(|m| m.any_popup_open() || m.focused().is_some())
+            && !ui.input(|i| {
+                i.pointer.any_down() || i.pointer.any_released() || i.key_pressed(egui::Key::Tab)
+            })
+        {
+            ui.allocate_space(size);
+            return;
+        }
+    }
+    let height = ui.push_id(key, draw).response.rect.height();
+    ui.data_mut(|d| d.insert_temp(id, (layout, height)));
+}
+
+fn presets(app: &mut EditorApp, ui: &mut Ui, t: &mut Theme) {
     group(
         ui,
         "Theme",
@@ -444,19 +667,56 @@ fn appearance(app: &mut EditorApp, ui: &mut Ui) {
     );
     ui.horizontal_wrapped(|ui| {
         for preset in Theme::PRESETS {
-            let selected = app.settings.theme.accent == preset.accent.into()
-                && app.settings.theme.window == preset.window.into()
-                && app.settings.theme.panel == preset.panel.into();
+            let selected = t.accent == preset.accent.into()
+                && t.window == preset.window.into()
+                && t.panel == preset.panel.into();
             if crate::theme::preset_button(ui, preset, selected).clicked() {
-                app.settings.theme = Theme::from_builtin(preset);
-                app.settings.theme.apply(&ctx);
-                app.settings.save();
+                *t = Theme::from_builtin(preset).with_style_packs_from(t);
                 app.session.status = format!("theme: {}", preset.name);
             }
         }
     });
     ui.add_space(8.0);
     ui.separator();
+}
+
+fn typography(app: &mut EditorApp, ui: &mut Ui, t: &mut Theme) {
+    group(
+        ui,
+        "Typography",
+        "Change the font family and base text size across the entire editor (saved in .q7s).",
+    );
+    row(
+        ui,
+        "App font",
+        "Pick any installed system font for menus, tabs, panels and buttons.",
+        |ui| {
+            ui_font_picker(ui, &mut t.ui_font);
+        },
+    );
+    row(
+        ui,
+        "Font size",
+        "Base text size in points across all UI panels (default 13 pt).",
+        |ui| {
+            let mut size = t.ui_font_size_px();
+            let before = size;
+            ui.add(
+                egui::Slider::new(&mut size, Theme::UI_FONT_SIZE_MIN..=Theme::UI_FONT_SIZE_MAX)
+                    .suffix(" pt"),
+            );
+            if size != before {
+                t.ui_font_size = if size == Theme::DEFAULT_UI_FONT_SIZE {
+                    None
+                } else {
+                    Some(size)
+                };
+            }
+            if t.ui_font_size.is_some() && ui.small_button("Reset").clicked() {
+                t.ui_font_size = None;
+            }
+        },
+    );
     row(
         ui,
         "Interface size",
@@ -486,11 +746,12 @@ fn appearance(app: &mut EditorApp, ui: &mut Ui) {
     row(
         ui,
         "Theme file",
-        "A .q7s file holds every colour here; q0player reads them too.",
+        "A .q7s file saves every colour, font and visual style pack here; q0player reads the colours too.",
         |ui| theme_file_buttons(app, ui),
     );
+}
 
-    let mut t = app.settings.theme.clone();
+fn colours(app: &mut EditorApp, ui: &mut Ui, t: &mut Theme) {
     ui.add_space(8.0);
     egui::CollapsingHeader::new("Base palette")
         .default_open(true)
@@ -505,7 +766,7 @@ fn appearance(app: &mut EditorApp, ui: &mut Ui) {
         });
     egui::CollapsingHeader::new("Gradients")
         .default_open(true)
-        .show(ui, |ui| crate::ui::gradient_editor(ui, &mut t));
+        .show(ui, |ui| crate::ui::gradient_editor(ui, t));
     egui::CollapsingHeader::new("Stage & canvas")
         .default_open(true)
         .show(ui, |ui| {
@@ -536,7 +797,7 @@ fn appearance(app: &mut EditorApp, ui: &mut Ui) {
                     }
                 },
             );
-            row(ui, "Canvas photo", "", |ui| canvas_photo(app, ui, &mut t));
+            row(ui, "Canvas photo", "", |ui| canvas_photo(app, ui, t));
             row(ui, "Photo darkening", "", |ui| {
                 ui.add(egui::Slider::new(&mut t.canvas_background_darkening, 0..=100).suffix("%"));
             });
@@ -588,12 +849,6 @@ fn appearance(app: &mut EditorApp, ui: &mut Ui) {
             color_row(ui, "Gutter background", &mut t.syntax_gutter_bg);
             color_row(ui, "Gutter text", &mut t.syntax_gutter_fg);
         });
-    cursors(app, ui, &mut t);
-    if t != app.settings.theme {
-        app.settings.theme = t;
-        app.settings.theme.apply(&ctx);
-        app.settings.save();
-    }
 }
 
 /// The editor's own pointers: on or off, how they move, their colours (which
@@ -660,9 +915,8 @@ fn cursors(app: &mut EditorApp, ui: &mut Ui, t: &mut Theme) {
         ui,
         "Each one on its own. Switched off, it falls back to the system cursor.",
     );
-    let theme = t.clone();
     ui.add_enabled_ui(prefs.custom, |ui| {
-        changed |= cursor_rows(ui, &CursorKind::STATES, prefs, &theme);
+        changed |= cursor_rows(ui, &CursorKind::STATES, prefs, t);
     });
 
     ui.add_space(6.0);
@@ -672,7 +926,7 @@ fn cursors(app: &mut EditorApp, ui: &mut Ui, t: &mut Theme) {
         "The editor's own, for what a click or drag will do right there. Switched off, the plain pointer for that spot shows instead.",
     );
     ui.add_enabled_ui(prefs.custom, |ui| {
-        changed |= cursor_rows(ui, &CursorKind::ACTIONS, prefs, &theme);
+        changed |= cursor_rows(ui, &CursorKind::ACTIONS, prefs, t);
     });
 
     ui.add_space(6.0);
@@ -682,7 +936,7 @@ fn cursors(app: &mut EditorApp, ui: &mut Ui, t: &mut Theme) {
         "Draw any pointer pixel by pixel, or start from its Retro look or an image file. Drawing one switches the pack to Your own; states you have not drawn keep the standard pointer.",
     );
     ui.add_enabled_ui(prefs.custom, |ui| {
-        if crate::cursors::own::maker(ui, &mut prefs.own, &theme) {
+        if crate::cursors::own::maker(ui, &mut prefs.own, t) {
             prefs.pack = crate::cursors::CursorPack::Own;
             changed = true;
         }
@@ -755,10 +1009,91 @@ fn cursor_colors(ui: &mut Ui, t: &mut Theme) {
     }
 }
 
+fn ui_font_picker(ui: &mut Ui, ui_font: &mut Option<String>) {
+    let query_id = egui::Id::new("settings_ui_font_search");
+    let current_label = ui_font
+        .as_deref()
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or("Default (built-in)")
+        .to_string();
+    ui.horizontal(|ui| {
+        egui::ComboBox::from_id_source("settings_ui_font_combo")
+            .selected_text(current_label)
+            .width(220.0)
+            .show_ui(ui, |ui| {
+                let mut query: String = ui
+                    .ctx()
+                    .data(|data| data.get_temp(query_id))
+                    .unwrap_or_default();
+                let search = ui.add(
+                    egui::TextEdit::singleline(&mut query)
+                        .desired_width(204.0)
+                        .hint_text("Filter installed fonts..."),
+                );
+                if search.changed() {
+                    ui.ctx()
+                        .data_mut(|data| data.insert_temp(query_id, query.clone()));
+                }
+                ui.separator();
+                let needle = query.trim().to_lowercase();
+                if (needle.is_empty() || "default built-in".contains(&needle))
+                    && ui
+                        .selectable_label(ui_font.is_none(), "Default (built-in)")
+                        .clicked()
+                {
+                    *ui_font = None;
+                    ui.ctx().data_mut(|data| data.remove::<String>(query_id));
+                }
+                if let Some(fonts) = crate::text_fonts::installed() {
+                    let matches: Vec<&str> = fonts
+                        .iter()
+                        .map(|font| font.name.as_str())
+                        .filter(|name| needle.is_empty() || name.to_lowercase().contains(&needle))
+                        .collect();
+                    if matches.is_empty() {
+                        ui.weak("No matching installed fonts");
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .id_source("settings_ui_font_list")
+                            .max_height(240.0)
+                            .show_rows(ui, 20.0, matches.len(), |ui, rows| {
+                                for idx in rows {
+                                    let name = matches[idx];
+                                    let selected = ui_font.as_deref() == Some(name);
+                                    if ui.selectable_label(selected, name).clicked() {
+                                        *ui_font = Some(name.to_string());
+                                        ui.ctx().data_mut(|data| data.remove::<String>(query_id));
+                                    }
+                                }
+                            });
+                    }
+                } else {
+                    ui.weak("Scanning installed system fonts...");
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(120));
+                    for &(name, _) in crate::q0lang::fonts::known_fonts() {
+                        if !needle.is_empty() && !name.to_lowercase().contains(&needle) {
+                            continue;
+                        }
+                        if crate::q0lang::fonts::load_font_bytes(name).is_some() {
+                            let selected = ui_font.as_deref() == Some(name);
+                            if ui.selectable_label(selected, name).clicked() {
+                                *ui_font = Some(name.to_string());
+                            }
+                        }
+                    }
+                }
+            });
+        if ui_font.is_some() && ui.small_button("Reset").clicked() {
+            *ui_font = None;
+        }
+    });
+}
+
 fn theme_file_buttons(app: &mut EditorApp, ui: &mut Ui) {
     if ui
         .button("Save as... (.q7s)")
-        .on_hover_text("Persist current colours as a reusable .q7s theme")
+        .on_hover_text("Save colours, font, size and visual style packs as a reusable .q7s theme")
         .clicked()
     {
         if let Some(path) = crate::platform::FileDialog::new()
@@ -1416,6 +1751,123 @@ mod tests {
     }
 
     #[test]
+    fn appearance_sections_keep_their_height_and_return_on_scroll() {
+        let ctx = Context::default();
+        crate::theme::install(&ctx);
+        crate::q0lang::fonts::install(&ctx, "Consolas");
+        Theme::default().apply(&ctx);
+        let mut app = EditorApp::default();
+        app.settings = Default::default();
+        let mut frame = |offset: f32| {
+            let mut height = 0.0;
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(550., 450.))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let scroll = egui::ScrollArea::vertical()
+                            .vertical_scroll_offset(offset)
+                            .show(ui, |ui| appearance(&mut app, ui));
+                        height = scroll.content_size.y;
+                    });
+                },
+            );
+            let labels = out
+                .shapes
+                .iter()
+                .filter_map(|s| {
+                    let egui::Shape::Text(t) = &s.shape else {
+                        return None;
+                    };
+                    s.clip_rect
+                        .intersects(t.visual_bounding_rect())
+                        .then(|| t.galley.job.text.clone())
+                })
+                .collect::<Vec<_>>();
+            (height, labels, out.shapes.len())
+        };
+        let (full, _, _) = frame(0.);
+        let (top, labels, count) = frame(0.);
+        assert!((top - full).abs() < 1.0, "{top} vs {full}");
+        assert!(labels.iter().any(|s| s == "Q0S Modern"));
+        assert!(
+            count < 300,
+            "unexpected work above the fold: {count} shapes"
+        );
+        let mut visible = Vec::new();
+        for i in 0..=(full / 300.).ceil() as usize {
+            let (height, labels, _) = frame((i as f32 * 300.).min(full - 430.));
+            assert!((height - full).abs() < 1., "{height} vs {full}");
+            visible.extend(labels);
+        }
+        for label in [
+            "Theme",
+            "Typography",
+            "Base palette",
+            "Cursors",
+            "Your own cursors",
+        ] {
+            assert!(
+                visible.iter().any(|s| s == label),
+                "{label} missing on scroll"
+            );
+        }
+        let (_, labels, _) = frame(0.);
+        assert!(labels.iter().any(|s| s == "Q0S Modern"));
+    }
+
+    #[test]
+    #[ignore = "manual release timing of the real settings dialog"]
+    fn profile_appearance() {
+        use std::time::Instant;
+        let ctx = Context::default();
+        let mut app = EditorApp::default();
+        app.settings = Default::default();
+        crate::theme::install(&ctx);
+        crate::q0lang::fonts::install(&ctx, &app.settings.q0lang_font_name);
+        app.settings.theme.apply(&ctx);
+        app.session.show_settings = true;
+        for page in [Page::General, Page::Appearance] {
+            ctx.data_mut(|d| d.insert_temp(Id::new(PAGE_ID), page));
+            let mut times = Vec::new();
+            let mut counts = (0, 0, 0, 0);
+            let mut repaints = 0;
+            for i in 0..340 {
+                let start = Instant::now();
+                let out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            vec2(1280.0, 840.0),
+                        )),
+                        time: Some((i + 400 * page as usize) as f64 / 60.0),
+                        ..Default::default()
+                    },
+                    |ctx| render(&mut app, ctx),
+                );
+                let shapes = out.shapes.len();
+                let meshes = ctx.tessellate(out.shapes, out.pixels_per_point);
+                if i >= 40 {
+                    times.push(start.elapsed().as_micros());
+                    repaints += usize::from(ctx.has_requested_repaint());
+                    let vertices = meshes
+                        .iter()
+                        .map(|m| match &m.primitive {
+                            egui::epaint::Primitive::Mesh(m) => m.vertices.len(),
+                            _ => 0,
+                        })
+                        .sum::<usize>();
+                    counts = (shapes, meshes.len(), vertices, out.textures_delta.set.len());
+                }
+            }
+            times.sort_unstable();
+            eprintln!("{page:?} us p50={} p95={} shapes/meshes/vertices/uploads={counts:?} repaints={repaints}", times[150], times[285]);
+        }
+    }
+
+    #[test]
     fn settings_window_shows_each_page() {
         let ctx = Context::default();
         let mut app = EditorApp::default();
@@ -1444,5 +1896,55 @@ mod tests {
             assert!(shown, "{page:?} did not show");
             assert!(app.session.show_settings);
         }
+    }
+
+    #[test]
+    fn stacked_segmented_controls_with_same_labels_have_distinct_click_targets() {
+        let ctx = Context::default();
+        let mut a = 0_u8;
+        let mut b = 0_u8;
+        let opts = [(0_u8, "Modern"), (1_u8, "Classic Flash")];
+        let mut b_classic_center = egui::Pos2::ZERO;
+        // Frame 1: measure where the second control's "Classic Flash" button sits.
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(600.0, 200.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    crate::color_picker_ui::segmented(ui, 240.0, &mut a, &opts);
+                    let top = ui.cursor().min;
+                    crate::color_picker_ui::segmented(ui, 240.0, &mut b, &opts);
+                    b_classic_center = egui::pos2(top.x + 180.0, top.y + 11.0);
+                });
+            },
+        );
+        // Frame 2 + 3: press & release on the second control's "Classic Flash" segment.
+        for pressed in [true, false] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(600.0, 200.0))),
+                    events: vec![
+                        egui::Event::PointerMoved(b_classic_center),
+                        egui::Event::PointerButton {
+                            pos: b_classic_center,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        crate::color_picker_ui::segmented(ui, 240.0, &mut a, &opts);
+                        crate::color_picker_ui::segmented(ui, 240.0, &mut b, &opts);
+                    });
+                },
+            );
+        }
+        assert_eq!(a, 0, "first segmented control must stay untouched");
+        assert_eq!(b, 1, "second segmented control must register click cleanly");
     }
 }

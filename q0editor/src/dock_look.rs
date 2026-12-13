@@ -85,6 +85,11 @@ impl Tab {
         icon: Icon,
         title: &'static str,
     ) -> Self {
+        // The dock has already filled the strip, but hasn't painted the
+        // scrollbar yet. Use its exact bounds and layer even in floating panes.
+        if look.index == 0 {
+            crate::ui::chrome(ui.ctx()).paint_surface(ui.painter(), look.bar, true);
+        }
         Self {
             key,
             icon,
@@ -366,6 +371,13 @@ fn paint_bar(ctx: &Context, palette: &Palette, font: &FontId, tabs: &[&Tab], now
         (left, right.max(left + 4.0))
     });
 
+    let chrome = crate::ui::chrome(ctx);
+    let style = chrome.ui_style;
+    if let Some(last) = tabs.last() {
+        let mut free = bar;
+        free.min.x = last.rect.right().max(bar.left());
+        chrome.trim(&painter, free);
+    }
     let y = bar.bottom() - 0.5;
     let line = Stroke::new(1.0_f32, palette.line);
     match span {
@@ -377,9 +389,34 @@ fn paint_bar(ctx: &Context, palette: &Palette, font: &FontId, tabs: &[&Tab], now
             painter.line_segment([pos2(bar.left(), y), pos2(bar.right(), y)], line);
         }
     }
+    // Pro Studio, Classic Flash and Industrial add subtle vertical dividers between inactive tabs.
+    if matches!(
+        style,
+        crate::settings::UiStyle::ProStudio
+            | crate::settings::UiStyle::ClassicFlash
+            | crate::settings::UiStyle::Industrial
+    ) {
+        let div_stroke = Stroke::new(1.0_f32, palette.line.gamma_multiply(0.55));
+        for pair in tabs.windows(2) {
+            if !pair[0].active && !pair[1].active {
+                let x = pair[0].rect.right().round() + 0.5;
+                painter.line_segment(
+                    [pos2(x, bar.top() + 5.0), pos2(x, bar.bottom() - 5.0)],
+                    div_stroke,
+                );
+            }
+        }
+    }
     if let (Some(tab), Some((left, right))) = (active, span) {
         let focus = ctx.animate_bool_with_time(tab.leaf.with("q0s_focus"), tab.focused, 0.2);
-        let card = Rect::from_min_max(pos2(left, bar.top() + CARD_TOP), pos2(right, bar.bottom()));
+        let top_inset = match style {
+            crate::settings::UiStyle::ProStudio
+            | crate::settings::UiStyle::Industrial
+            | crate::settings::UiStyle::MinimalFlat => 0.0,
+            crate::settings::UiStyle::ClassicFlash | crate::settings::UiStyle::RetroBevel => 2.0,
+            crate::settings::UiStyle::Modern | crate::settings::UiStyle::GlassSoft => CARD_TOP,
+        };
+        let card = Rect::from_min_max(pos2(left, bar.top() + top_inset), pos2(right, bar.bottom()));
         paint_card(ctx, &painter, palette, card, focus);
     }
     for tab in tabs {
@@ -387,42 +424,223 @@ fn paint_bar(ctx: &Context, palette: &Palette, font: &FontId, tabs: &[&Tab], now
     }
 }
 
-/// The open tab's card: rounded at the top, open at the bottom into its
-/// panel, with the accent along its top, brighter in the panel last used.
+/// The open tab's card, styled according to the active `UiStyle` pack.
 fn paint_card(ctx: &Context, painter: &Painter, palette: &Palette, card: Rect, focus: f32) {
+    let chrome = crate::ui::chrome(ctx);
     let top = |radius: f32| Rounding {
         nw: radius,
         ne: radius,
         sw: 0.0,
         se: 0.0,
     };
-    painter.rect_filled(card, top(6.0), palette.line);
-    painter.rect_filled(
-        Rect::from_min_max(card.min + vec2(1.0, 1.0), card.max + vec2(-1.0, 1.0)),
-        top(5.0),
-        palette.card,
-    );
-    let glow = Rect::from_min_max(
-        card.min + vec2(1.0, 2.0),
-        pos2(card.right() - 1.0, card.top() + 11.0),
-    );
-    painter.add(crate::ui::gradient_shape(
-        ctx,
-        glow,
-        0.0,
-        [
-            palette.accent.gamma_multiply(0.05 + 0.13 * focus),
-            Color32::TRANSPARENT,
-        ],
-    ));
-    painter.rect_filled(
-        Rect::from_min_max(
-            card.min + vec2(1.0, 0.0),
-            pos2(card.right() - 1.0, card.top() + 2.0),
-        ),
-        top(5.0),
-        palette.accent.gamma_multiply(0.4 + 0.6 * focus),
-    );
+    match chrome.ui_style {
+        crate::settings::UiStyle::Modern => {
+            painter.rect_filled(card, top(6.0), palette.line);
+            painter.rect_filled(
+                Rect::from_min_max(card.min + vec2(1.0, 1.0), card.max + vec2(-1.0, 1.0)),
+                top(5.0),
+                palette.card,
+            );
+            let glow = Rect::from_min_max(
+                card.min + vec2(1.0, 2.0),
+                pos2(card.right() - 1.0, card.top() + 11.0),
+            );
+            painter.add(crate::ui::gradient_shape(
+                ctx,
+                glow,
+                0.0,
+                [
+                    palette.accent.gamma_multiply(0.05 + 0.13 * focus),
+                    Color32::TRANSPARENT,
+                ],
+            ));
+            painter.rect_filled(
+                Rect::from_min_max(
+                    card.min + vec2(1.0, 0.0),
+                    pos2(card.right() - 1.0, card.top() + 2.0),
+                ),
+                top(5.0),
+                palette.accent.gamma_multiply(0.4 + 0.6 * focus),
+            );
+        }
+        crate::settings::UiStyle::ClassicFlash => {
+            // Classic Macromedia/Flash CS3-CS6 overlapping squared folder tab:
+            // dark 1px outer frame, crisp top specular bevel, flush into panel.
+            painter.rect_filled(card, top(2.0), palette.line);
+            let inner = Rect::from_min_max(card.min + vec2(1.0, 1.0), card.max + vec2(-1.0, 1.0));
+            painter.rect_filled(inner, top(1.0), palette.card);
+            let hi = if chrome.dark {
+                Color32::from_white_alpha(52)
+            } else {
+                Color32::from_white_alpha(220)
+            };
+            painter.line_segment(
+                [
+                    pos2(inner.left(), inner.top() + 0.5),
+                    pos2(inner.right(), inner.top() + 0.5),
+                ],
+                Stroke::new(1.0_f32, hi),
+            );
+            painter.line_segment(
+                [
+                    pos2(inner.left() + 0.5, inner.top()),
+                    pos2(inner.left() + 0.5, inner.bottom()),
+                ],
+                Stroke::new(1.0_f32, hi.gamma_multiply(0.6)),
+            );
+            if focus > 0.05 {
+                painter.rect_filled(
+                    Rect::from_min_max(
+                        pos2(inner.left(), inner.top()),
+                        pos2(inner.right(), inner.top() + 2.0),
+                    ),
+                    0.0,
+                    palette.accent.gamma_multiply(0.35 + 0.65 * focus),
+                );
+            }
+        }
+        crate::settings::UiStyle::ProStudio => {
+            // Strict Animate CC / CAD flush segmented tab: zero rounding, crisp side hairlines,
+            // bold top accent rule.
+            painter.rect_filled(card, 0.0, palette.card);
+            painter.line_segment(
+                [
+                    pos2(card.left() + 0.5, card.top()),
+                    pos2(card.left() + 0.5, card.bottom()),
+                ],
+                Stroke::new(1.0_f32, palette.line),
+            );
+            painter.line_segment(
+                [
+                    pos2(card.right() - 0.5, card.top()),
+                    pos2(card.right() - 0.5, card.bottom()),
+                ],
+                Stroke::new(1.0_f32, palette.line),
+            );
+            painter.rect_filled(
+                Rect::from_min_max(card.min, pos2(card.right(), card.top() + 2.5)),
+                0.0,
+                palette.accent.gamma_multiply(0.55 + 0.45 * focus),
+            );
+        }
+        crate::settings::UiStyle::RetroBevel => {
+            // Classic Macromedia MX / Win2000 hard 3D chiselled folder tab.
+            painter.rect_filled(card, 0.0, palette.card);
+            let hi = if chrome.dark {
+                Color32::from_white_alpha(65)
+            } else {
+                Color32::from_white_alpha(235)
+            };
+            let lo = chrome.stroke_dark;
+            painter.line_segment(
+                [card.left_top(), card.right_top()],
+                Stroke::new(1.0_f32, hi),
+            );
+            painter.line_segment(
+                [card.left_top(), card.left_bottom()],
+                Stroke::new(1.0_f32, hi),
+            );
+            painter.line_segment(
+                [
+                    pos2(card.left() + 1.0, card.top() + 1.0),
+                    pos2(card.right() - 1.0, card.top() + 1.0),
+                ],
+                Stroke::new(1.0_f32, hi.gamma_multiply(0.5)),
+            );
+            painter.line_segment(
+                [
+                    pos2(card.right() - 0.5, card.top()),
+                    pos2(card.right() - 0.5, card.bottom()),
+                ],
+                Stroke::new(1.0_f32, lo),
+            );
+            painter.line_segment(
+                [
+                    pos2(card.right() - 1.5, card.top() + 1.0),
+                    pos2(card.right() - 1.5, card.bottom()),
+                ],
+                Stroke::new(1.0_f32, Color32::from_black_alpha(55)),
+            );
+            painter.rect_filled(
+                Rect::from_min_max(
+                    pos2(card.left() + 2.0, card.top() + 2.0),
+                    pos2(card.right() - 2.0, card.top() + 4.0),
+                ),
+                0.0,
+                palette.accent.gamma_multiply(0.5 + 0.5 * focus),
+            );
+        }
+        crate::settings::UiStyle::MinimalFlat => {
+            // Swiss flat tab: subtle panel wash + crisp bottom accent underline bar.
+            painter.rect_filled(card, 0.0, palette.card.gamma_multiply(0.92));
+            painter.rect_filled(
+                Rect::from_min_max(
+                    pos2(card.left() + 4.0, card.bottom() - 2.5),
+                    pos2(card.right() - 4.0, card.bottom()),
+                ),
+                1.0,
+                palette.accent.gamma_multiply(0.55 + 0.45 * focus),
+            );
+        }
+        crate::settings::UiStyle::GlassSoft => {
+            // Floating frosted glass pill tab with luminous top specular highlight.
+            let pill = card.shrink2(vec2(2.0, 2.0));
+            let r = 8.0_f32.min(pill.height() * 0.5);
+            let rim = if chrome.dark {
+                Color32::from_white_alpha(52)
+            } else {
+                Color32::from_white_alpha(200)
+            };
+            painter.rect_filled(pill, r, palette.card);
+            painter.add(crate::ui::gradient_shape(
+                ctx,
+                pill,
+                r,
+                [
+                    palette.accent.gamma_multiply(0.10 + 0.14 * focus),
+                    Color32::TRANSPARENT,
+                ],
+            ));
+            painter.rect_stroke(
+                pill,
+                r,
+                Stroke::new(1.0_f32, rim.gamma_multiply(0.45 + 0.35 * focus)),
+            );
+        }
+        crate::settings::UiStyle::Industrial => {
+            // Broadcast console hardware tab with crisp steel sides and left accent LED bar.
+            painter.rect_filled(card, 0.0, palette.card);
+            painter.line_segment(
+                [
+                    pos2(card.left() + 0.5, card.top()),
+                    pos2(card.left() + 0.5, card.bottom()),
+                ],
+                Stroke::new(1.0_f32, palette.line),
+            );
+            painter.line_segment(
+                [
+                    pos2(card.right() - 0.5, card.top()),
+                    pos2(card.right() - 0.5, card.bottom()),
+                ],
+                Stroke::new(1.0_f32, palette.line),
+            );
+            painter.line_segment(
+                [
+                    pos2(card.left(), card.top() + 0.5),
+                    pos2(card.right(), card.top() + 0.5),
+                ],
+                Stroke::new(1.0_f32, palette.line),
+            );
+            painter.rect_filled(
+                Rect::from_min_max(
+                    pos2(card.left() + 1.0, card.top() + 3.0),
+                    pos2(card.left() + 4.0, card.bottom() - 3.0),
+                ),
+                0.0,
+                palette.accent.gamma_multiply(0.55 + 0.45 * focus),
+            );
+        }
+    }
 }
 
 fn paint_tab(
@@ -521,7 +739,23 @@ fn paint_tab(
         .0,
     );
     let y = middle_y + press * 0.8 - hover * (1.0 - open) * 0.7 + tug.y;
-    let left = tab.rect.left() + PAD + tug.x;
+    // A narrow Tools column may have room for the title only with tight
+    // padding. Keep the dock's own close and drag hit areas as laid out.
+    let narrow = tab.bar.width() < tab.rect.width();
+    let mut label_font = font.clone();
+    if narrow {
+        label_font.size = label_font.size.min(11.5);
+    }
+    let galley = painter.layout_no_wrap(tab.title.to_owned(), label_font, text);
+    let icon_only = narrow && tab.bar.width() < galley.size().x + ICON_ROOM + 6.0;
+    let pad = if icon_only {
+        (tab.bar.width() - ICON_SIZE) * 0.5
+    } else if narrow {
+        3.0
+    } else {
+        PAD
+    };
+    let left = tab.rect.left() + pad + tug.x;
     crate::ui::paint_icon(
         painter,
         Rect::from_center_size(
@@ -531,9 +765,10 @@ fn paint_tab(
         tab.icon,
         icon,
     );
-    let galley = painter.layout_no_wrap(tab.title.to_owned(), font.clone(), text);
-    let at = pos2(left + ICON_ROOM, y - galley.size().y * 0.5 + 0.5);
-    painter.galley(at, galley, text);
+    if !icon_only {
+        let at = pos2(left + ICON_ROOM, y - galley.size().y * 0.5 + 0.5);
+        painter.galley(at, galley, text);
+    }
 
     if let Some(close) = tab.close {
         paint_close(
@@ -581,7 +816,8 @@ fn paint_close(
         painter.circle_filled(center, radius, CLOSE_RED.gamma_multiply(0.9 * hot));
     }
     let size = 3.4 * (0.55 + 0.45 * seen.min(1.0));
-    let turn = (1.0 - seen.min(1.0)) * FRAC_PI_2;
+    // The quiet active state is already an ×, never a misleading +.
+    let turn = (1.0 - (seen / 0.45).min(1.0)) * FRAC_PI_2;
     let color = mix(palette.text_dim, Color32::WHITE, hot).gamma_multiply(seen.min(1.0) * shown);
     for angle in [FRAC_PI_4, 3.0 * FRAC_PI_4] {
         let arm = Vec2::angled(angle + turn) * size;

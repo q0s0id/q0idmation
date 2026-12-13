@@ -1116,6 +1116,7 @@ impl PlayerApp {
             .map_or(q0qir::EscapeKey::Quit, |qir| qir.manifest.behaviour.escape);
         if self.preview.enabled
             && escape != q0qir::EscapeKey::Movie
+            && !self.player.as_ref().is_some_and(Player::listens_for_keys)
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             if escape == q0qir::EscapeKey::Quit {
@@ -1162,12 +1163,13 @@ impl PlayerApp {
             return;
         };
         let image = if player.format() == PlayerFormat::Q0v {
-            let Some((spec, rgba)) = player.q0v_current_frame_rgba() else {
+            let Some((spec, premul)) = player.q0v_current_frame_premul_rgba() else {
                 return;
             };
-            ColorImage::from_rgba_unmultiplied(
-                [spec.width.max(1) as usize, spec.height.max(1) as usize],
-                &rgba,
+            super::render::premul_rgba_to_color_image(
+                spec.width.max(1) as usize,
+                spec.height.max(1) as usize,
+                &premul,
             )
         } else {
             let w = self.settings.viewport_w.max(1);
@@ -1318,18 +1320,25 @@ impl App for PlayerApp {
             // display refresh responsiveness even between authored keyframes.
             ctx.request_repaint();
         } else if was_playing {
-            // Pace authored movie playback to its own FPS instead of redrawing
-            // the exact same frame 4-8x on high-refresh monitors.
-            let wait = self
-                .player
-                .as_ref()
-                .and_then(crate::Player::time_until_next_frame)
-                .unwrap_or(Duration::ZERO)
-                .saturating_sub(Duration::from_millis(2));
-            if wait.is_zero() {
+            // High-FPS movies (>= 45 fps, e.g. 60 fps) should stay vsync-paced:
+            // sleeping between frames hits Windows's coarse timer and drops
+            // 60 fps playback to 30 fps. Lower-FPS clips still sleep between
+            // authored frames on high-refresh displays.
+            let high_fps = self.player.as_ref().is_some_and(|p| p.fps() >= 45);
+            if high_fps {
                 ctx.request_repaint();
             } else {
-                ctx.request_repaint_after(wait);
+                let wait = self
+                    .player
+                    .as_ref()
+                    .and_then(crate::Player::time_until_next_frame)
+                    .unwrap_or(Duration::ZERO)
+                    .saturating_sub(Duration::from_millis(2));
+                if wait.is_zero() {
+                    ctx.request_repaint();
+                } else {
+                    ctx.request_repaint_after(wait);
+                }
             }
         }
 
@@ -1895,6 +1904,7 @@ impl PlayerApp {
             return;
         };
         if !player.uses_mouse_events() || player.format() != PlayerFormat::VectorV2 {
+            super::dispatch_keyboard(player, ctx);
             self.last_pointer_stage = None;
             return;
         }
@@ -1934,8 +1944,11 @@ impl PlayerApp {
         };
         let now = (x, y, inside);
         if self.last_pointer_stage != Some(now) || delta != egui::Vec2::ZERO {
+            let modifiers = ctx.input(|i| i.modifiers);
+            player.set_modifiers(modifiers.shift, modifiers.ctrl, modifiers.alt);
             player.dispatch_pointer_event("mouse.move", x, y, inside, 0.0, 0.0);
         }
+        super::dispatch_keyboard(player, ctx);
         if pressed && inside {
             player.dispatch_pointer_event("mouse.down", x, y, true, 0.0, 0.0);
         }
@@ -1945,13 +1958,23 @@ impl PlayerApp {
         if clicked && inside {
             player.dispatch_pointer_event("mouse.click", x, y, true, 0.0, 0.0);
         }
+        if inside && ctx.input(|i| i.pointer.secondary_clicked()) {
+            player.dispatch_pointer_event("mouse.right", x, y, true, 0.0, 0.0);
+        }
         if double_clicked && inside {
             player.dispatch_pointer_event("mouse.double", x, y, true, 0.0, 0.0);
         }
         if inside && scroll != egui::Vec2::ZERO {
             player.dispatch_pointer_event("mouse.wheel", x, y, true, scroll.x, scroll.y);
         }
-        if inside && player.is_hovering_clickable() {
+        if inside
+            && matches!(
+                player.script_value("mouse.hide_cursor"),
+                Some(q0s_format::q0lang::runtime::RuntimeValue::Bool(true))
+            )
+        {
+            ctx.set_cursor_icon(egui::CursorIcon::None);
+        } else if inside && player.is_hovering_clickable() {
             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         self.last_pointer_stage = Some(now);
@@ -2790,6 +2813,79 @@ mod tests {
         });
         ctx.begin_frame(input);
         ctx
+    }
+
+    #[test]
+    fn desktop_game_input_maps_pointer_modifiers_key_and_secondary_click() {
+        let ctx = Context::default();
+        let mut app = PlayerApp::new(None, &ctx);
+        let bytes = crate::tests::q0s_v2_game_fixture(
+            r#"import q0.input
+import q0.mouse
+vy = 0
+pb func update v {
+  return v
+}
+pb func pressed key {
+  game.key = key
+  game.ctrl = input.ctrl
+  game.x = mouse.x
+}
+pb func order target {
+  game.y = mouse.y
+}
+listen key.down pressed
+listen mouse.right order"#,
+        );
+        app.player = Some(Player::from_bytes(&bytes).unwrap());
+        let pos = egui::pos2(60., 80.);
+        let modifiers = Modifiers::CTRL;
+        let mut events = vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::Key {
+                key: Key::Num1,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            },
+        ];
+        for pressed in [true, false] {
+            events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers,
+            });
+        }
+        ctx.begin_frame(egui::RawInput {
+            events,
+            modifiers,
+            ..Default::default()
+        });
+        app.dispatch_stage_pointer(
+            &ctx,
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(200., 200.)),
+        );
+        let _ = ctx.end_frame();
+        let player = app.player.unwrap();
+        assert!(
+            player.initial_script_diagnostics().is_empty(),
+            "{:?}",
+            player.initial_script_diagnostics()
+        );
+        for (name, value) in [
+            ("game.key", "1"),
+            ("game.ctrl", "true"),
+            ("game.x", "30"),
+            ("game.y", "40"),
+        ] {
+            assert_eq!(
+                player.script_value(name).unwrap().display_lossy(),
+                value,
+                "{name}"
+            );
+        }
     }
 
     #[test]

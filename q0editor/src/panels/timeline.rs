@@ -875,6 +875,9 @@ fn timeline_ruler(
         && (response.clicked_by(PointerButton::Primary)
             || (pressed_on_frames && response.dragged_by(PointerButton::Primary)))
     {
+        if pressed_on_frames && response.dragged_by(PointerButton::Primary) {
+            app.session.timeline_scrubbing = true;
+        }
         if let Some(pos) = response
             .interact_pointer_pos()
             .filter(|pos| response.dragged() || pos.x >= label_edge_x)
@@ -1018,9 +1021,11 @@ struct Playhead {
 }
 
 pub fn render(app: &mut EditorApp, ui: &mut Ui) {
+    app.session.timeline_scrubbing = false;
     let scrub_frame_before = app.session.timeline_frame();
     let theme = app.settings.theme.clone();
     look::set_motion(app.settings.timeline_motion);
+    look::set_style(theme.timeline_style);
     look::set_key_look(look::KeyLook {
         round: app.settings.timeline_key_round,
         shine: app.settings.timeline_dot_shine,
@@ -1033,7 +1038,12 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
     crate::select_all::note_timeline(ui.ctx(), panel, panel.left() + label_width);
     set_sizes(app, app.session.current_q0rg_id, &[], &[]);
     save_sizes_when_settled(app, ui.ctx());
-    transport_bar(app, &theme, ui);
+    // Keep the view menu within reach even with the spacious glass preset.
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.x = ui.spacing().item_spacing.x.min(6.0);
+        ui.spacing_mut().button_padding.x = ui.spacing().button_padding.x.min(10.0);
+        transport_bar(app, &theme, ui);
+    });
     ui.separator();
 
     let Some(q0rg_idx) = app
@@ -1717,6 +1727,10 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                 // span cells become bright greys (the Flash look); cells
                 // beyond frame_count are left dark.
                 if !is_folder {
+                    let span_cache_key = Some((
+                        app.active_project_tab_id().unwrap_or(0),
+                        app.state.render_revision(),
+                    ));
                     draw_layer_spans(
                         &painter,
                         &theme,
@@ -1726,6 +1740,7 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                         frame_count,
                         is_current_layer,
                         (q0rg_id, playhead),
+                        span_cache_key,
                     );
                     draw_audio_waveforms(
                         &app.state.project,
@@ -2548,6 +2563,7 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                             app.session.set_timeline_frame(pressed, frame_count);
                         }
                     } else if response.dragged() && app.session.camera_frame_drag.is_none() {
+                        app.session.timeline_scrubbing = true;
                         app.session.camera_track_selected = true;
                         let mut selection = app
                             .session
@@ -2919,6 +2935,7 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
                             app.session.set_timeline_frame(frame, frame_count);
                         }
                     } else if response.dragged() && app.session.timeline_frame_drag.is_none() {
+                        app.session.timeline_scrubbing = true;
                         app.session.selection = Selection::None;
                         app.session.timeline_layer_selection = None;
                         let mut selection = app
@@ -3604,6 +3621,23 @@ fn timeline_layer_context_menu(app: &mut EditorApp, ui: &mut egui::Ui) {
             ui.close_menu();
         }
     });
+    if ui
+        .add_enabled(
+            !app.state.project.layer_is_locked(q0rg_id, layer_id)
+                && (in_selection || metadata.kind != q0s_format::v2::LayerKind::Folder),
+            egui::Button::new("Q0rgify…"),
+        )
+        .on_hover_text(
+            "Move the selected layer(s) into a new q0rg symbol and place it in their spot",
+        )
+        .clicked()
+    {
+        select_layers(app);
+        app.queue(Action::PromptSymbol(
+            crate::symbol_prompt::SymbolRequest::Q0rgify,
+        ));
+        ui.close_menu();
+    }
     ui.separator();
     if ui.button("Move up").clicked() {
         app.queue(Action::MoveLayer(q0rg_id, layer_id, -1));
@@ -3886,6 +3920,20 @@ fn timeline_frame_context_menu(app: &mut EditorApp, ui: &mut egui::Ui) {
         .clicked()
     {
         app.queue(Action::RemoveSelectedTimelineFrames);
+        ui.close_menu();
+    }
+    if ui
+        .add_enabled(
+            app.can_q0rgify_timeline_selection(),
+            egui::Button::new("Q0rgify…"),
+        )
+        .on_hover_text("Move the selected frames into a new q0rg symbol and place it in their spot")
+        .on_disabled_hover_text("Select unlocked frames on at least one non-folder layer")
+        .clicked()
+    {
+        app.queue(Action::PromptSymbol(
+            crate::symbol_prompt::SymbolRequest::Q0rgify,
+        ));
         ui.close_menu();
     }
     ui.separator();
@@ -4279,7 +4327,7 @@ fn transport_bar(app: &mut EditorApp, theme: &Theme, ui: &mut Ui) {
     let id = ui.id().with("timeline_bar_widths");
     let widths: [f32; 3] = ui.data(|data| data.get_temp(id)).unwrap_or([0.0; 3]);
     let full = ui.available_rect_before_wrap();
-    let height = crate::ui::ICON_CONTROL_SIZE + 2.0;
+    let height = (crate::ui::ICON_CONTROL_SIZE + 2.0).max(ui.spacing().interact_size.y);
     let known = widths.iter().all(|width| *width > 0.0);
     let one_row = known && widths.iter().sum::<f32>() + GAP * 2.0 <= full.width();
     let mut people_space = None;
@@ -5579,14 +5627,15 @@ fn draw_empty_cells(
     let bottom = row_y + row_h() - CELL_PAD_Y;
     let fw = frame_w();
     let beyond_5 = theme.empty_beyond_5.to_color32();
+    let mut beyond_batch = look::RowMesh::default();
     for f in slots.clone().filter(|f| *f >= frame_count && f % 5 == 4) {
         let x = base_x + f32::from(f) * fw;
-        painter.rect_filled(
+        beyond_batch.push_rect(
             Rect::from_min_max(pos2(x, top), pos2(x + fw, bottom)),
-            0.0,
             beyond_5,
         );
     }
+    beyond_batch.flush(painter);
     if frame_count == 0 {
         return;
     }
@@ -5602,22 +5651,23 @@ fn draw_empty_cells(
     painter.rect_filled(strip, (strip.height() * 0.2).clamp(1.5, 3.5), inside);
     let fifth = look::mix(inside, theme.text.to_color32(), 0.05);
     let grid = theme.timeline_grid.to_color32().gamma_multiply(0.7);
+    let mut grid_batch = look::RowMesh::default();
     for f in slots.filter(|f| *f < frame_count) {
         let x = base_x + f32::from(f) * fw;
         if f % 5 == 4 && f + 1 < frame_count {
-            painter.rect_filled(
+            grid_batch.push_rect(
                 Rect::from_min_max(pos2(x, top), pos2(x + fw, bottom)),
-                0.0,
                 fifth,
             );
         }
         if f > 0 && (fw >= 7.0 || f % 5 == 0) {
-            painter.line_segment(
-                [pos2(x, top + 1.0), pos2(x, bottom - 1.0)],
-                Stroke::new(1.0_f32, grid),
+            grid_batch.push_rect(
+                Rect::from_min_max(pos2(x - 0.5, top + 1.0), pos2(x + 0.5, bottom - 1.0)),
+                grid,
             );
         }
     }
+    grid_batch.flush(painter);
 }
 
 fn draw_frame_script_markers(
@@ -5770,6 +5820,8 @@ fn draw_audio_waveforms(
         };
         let length =
             u64::from(end - clip.start_frame) * 48_000 / u64::from(project.meta.fps.max(1));
+        let wave_color = accent.gamma_multiply(if clip.muted { 0.35 } else { 0.9 });
+        let mut wave_batch = look::RowMesh::default();
         for column in 0..columns {
             let x0 = visible.left() + column as f32 * visible.width() / columns as f32;
             let x1 = visible.left() + (column + 1) as f32 * visible.width() / columns as f32;
@@ -5794,21 +5846,68 @@ fn draw_audio_waveforms(
                 ));
             let gain = if clip.muted { clip.gain } else { gain };
             let x = (x0 + x1) * 0.5;
-            p.line_segment(
-                [
-                    pos2(x, center - (max * gain).clamp(-1.0, 1.0) * amplitude),
-                    pos2(x, center - (min * gain).clamp(-1.0, 1.0) * amplitude),
-                ],
-                Stroke::new(
-                    1.0_f32,
-                    accent.gamma_multiply(if clip.muted { 0.35 } else { 0.9 }),
-                ),
+            let y_top = center - (max * gain).clamp(-1.0, 1.0) * amplitude;
+            let y_bot = center - (min * gain).clamp(-1.0, 1.0) * amplitude;
+            let top = y_top.min(y_bot);
+            let bot = y_top.max(y_bot).max(top + 0.75);
+            wave_batch.push_rect(
+                Rect::from_min_max(pos2(x - 0.5, top), pos2(x + 0.5, bot)),
+                wave_color,
             );
         }
-        p.line_segment(
-            [pos2(visible.left(), center), pos2(visible.right(), center)],
-            Stroke::new(0.4_f32, accent.gamma_multiply(0.4)),
+        wave_batch.push_rect(
+            Rect::from_min_max(
+                pos2(visible.left(), center - 0.25),
+                pos2(visible.right(), center + 0.25),
+            ),
+            accent.gamma_multiply(0.4),
         );
+        wave_batch.flush(&p);
+    }
+}
+
+#[derive(Clone)]
+struct LayerSpanSummary {
+    keys: Vec<(u16, u8)>,
+    arrows: Vec<(u16, u16, bool)>,
+}
+
+const FLAG_HAS_ART: u8 = 1;
+const FLAG_HAS_TWEEN: u8 = 2;
+const FLAG_HAS_SHAPE_TWEEN: u8 = 4;
+
+fn build_layer_span_summary(
+    layer: &q0s_format::v2::Layer,
+    layer_frame_count: u16,
+) -> LayerSpanSummary {
+    let mut frame_flags: std::collections::HashMap<u16, u8> = std::collections::HashMap::new();
+    let mut arrows = std::collections::BTreeSet::new();
+    for &frame in &layer.explicit_keyframes {
+        if frame < layer_frame_count {
+            frame_flags.entry(frame).or_insert(0);
+        }
+    }
+    for placement in &layer.placements {
+        let frame = placement.frame;
+        if frame < layer_frame_count {
+            let mut flags = FLAG_HAS_ART;
+            if let Some(to_frame) = placement.tween.to_frame() {
+                flags |= FLAG_HAS_TWEEN;
+                if placement.tween.is_shape() {
+                    flags |= FLAG_HAS_SHAPE_TWEEN;
+                }
+                if to_frame < layer_frame_count {
+                    arrows.insert((frame, to_frame, placement.tween.is_shape()));
+                }
+            }
+            *frame_flags.entry(frame).or_insert(0) |= flags;
+        }
+    }
+    let mut keys: Vec<(u16, u8)> = frame_flags.into_iter().collect();
+    keys.sort_unstable_by_key(|&(frame, _)| frame);
+    LayerSpanSummary {
+        keys,
+        arrows: arrows.into_iter().collect(),
     }
 }
 
@@ -5822,6 +5921,7 @@ fn draw_layer_spans(
     frame_count: u16,
     is_current_layer: bool,
     (q0rg_id, playhead): (u16, Playhead),
+    cache_key: Option<(u64, u64)>,
 ) {
     let layer_frame_count = layer
         .timeline_frame_count
@@ -5832,58 +5932,48 @@ fn draw_layer_spans(
         return;
     }
 
-    // Single O(P + K) pass over this row's placements/keys to classify visible
-    // spans, dots, and tween arrows without repeated linear scans per keyframe.
-    const FLAG_HAS_ART: u8 = 1;
-    const FLAG_HAS_TWEEN: u8 = 2;
-    const FLAG_HAS_SHAPE_TWEEN: u8 = 4;
-    let mut frame_flags: std::collections::HashMap<u16, u8> = std::collections::HashMap::new();
-    let mut arrows = std::collections::BTreeSet::new();
-    let mut key_before_start: Option<u16> = None;
-    let mut key_after_end: Option<u16> = None;
-    let mut visible_keys: Vec<u16> = Vec::new();
-    for &frame in &layer.explicit_keyframes {
-        if frame >= layer_frame_count {
-            continue;
-        }
-        if frame < frame_slots.start {
-            key_before_start = Some(key_before_start.map_or(frame, |prev| prev.max(frame)));
-        } else if frame < frame_slots.end {
-            visible_keys.push(frame);
-        } else {
-            key_after_end = Some(key_after_end.map_or(frame, |prev| prev.min(frame)));
-        }
-    }
-    for placement in &layer.placements {
-        let frame = placement.frame;
-        if frame < layer_frame_count {
-            if frame < frame_slots.start {
-                key_before_start = Some(key_before_start.map_or(frame, |prev| prev.max(frame)));
-            } else if frame < frame_slots.end {
-                visible_keys.push(frame);
-            } else {
-                key_after_end = Some(key_after_end.map_or(frame, |prev| prev.min(frame)));
-            }
-            let mut flags = FLAG_HAS_ART;
-            if let Some(to_frame) = placement.tween.to_frame() {
-                flags |= FLAG_HAS_TWEEN;
-                if placement.tween.is_shape() {
-                    flags |= FLAG_HAS_SHAPE_TWEEN;
-                }
-                if frame < frame_slots.end
-                    && to_frame >= frame_slots.start
-                    && to_frame < layer_frame_count
-                {
-                    arrows.insert((frame, to_frame, placement.tween.is_shape()));
-                }
-            }
-            if frame < frame_slots.end {
-                *frame_flags.entry(frame).or_insert(0) |= flags;
+    // Build once per (tab, render_revision, layer) and query the visible window
+    // in O(log K + visible) instead of scanning 65k+ baked placements every frame.
+    let summary: std::sync::Arc<LayerSpanSummary> = if let Some((tab_id, revision)) = cache_key {
+        let id = egui::Id::new(("timeline_layer_spans_summary", q0rg_id, layer.layer_id));
+        let fingerprint = (
+            tab_id,
+            revision,
+            layer_frame_count,
+            layer.placements.len(),
+            layer.explicit_keyframes.len(),
+        );
+        let cached = painter.ctx().data(|data| {
+            data.get_temp::<(
+                (u64, u64, u16, usize, usize),
+                std::sync::Arc<LayerSpanSummary>,
+            )>(id)
+        });
+        match cached {
+            Some((stored_fp, summary)) if stored_fp == fingerprint => summary,
+            _ => {
+                let summary =
+                    std::sync::Arc::new(build_layer_span_summary(layer, layer_frame_count));
+                painter
+                    .ctx()
+                    .data_mut(|data| data.insert_temp(id, (fingerprint, summary.clone())));
+                summary
             }
         }
-    }
-    visible_keys.sort_unstable();
-    visible_keys.dedup();
+    } else {
+        std::sync::Arc::new(build_layer_span_summary(layer, layer_frame_count))
+    };
+
+    let vis_start = summary
+        .keys
+        .partition_point(|&(frame, _)| frame < frame_slots.start);
+    let vis_end = summary
+        .keys
+        .partition_point(|&(frame, _)| frame < frame_slots.end);
+    let key_before_start = vis_start.checked_sub(1).map(|idx| summary.keys[idx]);
+    let key_after_end = summary.keys.get(vis_end).copied();
+    let visible_slice = &summary.keys[vis_start..vis_end];
+    let visible_keys: Vec<u16> = visible_slice.iter().map(|&(frame, _)| frame).collect();
     let pops = look::key_pops(
         painter.ctx(),
         egui::Id::new(("timeline_keys", q0rg_id, layer.layer_id)),
@@ -5905,24 +5995,23 @@ fn draw_layer_spans(
 
     // Assemble the small window of keyframes affecting visible slots:
     // `[last_key_before_start?, visible_keys..., first_key_after_end?]`.
-    let mut window_keys = Vec::with_capacity(visible_keys.len() + 2);
+    let mut window_keys = Vec::with_capacity(visible_slice.len() + 2);
     if let Some(before) = key_before_start {
         window_keys.push(before);
     }
-    window_keys.extend_from_slice(&visible_keys);
+    window_keys.extend_from_slice(visible_slice);
     if let Some(after) = key_after_end {
         window_keys.push(after);
     }
 
-    for (position, keyframe) in window_keys.iter().copied().enumerate() {
+    let mut span_batch = look::RowMesh::default();
+    for (position, (keyframe, flags)) in window_keys.iter().copied().enumerate() {
         // This row can end before the q0rg. Keep the final hold inside that
         // layer's own timeline so cells after it remain beyond cells.
         let span_end = window_keys
             .get(position + 1)
-            .copied()
-            .map(|next| next.saturating_sub(1))
+            .map(|&(next, _)| next.saturating_sub(1))
             .unwrap_or_else(|| layer_frame_count.saturating_sub(1));
-        let flags = frame_flags.get(&keyframe).copied().unwrap_or(0);
         if span_end < frame_slots.start
             || keyframe >= frame_slots.end
             || span_end < keyframe
@@ -5936,7 +6025,8 @@ fn draw_layer_spans(
         let x1 = base_x + (f32::from(span_end) + 1.0) * frame_w();
         // Each keyframe starts its own block, so two neighbouring keys never
         // fuse into one long cell.
-        look::paint_span(
+        look::paint_span_batched(
+            &mut span_batch,
             painter,
             Rect::from_min_max(pos2(x0, cell_top), pos2(x1, cell_bot)),
             if has_shape_tween {
@@ -5950,10 +6040,14 @@ fn draw_layer_spans(
             !has_tween && span_end > keyframe,
         );
     }
+    span_batch.flush(painter);
 
     let mid_y = row_y + row_h() * 0.5;
     let bead_x = base_x + (playhead.shown + 0.5) * frame_w();
-    for (from_frame, to_frame, is_shape) in arrows {
+    for &(from_frame, to_frame, is_shape) in &summary.arrows {
+        if from_frame >= frame_slots.end || to_frame < frame_slots.start {
+            continue;
+        }
         look::paint_tween_arrow(
             painter,
             (
@@ -5976,9 +6070,11 @@ fn draw_layer_spans(
     } else {
         theme.empty_inside.to_color32()
     };
-    for keyframe in visible_keys {
-        let blank = (frame_flags.get(&keyframe).copied().unwrap_or(0) & FLAG_HAS_ART) == 0;
-        look::paint_key(
+    let mut key_batch = look::RowMesh::default();
+    for &(keyframe, flags) in visible_slice {
+        let blank = (flags & FLAG_HAS_ART) == 0;
+        look::paint_key_batched(
+            &mut key_batch,
             painter,
             &look::Key {
                 center: pos2(
@@ -5999,6 +6095,7 @@ fn draw_layer_spans(
             },
         );
     }
+    key_batch.flush(painter);
 }
 
 #[cfg(test)]
@@ -6453,6 +6550,7 @@ mod tests {
                         shown: 0.0,
                     },
                 ),
+                None,
             );
         });
         assert!(output.shapes.iter().any(|shape| matches!(

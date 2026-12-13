@@ -220,7 +220,39 @@ pub(crate) fn transform_appearance(
     transform: Affine,
 ) -> VectorAppearance {
     let mut transformed = appearance.clone();
-    transformed.field_transform = Affine::compose(transform, appearance.field_transform);
+    if !appearance.material_source.is_empty() {
+        // Frozen canonical field: material_source, erase_mask, clip_mask, and
+        // fill_gradient.transform live in canonical field space; renderers
+        // compose `field_transform * gradient.transform`, so only update
+        // `field_transform` and never double-transform `fill_gradient.transform`.
+        transformed.field_transform = Affine::compose(transform, appearance.field_transform);
+        return transformed;
+    }
+    // Unfrozen appearance (`material_source` is empty): `v2::validate` requires
+    // `field_transform == Affine::IDENTITY`. Transform masks and gradient
+    // directly in local vector space so the effective gradient moves once.
+    let apply_paths = |paths: &mut [VPath]| {
+        for path in paths {
+            for anchor in &mut path.anchors {
+                anchor.point = transform.apply(anchor.point);
+                if let Some(handle) = &mut anchor.in_handle {
+                    *handle = transform.apply(*handle);
+                }
+                if let Some(handle) = &mut anchor.out_handle {
+                    *handle = transform.apply(*handle);
+                }
+            }
+        }
+    };
+    apply_paths(&mut transformed.erase_mask);
+    apply_paths(&mut transformed.clip_mask);
+    if let Some(gradient) = &mut transformed.fill_gradient {
+        gradient.transform = Affine::compose(
+            transform,
+            Affine::compose(appearance.field_transform, gradient.transform),
+        );
+    }
+    transformed.field_transform = Affine::IDENTITY;
     transformed
 }
 
@@ -1690,5 +1722,78 @@ mod tests {
             ty: -5.0,
         };
         assert_fast_encloses_exact(&app.state.project);
+    }
+
+    #[test]
+    fn transform_appearance_moves_frozen_and_unfrozen_gradients_exactly_once() {
+        let base_grad = GradientFill {
+            kind: GradientKind::Radial,
+            stops: vec![
+                GradientStop {
+                    position: 0.0,
+                    color: Rgba {
+                        r: 255,
+                        g: 0,
+                        b: 0,
+                        a: 255,
+                    },
+                },
+                GradientStop {
+                    position: 1.0,
+                    color: Rgba {
+                        r: 0,
+                        g: 0,
+                        b: 0,
+                        a: 0,
+                    },
+                },
+            ],
+            transform: Affine {
+                a11: 30.0,
+                a12: 0.0,
+                a21: 0.0,
+                a22: 30.0,
+                tx: 250.0,
+                ty: 180.0,
+            },
+        };
+        let shift = Affine {
+            tx: -200.0,
+            ty: -150.0,
+            ..Affine::IDENTITY
+        };
+
+        // Frozen appearance: only field_transform changes; effective = field * gradient shifts once.
+        let frozen = VectorAppearance {
+            material: VectorMaterial::Solid,
+            erase_mask: Vec::new(),
+            material_source: vec![square_path(220.0, 150.0, 280.0, 210.0)],
+            clip_mask: Vec::new(),
+            field_transform: Affine::IDENTITY,
+            fill_gradient: Some(base_grad.clone()),
+        };
+        let moved_frozen = transform_appearance(&frozen, shift);
+        assert_eq!(moved_frozen.field_transform, shift);
+        let eff_frozen =
+            crate::paint::effective_fill_gradient(&moved_frozen).expect("effective gradient");
+        assert!((eff_frozen.transform.tx - 50.0).abs() < 1e-3);
+        assert!((eff_frozen.transform.ty - 30.0).abs() < 1e-3);
+
+        // Unfrozen appearance: field_transform stays IDENTITY (required by v2::validate),
+        // and fill_gradient.transform shifts once.
+        let unfrozen = VectorAppearance {
+            material: VectorMaterial::Solid,
+            erase_mask: Vec::new(),
+            material_source: Vec::new(),
+            clip_mask: Vec::new(),
+            field_transform: Affine::IDENTITY,
+            fill_gradient: Some(base_grad),
+        };
+        let moved_unfrozen = transform_appearance(&unfrozen, shift);
+        assert_eq!(moved_unfrozen.field_transform, Affine::IDENTITY);
+        let eff_unfrozen =
+            crate::paint::effective_fill_gradient(&moved_unfrozen).expect("effective gradient");
+        assert!((eff_unfrozen.transform.tx - 50.0).abs() < 1e-3);
+        assert!((eff_unfrozen.transform.ty - 30.0).abs() < 1e-3);
     }
 }

@@ -697,10 +697,13 @@ fn grant_picker(
                         _ => false,
                     })
                     .count();
+                let display_name = crate::graphics::display_q0rg_name(q0rg);
                 let mut title = if q0rg.q0rg_id == entry {
-                    format!("{} · main timeline", q0rg.name)
+                    format!("{display_name} · main timeline")
+                } else if crate::graphics::is_group_q0rg(q0rg) {
+                    format!("{display_name} · group")
                 } else {
-                    format!("{} · symbol", q0rg.name)
+                    format!("{display_name} · symbol")
                 };
                 if assigned > 0 {
                     title.push_str(&format!(" · {assigned} ticked"));
@@ -2671,7 +2674,11 @@ impl Online {
                                 if names.is_empty() {
                                     continue;
                                 }
-                                ui.label(RichText::new(&q0rg.name).small().strong());
+                                ui.label(
+                                    RichText::new(crate::graphics::display_q0rg_name(q0rg))
+                                        .small()
+                                        .strong(),
+                                );
                                 ui.label(RichText::new(names.join(", ")).small().color(pal.dim));
                             }
                         });

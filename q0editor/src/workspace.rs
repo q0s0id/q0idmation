@@ -928,8 +928,7 @@ impl TabViewer for Viewer<'_> {
     }
 
     fn ui(&mut self, ui: &mut Ui, tab: &mut PanelTab) {
-        // The stage keeps its own canvas colour.
-        crate::ui::panel_backdrop(ui, tab.panel != Panel::Stage);
+        crate::ui::panel_backdrop(ui);
         ui.push_id(tab.id, |ui| self.panel_ui(ui, tab));
     }
 }
@@ -1085,69 +1084,70 @@ pub(crate) fn render(app: &mut EditorApp, ctx: &Context) {
             }
             let mut style = egui_dock::Style::from_egui(ui.style());
             style.dock_area_padding = Some(egui::Margin::ZERO);
-            style.tab_bar.height = crate::ui::TAB_BAR_HEIGHT;
-            if crate::ui::chrome(ui.ctx()).enabled {
-                // The bars' gradient goes underneath, in `tab_bars` below.
-                // Tabs at rest sit on it unboxed; the open tab is a piece
-                // of its panel, rounded at the top.
-                style.tab_bar.bg_fill = egui::Color32::TRANSPARENT;
-                let top = egui::Rounding {
-                    nw: 6.0,
-                    ne: 6.0,
-                    sw: 0.0,
-                    se: 0.0,
-                };
-                for tab in [
-                    &mut style.tab.active,
-                    &mut style.tab.inactive,
-                    &mut style.tab.focused,
-                    &mut style.tab.hovered,
-                    &mut style.tab.inactive_with_kb_focus,
-                ] {
-                    tab.rounding = top;
+            let chrome = crate::ui::chrome(ui.ctx());
+            style.tab_bar.height = chrome
+                .tab_height()
+                .max(ui.text_style_height(&egui::TextStyle::Button) + 5.0);
+            style.tab_bar.bg_fill = chrome.panel_flat;
+            let body_margin = match app.settings.theme.ui_density {
+                crate::settings::UiDensity::Compact => 1.5,
+                crate::settings::UiDensity::Normal => 3.0,
+                crate::settings::UiDensity::Roomy => 5.0,
+            };
+            style.tab.tab_body.inner_margin = egui::Margin::same(body_margin);
+            let accent = app.settings.theme.accent.to_color32();
+            // A thin line between panels, still easy to grab, weighted by PanelBorders.
+            match app.settings.theme.panel_borders {
+                crate::settings::PanelBorders::Default => {
+                    style.separator.width = 2.0;
                 }
-                for tab in [
-                    &mut style.tab.inactive,
-                    &mut style.tab.inactive_with_kb_focus,
-                ] {
-                    tab.bg_fill = egui::Color32::TRANSPARENT;
-                    tab.outline_color = egui::Color32::TRANSPARENT;
+                crate::settings::PanelBorders::Soft => {
+                    style.separator.width = 2.0;
+                    style.separator.color_idle = crate::ui::blend(
+                        app.settings.theme.window.to_color32(),
+                        app.settings.theme.text.to_color32(),
+                        0.08,
+                    );
                 }
-                style.tab.hovered.bg_fill = ui
-                    .visuals()
-                    .widgets
-                    .hovered
-                    .weak_bg_fill
-                    .gamma_multiply(0.6);
-                style.tab.hovered.outline_color = egui::Color32::TRANSPARENT;
+                crate::settings::PanelBorders::Crisp => {
+                    style.separator.width = 2.5;
+                    style.separator.color_idle = app.settings.theme.stroke_dark.to_color32();
+                }
+                crate::settings::PanelBorders::Accent => {
+                    style.separator.width = 2.5;
+                    style.separator.color_idle =
+                        crate::ui::blend(app.settings.theme.stroke_dark.to_color32(), accent, 0.45);
+                }
+                crate::settings::PanelBorders::Borderless => {
+                    style.separator.width = 1.0;
+                    style.separator.color_idle = crate::ui::blend(
+                        app.settings.theme.window.to_color32(),
+                        app.settings.theme.text.to_color32(),
+                        0.04,
+                    );
+                }
             }
-            style.tab.tab_body.inner_margin = egui::Margin::same(3.0);
-            // A thin line between panels, still easy to grab.
-            style.separator.width = 2.0;
             style.separator.extra_interact_width = 8.0;
             // How narrow a docked panel may get. egui_dock's own 175 kept the
             // tool column from ever shrinking to one button per row, and
             // snapped it back wider whenever it was dragged.
             style.separator.extra = 40.0;
             style.tab.minimum_width = Some(24.0);
-            style.overlay.selection_color =
-                app.settings.theme.accent.to_color32().linear_multiply(0.35);
+            style.overlay.selection_color = accent.linear_multiply(0.35);
             style.overlay.overlay_type = egui_dock::OverlayType::Widgets;
             // The overlay is drawn by `dock_look`, animated; egui_dock only
             // works out where a tab would land.
             style.overlay.q0s_custom = true;
             style.overlay.max_button_size = 44.0;
             style.overlay.button_spacing = 8.0;
-            let accent = app.settings.theme.accent.to_color32();
             style.separator.color_hovered =
                 crate::ui::blend(style.separator.color_idle, accent, 0.7);
             style.separator.color_dragged = accent;
-            let chrome = crate::ui::chrome(ui.ctx());
             let palette = crate::dock_look::Palette {
                 accent,
                 text: app.settings.theme.text.to_color32(),
                 text_dim: app.settings.theme.text_dim.to_color32(),
-                card: chrome.pick(chrome.panel, style.tab.tab_body.bg_fill)[0],
+                card: chrome.pick(chrome.panel, chrome.window_flat)[0],
                 line: ui.visuals().widgets.noninteractive.bg_stroke.color,
                 hover: chrome.pick(chrome.hover, ui.visuals().widgets.hovered.weak_bg_fill)[0],
                 tile: app.settings.theme.window.to_color32(),
@@ -1172,7 +1172,6 @@ pub(crate) fn render(app: &mut EditorApp, ctx: &Context) {
             ui.visuals_mut().window_stroke = egui::Stroke::NONE;
             ui.visuals_mut().window_rounding = egui::Rounding::ZERO;
             let mut dock_ui = ui.child_ui(bounds, *ui.layout());
-            let tab_bars = dock_ui.painter().add(egui::Shape::Noop);
             DockArea::new(&mut workspace.dock)
                 .id(Id::new("editor_workspace"))
                 .style(style)
@@ -1180,7 +1179,6 @@ pub(crate) fn render(app: &mut EditorApp, ctx: &Context) {
                 .show_window_close_buttons(false)
                 .show_window_collapse_buttons(false)
                 .show_inside(&mut dock_ui, &mut viewer);
-            crate::ui::paint_tab_bars(&dock_ui, tab_bars);
             let collapse = viewer.collapse.take();
             let edge = viewer.edge_preview.map(|split| {
                 let mut preview = bounds;

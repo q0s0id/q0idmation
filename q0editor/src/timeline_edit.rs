@@ -580,7 +580,7 @@ fn shift_rig_keys_after_removed_columns(
     rig.channels.retain(|channel| !channel.keys.is_empty());
 }
 
-fn selected_frame_bounds(
+pub(crate) fn selected_frame_bounds(
     project: &ProjectV2,
     q0rg_id: u16,
     selection: TimelineSelection,
@@ -2446,7 +2446,7 @@ pub fn move_frames(
     Some(moved)
 }
 
-fn selected_layer_ids(
+pub(crate) fn selected_layer_ids(
     project: &ProjectV2,
     q0rg_id: u16,
     selection: TimelineLayerSelection,
@@ -2754,6 +2754,494 @@ pub fn paste_layers(
         anchor_layer_id: pasted_ui_top,
         focus_layer_id: pasted_ui_bottom,
     })
+}
+
+/// Result of moving a timeline frame span across one or more layers into a
+/// new `Q0rg` symbol and placing it in their spot on the parent timeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Q0rgifyResult {
+    pub new_q0rg_id: u16,
+    pub anchor_layer_id: u16,
+    pub placement_idx: usize,
+    pub first_frame: u16,
+    pub last_frame: u16,
+    pub layer_count: usize,
+}
+
+/// Move `first_frame..=last_frame` across `layer_ids_bottom_to_top` (which must
+/// be ordered bottom-to-top as stored in `parent.layers`) into a new `Q0rg`
+/// symbol, then place that symbol back on the topmost selected layer at
+/// `first_frame` with placement-relative playback while preserving all frames
+/// before `first_frame` and after `last_frame`.
+pub fn q0rgify_frames(
+    project: &mut ProjectV2,
+    parent_q0rg_id: u16,
+    layer_ids_bottom_to_top: &[u16],
+    first_frame: u16,
+    last_frame: u16,
+    new_q0rg_name: String,
+) -> Result<Q0rgifyResult, &'static str> {
+    use q0s_format::v2::{Placement, PlacementFx, Q0rg, Q0rgPlayback, Target, Transform2D, Vec2};
+
+    if layer_ids_bottom_to_top.is_empty() {
+        return Err("select at least one non-folder layer");
+    }
+    let Some(parent_idx) = q0rg_index(project, parent_q0rg_id) else {
+        return Err("current timeline no longer exists");
+    };
+    let parent_frame_count = project.q0rgs[parent_idx].frame_count.max(1);
+    let max_frame = parent_frame_count.saturating_sub(1);
+    let first_frame = first_frame.min(max_frame);
+    let last_frame = last_frame.max(first_frame).min(max_frame);
+    let span_len = last_frame
+        .saturating_sub(first_frame)
+        .saturating_add(1)
+        .max(1);
+
+    for &layer_id in layer_ids_bottom_to_top {
+        if project.layer_is_folder(parent_q0rg_id, layer_id) {
+            return Err("folders cannot be q0rgified directly");
+        }
+        if project.layer_is_locked(parent_q0rg_id, layer_id) {
+            return Err("locked layers cannot be q0rgified");
+        }
+    }
+
+    let Some(new_q0rg_id) = project
+        .q0rgs
+        .iter()
+        .map(|q0rg| q0rg.q0rg_id)
+        .max()
+        .unwrap_or(0)
+        .checked_add(1)
+    else {
+        return Err("no free symbol ids");
+    };
+
+    let selected_set: HashSet<u16> = layer_ids_bottom_to_top.iter().copied().collect();
+    let old_to_new: HashMap<u16, u16> = layer_ids_bottom_to_top
+        .iter()
+        .enumerate()
+        .map(|(idx, &old_id)| (old_id, (idx + 1) as u16))
+        .collect();
+    let anchor_layer_id = *layer_ids_bottom_to_top.last().unwrap();
+
+    let has_external_parent = layer_ids_bottom_to_top.iter().any(|&layer_id| {
+        project
+            .runtime
+            .layer_parents
+            .get(&LayerKey {
+                q0rg_id: parent_q0rg_id,
+                layer_id,
+            })
+            .is_some_and(|parent_id| !selected_set.contains(parent_id))
+    });
+
+    // Build the new symbol's layers (preserving bottom-to-top draw order),
+    // baking held/interpolated boundary states and preserving tweens.
+    let mut new_layers = Vec::with_capacity(layer_ids_bottom_to_top.len());
+    let mut new_metadata = Vec::new();
+    let mut new_parents = Vec::new();
+    let mut new_scripts = Vec::new();
+    {
+        let parent = &project.q0rgs[parent_idx];
+        for &old_layer_id in layer_ids_bottom_to_top {
+            let Some(layer) = parent.layers.iter().find(|l| l.layer_id == old_layer_id) else {
+                return Err("selected layer no longer exists");
+            };
+            let new_layer_id = old_to_new[&old_layer_id];
+            let eff_len = layer
+                .timeline_frame_count
+                .unwrap_or(parent_frame_count)
+                .min(parent_frame_count);
+
+            let (timeline_frame_count, explicit_keyframes, placements) = if eff_len <= first_frame {
+                (None, vec![0], Vec::new())
+            } else {
+                let new_tfc = if eff_len <= last_frame {
+                    Some(eff_len.saturating_sub(first_frame).max(1))
+                } else {
+                    None
+                };
+                let active_last = last_frame.min(eff_len.saturating_sub(1));
+                let mut explicit_keyframes: Vec<u16> = layer
+                    .explicit_keyframes
+                    .iter()
+                    .copied()
+                    .filter(|frame| (first_frame..=active_last).contains(frame))
+                    .map(|frame| frame - first_frame)
+                    .collect();
+                let mut placements = Vec::new();
+                let mut needs_baked_end = false;
+
+                if !layer.has_keyframe(first_frame) {
+                    let states = q0s_format::raster::active_placement_states_at(layer, first_frame);
+                    if states.is_empty() {
+                        explicit_keyframes.push(0);
+                    } else {
+                        for state in states {
+                            let Some(orig) = layer.placements.get(state.index) else {
+                                continue;
+                            };
+                            let mut placement = orig.clone();
+                            placement.frame = 0;
+                            placement.transform = state.transform;
+                            placement.fx = state.fx;
+                            placement.tween = match orig.tween.to_frame() {
+                                Some(to_frame)
+                                    if !matches!(orig.tween, Tween::Shape { .. })
+                                        && to_frame > first_frame
+                                        && to_frame <= active_last =>
+                                {
+                                    orig.tween.with_to_frame(to_frame - first_frame)
+                                }
+                                Some(to_frame)
+                                    if !matches!(orig.tween, Tween::Shape { .. })
+                                        && to_frame > active_last
+                                        && active_last > first_frame =>
+                                {
+                                    needs_baked_end = true;
+                                    orig.tween.with_to_frame(active_last - first_frame)
+                                }
+                                _ => Tween::None,
+                            };
+                            placements.push(placement);
+                        }
+                    }
+                }
+
+                for orig in &layer.placements {
+                    if !(first_frame..=active_last).contains(&orig.frame) {
+                        continue;
+                    }
+                    let mut placement = orig.clone();
+                    placement.frame -= first_frame;
+                    placement.tween = match orig.tween.to_frame() {
+                        Some(to_frame) if (first_frame..=active_last).contains(&to_frame) => {
+                            orig.tween.with_to_frame(to_frame - first_frame)
+                        }
+                        Some(to_frame)
+                            if !matches!(orig.tween, Tween::Shape { .. })
+                                && to_frame > active_last
+                                && orig.frame < active_last =>
+                        {
+                            needs_baked_end = true;
+                            orig.tween.with_to_frame(active_last - first_frame)
+                        }
+                        _ => Tween::None,
+                    };
+                    placements.push(placement);
+                }
+
+                if needs_baked_end && !layer.has_keyframe(active_last) {
+                    for state in q0s_format::raster::active_placement_states_at(layer, active_last)
+                    {
+                        let Some(orig) = layer.placements.get(state.index) else {
+                            continue;
+                        };
+                        let mut placement = orig.clone();
+                        placement.frame = active_last - first_frame;
+                        placement.transform = state.transform;
+                        placement.fx = state.fx;
+                        placement.tween = Tween::None;
+                        placements.push(placement);
+                    }
+                }
+
+                explicit_keyframes.sort_unstable();
+                explicit_keyframes.dedup();
+                (new_tfc, explicit_keyframes, placements)
+            };
+
+            new_layers.push(Layer {
+                layer_id: new_layer_id,
+                timeline_frame_count,
+                name: layer.name.clone(),
+                explicit_keyframes,
+                placements,
+            });
+
+            if let Some(meta) = project.layer_metadata.get(&LayerKey {
+                q0rg_id: parent_q0rg_id,
+                layer_id: old_layer_id,
+            }) {
+                let mut cloned = *meta;
+                cloned.locked = false;
+                cloned.parent_folder_id = None;
+                cloned.mask_layer_id = cloned
+                    .mask_layer_id
+                    .and_then(|mask_id| old_to_new.get(&mask_id).copied());
+                new_metadata.push((
+                    LayerKey {
+                        q0rg_id: new_q0rg_id,
+                        layer_id: new_layer_id,
+                    },
+                    cloned,
+                ));
+            }
+
+            if let Some(&old_parent) = project.runtime.layer_parents.get(&LayerKey {
+                q0rg_id: parent_q0rg_id,
+                layer_id: old_layer_id,
+            }) {
+                if let Some(&new_parent) = old_to_new.get(&old_parent) {
+                    new_parents.push((
+                        LayerKey {
+                            q0rg_id: new_q0rg_id,
+                            layer_id: new_layer_id,
+                        },
+                        new_parent,
+                    ));
+                }
+            }
+
+            for script in &project.runtime.frame_scripts {
+                if script.q0rg_id == parent_q0rg_id
+                    && script.layer_id == old_layer_id
+                    && (first_frame..=last_frame).contains(&script.frame)
+                {
+                    let mut moved = script.clone();
+                    moved.q0rg_id = new_q0rg_id;
+                    moved.layer_id = new_layer_id;
+                    moved.frame -= first_frame;
+                    new_scripts.push(moved);
+                }
+            }
+        }
+    }
+
+    // Move audio clips that start inside the selected span into the new q0rg.
+    let mut moved_audio = Vec::new();
+    project.audio_clips.retain(|clip| {
+        if clip.q0rg_id == parent_q0rg_id
+            && selected_set.contains(&clip.layer_id)
+            && (first_frame..=last_frame).contains(&clip.start_frame)
+        {
+            let mut moved = *clip;
+            moved.q0rg_id = new_q0rg_id;
+            moved.layer_id = old_to_new[&clip.layer_id];
+            moved.start_frame -= first_frame;
+            moved_audio.push(moved);
+            false
+        } else {
+            true
+        }
+    });
+
+    project.q0rgs.push(Q0rg {
+        q0rg_id: new_q0rg_id,
+        name: new_q0rg_name,
+        frame_count: span_len,
+        script: String::new(),
+        layers: new_layers,
+    });
+    for (key, meta) in new_metadata {
+        project.layer_metadata.insert(key, meta);
+    }
+    for (key, parent_layer_id) in new_parents {
+        project.runtime.layer_parents.insert(key, parent_layer_id);
+    }
+    project.runtime.frame_scripts.extend(new_scripts);
+    for mut clip in moved_audio {
+        if q0s_format::v2::audio_clip_end_frame(project, clip)
+            .is_some_and(|end_frame| end_frame > span_len)
+        {
+            let max_dur = span_len.saturating_sub(clip.start_frame).max(1);
+            clip.duration_frames = Some(
+                clip.duration_frames
+                    .map_or(max_dur, |dur| dur.min(max_dur).max(1)),
+            );
+        }
+        project.audio_clips.push(clip);
+    }
+
+    // Compute registration point from the new symbol's visual bounds so its
+    // origin sits cleanly at its top-left corner (matching Convert to Symbol).
+    let registration = if has_external_parent {
+        (0.0_f32, 0.0_f32)
+    } else {
+        q0rg_registration_top_left(project, new_q0rg_id)
+            .map(|(x, y)| (x.floor(), y.floor()))
+            .unwrap_or((0.0, 0.0))
+    };
+    if registration != (0.0, 0.0) {
+        crate::selection_edit::move_q0rg_unparented_content(
+            project,
+            new_q0rg_id,
+            Vec2::new(-registration.0, -registration.1),
+        );
+    }
+
+    // Preserve any content after `last_frame` on the parent timeline before
+    // clearing `first_frame..=last_frame`.
+    let post_frame = last_frame.checked_add(1);
+    if let Some(pf) = post_frame {
+        let parent = &mut project.q0rgs[parent_idx];
+        for &layer_id in layer_ids_bottom_to_top {
+            let Some(layer) = parent.layers.iter_mut().find(|l| l.layer_id == layer_id) else {
+                continue;
+            };
+            let eff_len = layer
+                .timeline_frame_count
+                .unwrap_or(parent_frame_count)
+                .min(parent_frame_count);
+            if pf < eff_len && !layer.has_keyframe(pf) {
+                let states = q0s_format::raster::active_placement_states_at(layer, pf);
+                if states.is_empty() {
+                    layer.ensure_explicit_keyframe(pf);
+                } else {
+                    let mut baked = Vec::with_capacity(states.len());
+                    for state in states {
+                        let Some(orig) = layer.placements.get(state.index) else {
+                            continue;
+                        };
+                        let mut placement = orig.clone();
+                        placement.frame = pf;
+                        placement.transform = state.transform;
+                        placement.fx = state.fx;
+                        placement.tween = match orig.tween.to_frame() {
+                            Some(to_frame)
+                                if !matches!(orig.tween, Tween::Shape { .. }) && to_frame > pf =>
+                            {
+                                orig.tween
+                            }
+                            _ => Tween::None,
+                        };
+                        baked.push(placement);
+                    }
+                    layer.placements.extend(baked);
+                }
+            }
+        }
+    }
+
+    // Remove moved frame scripts from the parent timeline.
+    project.runtime.frame_scripts.retain(|script| {
+        script.q0rg_id != parent_q0rg_id
+            || !selected_set.contains(&script.layer_id)
+            || !(first_frame..=last_frame).contains(&script.frame)
+    });
+    project
+        .runtime
+        .frame_scripts
+        .sort_by_key(|script| (script.q0rg_id, script.frame, script.layer_id));
+
+    // Clear `first_frame..=last_frame` on all selected layers of the parent
+    // and place the new Q0rg on the anchor layer with placement-relative playback.
+    let mut placed_idx = 0;
+    {
+        let parent = &mut project.q0rgs[parent_idx];
+        for &layer_id in layer_ids_bottom_to_top {
+            let Some(layer) = parent.layers.iter_mut().find(|l| l.layer_id == layer_id) else {
+                continue;
+            };
+            clear_frame_range(layer, first_frame, last_frame, false);
+            if layer_id == anchor_layer_id {
+                layer.extend_timeline_through(last_frame);
+                let fx = PlacementFx {
+                    q0rg_playback: Q0rgPlayback {
+                        placement_relative: true,
+                        ..Q0rgPlayback::default()
+                    },
+                    ..PlacementFx::default()
+                };
+                placed_idx = layer.placements.len();
+                layer.push_placement(Placement {
+                    pivot: None,
+                    instance_id: 0,
+                    frame: first_frame,
+                    target: Target::Q0rg(new_q0rg_id),
+                    transform: Transform2D {
+                        tx: registration.0,
+                        ty: registration.1,
+                        ..Transform2D::IDENTITY
+                    },
+                    tween: Tween::None,
+                    fx,
+                });
+                if let Some(pf) = post_frame {
+                    let eff_len = layer
+                        .timeline_frame_count
+                        .unwrap_or(parent_frame_count)
+                        .min(parent_frame_count);
+                    if pf < eff_len && !layer.has_keyframe(pf) {
+                        layer.ensure_explicit_keyframe(pf);
+                    }
+                }
+            } else {
+                let eff_len = layer
+                    .timeline_frame_count
+                    .unwrap_or(parent_frame_count)
+                    .min(parent_frame_count);
+                if first_frame < eff_len {
+                    layer.ensure_explicit_keyframe(first_frame);
+                }
+            }
+        }
+    }
+
+    Ok(Q0rgifyResult {
+        new_q0rg_id,
+        anchor_layer_id,
+        placement_idx: placed_idx,
+        first_frame,
+        last_frame,
+        layer_count: layer_ids_bottom_to_top.len(),
+    })
+}
+
+fn q0rg_registration_top_left(project: &ProjectV2, q0rg_id: u16) -> Option<(f32, f32)> {
+    let q0rg = project.q0rgs.iter().find(|q| q.q0rg_id == q0rg_id)?;
+    let mut sample_frames = BTreeSet::new();
+    sample_frames.insert(0_u16);
+    sample_frames.insert(q0rg.frame_count.saturating_sub(1));
+    for layer in &q0rg.layers {
+        for placement in &layer.placements {
+            sample_frames.insert(placement.frame);
+        }
+    }
+    let cache = q0s_format::raster::RuntimeBoundsCache::new(project);
+    let scene = q0s_format::runtime_scene::RuntimeSceneState::default();
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    for frame in sample_frames {
+        for layer in &q0rg.layers {
+            if project.layer_is_folder(q0rg_id, layer.layer_id)
+                || project.layer_metadata(q0rg_id, layer.layer_id).hidden
+            {
+                continue;
+            }
+            let parent_affine =
+                q0s_format::parenting::parent_world(project, q0rg_id, layer.layer_id, frame)
+                    .unwrap_or(q0s_format::transform::Affine::IDENTITY);
+            for state in q0s_format::raster::active_placement_states_at(layer, frame) {
+                let Some(placement) = layer.placements.get(state.index) else {
+                    continue;
+                };
+                let affine = q0s_format::transform::Affine::compose(
+                    parent_affine,
+                    q0s_format::transform::Affine::from_transform(state.transform),
+                );
+                if let Some(metrics) = q0s_format::raster::placement_instance_metrics_with_cache(
+                    project,
+                    q0rg_id,
+                    placement,
+                    state.playback_start_frame,
+                    state.fx,
+                    frame,
+                    affine,
+                    &scene,
+                    &cache,
+                ) {
+                    if metrics.left.is_finite() && metrics.top.is_finite() {
+                        min_x = min_x.min(metrics.left);
+                        min_y = min_y.min(metrics.top);
+                    }
+                }
+            }
+        }
+    }
+    (min_x.is_finite() && min_y.is_finite()).then_some((min_x, min_y))
 }
 
 #[cfg(test)]
@@ -4004,5 +4492,232 @@ mod tests {
         );
         assert_eq!(project.runtime.camera.keys[0].tween.to_frame(), Some(3));
         q0s_format::v2::validate(&project).unwrap();
+    }
+
+    fn q0rgify_fixture() -> ProjectV2 {
+        let mut project = crate::state::default_project();
+        let mut child = project.q0rgs[0].clone();
+        child.q0rg_id = 2;
+        child.name = "Prop".into();
+        project.q0rgs.push(child);
+        project
+    }
+
+    #[test]
+    fn q0rgify_moves_frame_span_preserves_surrounding_frames_and_plays_relative() {
+        let mut project = q0rgify_fixture();
+        project.q0rgs[0].frame_count = 20;
+        project.q0rgs[0].layers[0].placements = vec![
+            Placement {
+                instance_id: 1,
+                frame: 0,
+                target: Target::Q0rg(2),
+                transform: Transform2D {
+                    tx: 10.0,
+                    ty: 20.0,
+                    ..Transform2D::IDENTITY
+                },
+                pivot: None,
+                tween: Tween::None,
+                fx: Default::default(),
+            },
+            Placement {
+                instance_id: 1,
+                frame: 5,
+                target: Target::Q0rg(2),
+                transform: Transform2D {
+                    tx: 50.0,
+                    ty: 40.0,
+                    ..Transform2D::IDENTITY
+                },
+                pivot: None,
+                tween: Tween::Linear { to_frame: 10 },
+                fx: Default::default(),
+            },
+            Placement {
+                instance_id: 1,
+                frame: 10,
+                target: Target::Q0rg(2),
+                transform: Transform2D {
+                    tx: 150.0,
+                    ty: 40.0,
+                    ..Transform2D::IDENTITY
+                },
+                pivot: None,
+                tween: Tween::None,
+                fx: Default::default(),
+            },
+            Placement {
+                instance_id: 1,
+                frame: 15,
+                target: Target::Q0rg(2),
+                transform: Transform2D {
+                    tx: 300.0,
+                    ty: 40.0,
+                    ..Transform2D::IDENTITY
+                },
+                pivot: None,
+                tween: Tween::None,
+                fx: Default::default(),
+            },
+        ];
+        q0s_format::v2::validate(&project).expect("valid before q0rgify");
+
+        let result = q0rgify_frames(&mut project, 1, &[1], 5, 12, "Span".to_string())
+            .expect("q0rgify succeeds");
+        q0s_format::v2::validate(&project).expect("valid after q0rgify");
+
+        assert_eq!(result.first_frame, 5);
+        assert_eq!(result.last_frame, 12);
+        assert_eq!(result.anchor_layer_id, 1);
+
+        let created = project
+            .q0rgs
+            .iter()
+            .find(|q| q.q0rg_id == result.new_q0rg_id)
+            .expect("created symbol");
+        assert_eq!(created.name, "Span");
+        assert_eq!(created.frame_count, 8);
+        assert_eq!(created.layers.len(), 1);
+        assert_eq!(created.layers[0].placements.len(), 2);
+        assert_eq!(created.layers[0].placements[0].frame, 0);
+        assert_eq!(
+            created.layers[0].placements[0].tween,
+            Tween::Linear { to_frame: 5 }
+        );
+        assert_eq!(created.layers[0].placements[1].frame, 5);
+
+        let parent_layer = &project.q0rgs[0].layers[0];
+        let placed = &parent_layer.placements[result.placement_idx];
+        assert_eq!(placed.frame, 5);
+        assert_eq!(placed.target, Target::Q0rg(result.new_q0rg_id));
+        assert!(placed.fx.q0rg_playback.placement_relative);
+
+        // Placement-relative playback starts at symbol frame 0 on parent frame 5.
+        for offset in 0..8_u16 {
+            let resolved = placed
+                .fx
+                .q0rg_playback
+                .resolve(5 + offset, 5, created.frame_count);
+            assert_eq!(resolved, offset);
+        }
+
+        // Pre-range frame 4 stays at tx=10.
+        let before_states = q0s_format::raster::active_placement_states_at(parent_layer, 4);
+        assert_eq!(before_states.len(), 1);
+        assert!((before_states[0].transform.tx - 10.0).abs() < 1e-3);
+
+        // Post-range held frame 13 preserves tx=150 instead of being replaced by the q0rg.
+        let after_states = q0s_format::raster::active_placement_states_at(parent_layer, 13);
+        assert_eq!(after_states.len(), 1);
+        assert_eq!(
+            parent_layer.placements[after_states[0].index].target,
+            Target::Q0rg(2)
+        );
+        assert!((after_states[0].transform.tx - 150.0).abs() < 1e-3);
+
+        // Frame 15 keeps tx=300.
+        let end_states = q0s_format::raster::active_placement_states_at(parent_layer, 15);
+        assert_eq!(end_states.len(), 1);
+        assert!((end_states[0].transform.tx - 300.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn q0rgify_multi_layer_preserves_order_and_undo_restores_timeline() {
+        use crate::app::{Action, EditorApp};
+
+        let mut project = q0rgify_fixture();
+        project.q0rgs[0].frame_count = 10;
+        project.q0rgs[0].layers[0].placements.push(Placement {
+            instance_id: 1,
+            frame: 2,
+            target: Target::Q0rg(2),
+            transform: Transform2D {
+                tx: 30.0,
+                ty: 10.0,
+                ..Transform2D::IDENTITY
+            },
+            pivot: None,
+            tween: Tween::None,
+            fx: Default::default(),
+        });
+        project.q0rgs[0].layers.push(Layer {
+            layer_id: 2,
+            timeline_frame_count: None,
+            name: "Top".to_string(),
+            explicit_keyframes: Vec::new(),
+            placements: vec![Placement {
+                instance_id: 2,
+                frame: 4,
+                target: Target::Q0rg(2),
+                transform: Transform2D {
+                    tx: 80.0,
+                    ty: 60.0,
+                    ..Transform2D::IDENTITY
+                },
+                pivot: None,
+                tween: Tween::None,
+                fx: Default::default(),
+            }],
+        });
+        let original = project.clone();
+
+        let mut app = EditorApp::default();
+        app.state.project = project;
+        let ctx = egui::Context::default();
+        app.session.current_q0rg_id = 1;
+        app.session.current_layer_id = 2;
+        app.session.current_frame = 2;
+        app.session.timeline_selection = Some(TimelineSelection {
+            anchor_layer_id: 2,
+            focus_layer_id: 1,
+            anchor_frame: 2,
+            focus_frame: 6,
+        });
+
+        app.handle(&ctx, Action::Q0rgifySelection);
+        q0s_format::v2::validate(&app.state.project).expect("valid after multi-layer q0rgify");
+
+        let new_q0rg = app
+            .state
+            .project
+            .q0rgs
+            .iter()
+            .find(|q| q.q0rg_id == 3)
+            .expect("new q0rg created");
+        assert_eq!(new_q0rg.frame_count, 5);
+        assert_eq!(new_q0rg.layers.len(), 2);
+        // Bottom-to-top layer order preserved!
+        assert_eq!(new_q0rg.layers[0].name, original.q0rgs[0].layers[0].name);
+        assert_eq!(new_q0rg.layers[1].name, "Top");
+
+        // Top (anchor) layer holds the new symbol at frame 2..=6 and stops at frame 7.
+        let top_layer = app.state.project.q0rgs[0]
+            .layers
+            .iter()
+            .find(|l| l.layer_id == 2)
+            .unwrap();
+        let active_at_2 = q0s_format::raster::active_placement_states_at(top_layer, 2);
+        assert_eq!(active_at_2.len(), 1);
+        assert_eq!(
+            top_layer.placements[active_at_2[0].index].target,
+            Target::Q0rg(3)
+        );
+        // Bottom layer is blank inside 2..=6 and preserves held content at frame 7.
+        let bot_layer = app.state.project.q0rgs[0]
+            .layers
+            .iter()
+            .find(|l| l.layer_id == 1)
+            .unwrap();
+        assert!(q0s_format::raster::active_placement_states_at(bot_layer, 3).is_empty());
+        assert_eq!(
+            q0s_format::raster::active_placement_states_at(bot_layer, 7).len(),
+            1
+        );
+
+        // Undo restores original project cleanly.
+        app.handle(&ctx, Action::Undo);
+        assert_eq!(app.state.project.q0rgs.len(), original.q0rgs.len());
+        assert_eq!(app.state.project.q0rgs[0].layers, original.q0rgs[0].layers);
     }
 }

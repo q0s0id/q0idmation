@@ -83,6 +83,7 @@ pub(crate) fn render_animation_preview(app: &mut EditorApp, ctx: &egui::Context)
         .default_size(vec2(560.0, 390.0))
         .fit_to_screen(ctx)
         .show(ctx, |ui| {
+            let mut preview_scrubbing = false;
             ui.horizontal(|ui| {
                 if ui
                     .button(if app.session.animation_preview_playing {
@@ -105,13 +106,13 @@ pub(crate) fn render_animation_preview(app: &mut EditorApp, ctx: &egui::Context)
                     app.session.animation_preview_frame = loop_start;
                 }
                 let mut display_frame = app.session.animation_preview_frame + 1;
-                if ui
-                    .add(egui::Slider::new(&mut display_frame, 1..=frame_count).text("Frame"))
-                    .changed()
-                {
+                let slider_response =
+                    ui.add(egui::Slider::new(&mut display_frame, 1..=frame_count).text("Frame"));
+                if slider_response.changed() {
                     app.session.animation_preview_frame = display_frame - 1;
                     app.session.animation_preview_tick = std::time::Instant::now();
                 }
+                preview_scrubbing = slider_response.dragged();
             });
             let width = f32::from(app.state.project.meta.stage_width).max(1.0);
             let height = f32::from(app.state.project.meta.stage_height).max(1.0);
@@ -147,6 +148,8 @@ pub(crate) fn render_animation_preview(app: &mut EditorApp, ctx: &egui::Context)
             }
             app.animation_preview_textures.video_playback_active =
                 app.session.animation_preview_playing;
+            app.animation_preview_textures.video_scrubbing_active =
+                !app.session.animation_preview_playing && preview_scrubbing;
             let pass = StageRenderPass::new_with_revision(
                 &app.state.project,
                 &mut app.animation_preview_textures,
@@ -168,21 +171,91 @@ pub(crate) fn render_animation_preview(app: &mut EditorApp, ctx: &egui::Context)
     }
 }
 
+/// Use only the gap between the breadcrumbs and the zoom buttons. These
+/// readouts do not reserve space or intercept drags in a narrow stage.
+fn paint_stage_readout(ui: &Ui, space: Rect, app: &EditorApp, pointer: Option<egui::Vec2>) {
+    use crate::settings::StageStyle;
+    if space.width() < 70.0 {
+        return;
+    }
+    let meta = &app.state.project.meta;
+    let frame = u32::from(app.session.timeline_frame());
+    let (tag, value) = match app.settings.theme.stage_style {
+        StageStyle::BroadcastSafe | StageStyle::CinemaFrame => {
+            let fps = u32::from(meta.fps.max(1));
+            let seconds = frame / fps;
+            (
+                "TC",
+                format!(
+                    "{:02}:{:02}:{:02}:{:02}",
+                    seconds / 3600,
+                    seconds / 60 % 60,
+                    seconds % 60,
+                    frame % fps
+                ),
+            )
+        }
+        StageStyle::Lightbox => ("FRAME", format!("{:04}", frame + 1)),
+        StageStyle::Rulers | StageStyle::PixelGrid => {
+            let label = if let Some(p) = pointer {
+                format!("X {}   Y {}", p.x.floor() as i32, p.y.floor() as i32)
+            } else {
+                format!("{} × {}", meta.stage_width, meta.stage_height)
+            };
+            ("PX", label)
+        }
+        _ => return,
+    };
+    let ch = crate::ui::chrome(ui.ctx());
+    let p = ui.painter_at(space);
+    let ink = crate::ui::blend(ch.accent, ch.text, 0.62);
+    let tag = p.layout_no_wrap(tag.to_owned(), FontId::monospace(10.0), ink);
+    let value = p.layout_no_wrap(value, FontId::monospace(11.0), ch.text);
+    let width = tag.size().x + value.size().x + 24.0;
+    if width > space.width() {
+        return;
+    }
+    let r = Rect::from_center_size(
+        pos2(space.left() + width * 0.5, space.center().y),
+        vec2(width, 18.0),
+    );
+    p.rect_filled(r, 2.0, ch.deep_flat);
+    let x = r.left() + tag.size().x + 12.0;
+    p.rect_filled(
+        Rect::from_min_max(r.min, pos2(x, r.bottom())),
+        2.0,
+        ch.accent.gamma_multiply(0.19),
+    );
+    p.galley(
+        pos2(r.left() + 6.0, r.center().y - tag.size().y * 0.5),
+        tag,
+        ink,
+    );
+    p.galley(
+        pos2(x + 6.0, r.center().y - value.size().y * 0.5),
+        value,
+        ch.text,
+    );
+}
+
 pub fn render(app: &mut EditorApp, ui: &mut Ui) {
     render_view(app, ui, true);
 }
 
 pub(crate) fn render_view(app: &mut EditorApp, ui: &mut Ui, interactive: bool) {
     let stage_started = std::time::Instant::now();
-    if !crate::touch::ENABLED {
-        ui.horizontal(|ui| {
+    let readout = (!crate::touch::ENABLED).then(|| {
+        let row = ui.horizontal(|ui| {
             breadcrumbs(app, ui);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 zoom_controls(app, ui);
-            });
+                ui.available_rect_before_wrap().x_range()
+            })
+            .inner
         });
         ui.separator();
-    }
+        Rect::from_x_y_ranges(row.inner, row.response.rect.y_range()).shrink2(vec2(6.0, 0.0))
+    });
 
     let avail = ui.available_size_before_wrap();
     let (canvas_rect, response) = ui.allocate_exact_size(
@@ -282,12 +355,75 @@ pub(crate) fn render_view(app: &mut EditorApp, ui: &mut Ui, interactive: bool) {
     let free_view = crate::tools3d::free_view(app);
     let _free_view = q0glblend::FreeViewGuard::set(free_view);
     if free_view.is_none() {
-        // Drop shadow — fixed translucent black, theme-independent.
-        painter.rect_filled(
-            stage_rect.translate(vec2(2.0, 2.0)),
-            0.0,
-            Color32::from_black_alpha(110),
+        let stage_style = app.settings.theme.stage_style;
+        let chrome = crate::ui::chrome(ui.ctx());
+        chrome.pasteboard(
+            &painter,
+            canvas_rect,
+            stage_rect,
+            painted_image
+                .is_none()
+                .then(|| app.settings.theme.canvas_bg.to_color32()),
+            scale,
         );
+
+        if let Some(space) = readout {
+            let pointer = response.hover_pos().map(|p| (p - stage_rect.min) / scale);
+            paint_stage_readout(ui, space, app, pointer);
+        }
+
+        // Drop shadow or light-table glow under stage paper.
+        match stage_style {
+            crate::settings::StageStyle::ClassicFlash => {
+                painter.rect_filled(
+                    stage_rect.translate(vec2(1.0, 1.0)),
+                    0.0,
+                    Color32::from_black_alpha(145),
+                );
+            }
+            crate::settings::StageStyle::CinemaFrame
+            | crate::settings::StageStyle::BroadcastSafe => {
+                painter.rect_filled(stage_rect.expand(3.0), 0.0, Color32::from_black_alpha(120));
+            }
+            crate::settings::StageStyle::Aurora => {
+                for (radius, alpha) in [(12.0, 0.06), (6.0, 0.12), (2.0, 0.32)] {
+                    painter.rect_stroke(
+                        stage_rect.expand(radius * 0.5),
+                        radius * 0.5,
+                        Stroke::new(radius, Color32::WHITE.gamma_multiply(alpha)),
+                    );
+                }
+            }
+            crate::settings::StageStyle::DotMatrix => {
+                painter.rect_filled(
+                    stage_rect.translate(vec2(0.0, 5.0)).expand(4.0),
+                    4.0,
+                    Color32::from_black_alpha(38),
+                );
+                painter.rect_filled(
+                    stage_rect.translate(vec2(0.0, 2.0)).expand(1.5),
+                    2.0,
+                    Color32::from_black_alpha(72),
+                );
+            }
+            crate::settings::StageStyle::Lightbox => {
+                // Soft backlit animation light-table halo radiating around the sheet.
+                let glow = Color32::from_white_alpha(34);
+                let inner_glow = Color32::from_white_alpha(62);
+                painter.rect_filled(stage_rect.expand(11.0), 6.0, glow);
+                painter.rect_filled(stage_rect.expand(4.5), 3.0, inner_glow);
+            }
+            crate::settings::StageStyle::Rulers
+            | crate::settings::StageStyle::PixelGrid
+            | crate::settings::StageStyle::Clean
+            | crate::settings::StageStyle::DraftingGrid => {
+                painter.rect_filled(
+                    stage_rect.translate(vec2(2.0, 2.0)),
+                    0.0,
+                    Color32::from_black_alpha(110),
+                );
+            }
+        }
         // Stage paper — always white (it's the user's drawing canvas, not
         // chrome). The border colour does follow the theme so dark/light
         // backdrops can frame it appropriately.
@@ -297,11 +433,142 @@ pub(crate) fn render_view(app: &mut EditorApp, ui: &mut Ui, interactive: bool) {
             0.0,
             Color32::from_rgba_unmultiplied(bg.r, bg.g, bg.b, bg.a),
         );
-        painter.rect_stroke(
-            stage_rect,
-            0.0,
-            Stroke::new(1.0_f32, app.settings.theme.stage_border.to_color32()),
-        );
+        let border_color = app.settings.theme.stage_border.to_color32();
+        painter.rect_stroke(stage_rect, 0.0, Stroke::new(1.0_f32, border_color));
+
+        // Framing ornaments outside the stage paper.
+        match stage_style {
+            crate::settings::StageStyle::ClassicFlash => {
+                // Classic corner crop marks just off each corner of the stage.
+                let tick = Stroke::new(1.0_f32, border_color.gamma_multiply(0.75));
+                let g = 3.0;
+                let len = 7.0;
+                let (l, r, t, b) = (
+                    stage_rect.left(),
+                    stage_rect.right(),
+                    stage_rect.top(),
+                    stage_rect.bottom(),
+                );
+                painter.line_segment([pos2(l - g - len, t), pos2(l - g, t)], tick);
+                painter.line_segment([pos2(l, t - g - len), pos2(l, t - g)], tick);
+                painter.line_segment([pos2(r + g, t), pos2(r + g + len, t)], tick);
+                painter.line_segment([pos2(r, t - g - len), pos2(r, t - g)], tick);
+                painter.line_segment([pos2(l - g - len, b), pos2(l - g, b)], tick);
+                painter.line_segment([pos2(l, b + g), pos2(l, b + g + len)], tick);
+                painter.line_segment([pos2(r + g, b), pos2(r + g + len, b)], tick);
+                painter.line_segment([pos2(r, b + g), pos2(r, b + g + len)], tick);
+            }
+            crate::settings::StageStyle::DraftingGrid => {
+                let badge = format!(
+                    "{} × {} · {} fps",
+                    app.state.project.meta.stage_width,
+                    app.state.project.meta.stage_height,
+                    app.state.project.meta.fps
+                );
+                let ink = app.settings.theme.text_dim.to_color32();
+                painter.text(
+                    pos2(stage_rect.left(), stage_rect.top() - 4.0),
+                    egui::Align2::LEFT_BOTTOM,
+                    badge,
+                    egui::FontId::monospace(10.5),
+                    ink,
+                );
+            }
+            crate::settings::StageStyle::DotMatrix => {
+                let badge = format!(
+                    "{} × {}  ·  {} fps",
+                    app.state.project.meta.stage_width,
+                    app.state.project.meta.stage_height,
+                    app.state.project.meta.fps
+                );
+                let ink = app.settings.theme.text_dim.to_color32();
+                let galley = painter.layout_no_wrap(badge, egui::FontId::proportional(10.5), ink);
+                let pill = Rect::from_min_size(
+                    pos2(
+                        stage_rect.right() - galley.size().x - 12.0,
+                        stage_rect.bottom() + 6.0,
+                    ),
+                    galley.size() + vec2(12.0, 5.0),
+                );
+                painter.rect_filled(
+                    pill,
+                    4.0,
+                    app.settings.theme.panel.to_color32().gamma_multiply(0.88),
+                );
+                painter.rect_stroke(
+                    pill,
+                    4.0,
+                    Stroke::new(1.0_f32, border_color.gamma_multiply(0.6)),
+                );
+                painter.galley(pill.center() - galley.size() * 0.5, galley, ink);
+            }
+            crate::settings::StageStyle::CinemaFrame => {
+                let bracket = Stroke::new(
+                    2.0_f32,
+                    app.settings.theme.accent.to_color32().gamma_multiply(0.8),
+                );
+                let out = stage_rect.expand(6.0);
+                let len = 14.0;
+                let (l, r, t, b) = (out.left(), out.right(), out.top(), out.bottom());
+                painter.line_segment([pos2(l, t), pos2(l + len, t)], bracket);
+                painter.line_segment([pos2(l, t), pos2(l, t + len)], bracket);
+                painter.line_segment([pos2(r, t), pos2(r - len, t)], bracket);
+                painter.line_segment([pos2(r, t), pos2(r, t + len)], bracket);
+                painter.line_segment([pos2(l, b), pos2(l + len, b)], bracket);
+                painter.line_segment([pos2(l, b), pos2(l, b - len)], bracket);
+                painter.line_segment([pos2(r, b), pos2(r - len, b)], bracket);
+                painter.line_segment([pos2(r, b), pos2(r, b - len)], bracket);
+            }
+            crate::settings::StageStyle::Lightbox => {
+                // Classic 2D animation 3-hole pegbar strip centered just above the stage paper.
+                let bar_w = (stage_rect.width() * 0.54).clamp(110.0, 280.0);
+                let bar_h = 14.0_f32;
+                let cx = stage_rect.center().x;
+                let peg_rect = Rect::from_center_size(
+                    pos2(cx, stage_rect.top() - bar_h * 0.5 - 3.0),
+                    vec2(bar_w, bar_h),
+                );
+                let bar_fill = chrome.panel_flat.gamma_multiply(0.92);
+                let bar_stroke = border_color.gamma_multiply(0.85);
+                let hole_fill = chrome.deep_flat;
+                painter.rect_filled(peg_rect, 3.0, bar_fill);
+                painter.rect_stroke(peg_rect, 3.0, Stroke::new(1.0_f32, bar_stroke));
+                // Center round registration peg + two outer elongated ACME peg slots.
+                let cy = peg_rect.center().y;
+                painter.circle_filled(pos2(cx, cy), 3.2, hole_fill);
+                painter.circle_stroke(pos2(cx, cy), 3.2, Stroke::new(1.0_f32, bar_stroke));
+                let slot_dx = (bar_w * 0.34).max(26.0);
+                for sign in [-1.0_f32, 1.0_f32] {
+                    let slot =
+                        Rect::from_center_size(pos2(cx + sign * slot_dx, cy), vec2(15.0, 5.2));
+                    painter.rect_filled(slot, 2.6, hole_fill);
+                    painter.rect_stroke(slot, 2.6, Stroke::new(1.0_f32, bar_stroke));
+                }
+            }
+            crate::settings::StageStyle::BroadcastSafe => {
+                let badge = format!(
+                    "{}×{} @ {}fps · SAFE",
+                    app.state.project.meta.stage_width,
+                    app.state.project.meta.stage_height,
+                    app.state.project.meta.fps
+                );
+                let accent = app.settings.theme.accent.to_color32();
+                painter.text(
+                    pos2(stage_rect.right(), stage_rect.top() - 4.0),
+                    egui::Align2::RIGHT_BOTTOM,
+                    badge,
+                    egui::FontId::monospace(10.0),
+                    accent.gamma_multiply(0.85),
+                );
+            }
+            crate::settings::StageStyle::Rulers => {
+                crate::ui::pasteboard::rulers(&painter, stage_rect, scale, chrome);
+            }
+            crate::settings::StageStyle::PixelGrid => {
+                crate::ui::pasteboard::pixel_corners(&painter, stage_rect, chrome.accent, 3.0);
+            }
+            crate::settings::StageStyle::Aurora | crate::settings::StageStyle::Clean => {}
+        }
     }
 
     let view = StageView {
@@ -461,7 +728,12 @@ pub(crate) fn render_view(app: &mut EditorApp, ui: &mut Ui, interactive: bool) {
             .unwrap_or(app.state.render_revision()),
     );
     app.textures.editing_mask_q0rg_id = Some(q0rg_id);
-    app.textures.video_playback_active = app.session.playing;
+    app.textures.update_video_scrubbing(
+        q0rg_id,
+        frame,
+        app.session.playing,
+        app.session.timeline_scrubbing,
+    );
     app.textures.reset_stage_traversal_stats();
     q0glblend::reset_paint_diagnostics();
     let scene_started = std::time::Instant::now();
@@ -666,6 +938,30 @@ pub(crate) fn render_view(app: &mut EditorApp, ui: &mut Ui, interactive: bool) {
     if app.state.project.camera_on(q0rg_id) && free_view.is_none() {
         draw_camera_overlay(app, &painter, &view, frame);
     }
+    if free_view.is_none()
+        && app.settings.theme.stage_style == crate::settings::StageStyle::BroadcastSafe
+    {
+        let accent = app.settings.theme.accent.to_color32();
+        let action_safe = stage_rect.shrink2(stage_rect.size() * 0.05);
+        let title_safe = stage_rect.shrink2(stage_rect.size() * 0.10);
+        painter.rect_stroke(
+            action_safe,
+            0.0,
+            Stroke::new(1.0_f32, accent.gamma_multiply(0.38)),
+        );
+        painter.rect_stroke(
+            title_safe,
+            0.0,
+            Stroke::new(1.0_f32, Color32::from_white_alpha(120)),
+        );
+        // Crisp center registration crosshair.
+        let c = stage_rect.center();
+        let cross = Stroke::new(1.0_f32, accent.gamma_multiply(0.55));
+        painter.line_segment([pos2(c.x - 8.0, c.y), pos2(c.x - 2.5, c.y)], cross);
+        painter.line_segment([pos2(c.x + 2.5, c.y), pos2(c.x + 8.0, c.y)], cross);
+        painter.line_segment([pos2(c.x, c.y - 8.0), pos2(c.x, c.y - 2.5)], cross);
+        painter.line_segment([pos2(c.x, c.y + 2.5), pos2(c.x, c.y + 8.0)], cross);
+    }
 
     // Library drag-and-drop uses the real renderer for items from the active
     // project. Cross-project ids may collide with the active texture cache, so
@@ -784,9 +1080,7 @@ pub(crate) fn render_view(app: &mut EditorApp, ui: &mut Ui, interactive: bool) {
     }
     // Canvas text UI and transient overlays stay above the freshly rendered scene.
     let editing_text = interactive && crate::text_tool::render_canvas(app, ui, &view, canvas_rect);
-    if !editing_text && app.session.onion.edit_frames {
-        crate::frame_edit::draw_overlay(app, &painter, &view);
-    } else if app.session.tools3d.active() {
+    if app.session.tools3d.active() {
         crate::tools3d::draw_overlay(app, &response, &painter, &view);
     } else if app.session.raster.active() {
         crate::raster::stage::draw_overlay(app, &response, &painter, &view);
@@ -795,7 +1089,11 @@ pub(crate) fn render_view(app: &mut EditorApp, ui: &mut Ui, interactive: bool) {
             crate::tools::draw_overlay(app, &response, &painter, &view);
         }
         let selection_started = std::time::Instant::now();
-        crate::tools::draw_selection_overlay(app, &painter, &view);
+        if crate::frame_edit::owns_selection_overlay(app) {
+            crate::frame_edit::draw_overlay(app, &painter, &view);
+        } else {
+            crate::tools::draw_selection_overlay(app, &painter, &view);
+        }
         if interactive {
             crate::tween_tools::draw_motion_paths(app, &painter, &view);
         }
@@ -835,17 +1133,7 @@ pub(crate) fn render_view(app: &mut EditorApp, ui: &mut Ui, interactive: bool) {
                 view.effective_scale(),
             )
             .unwrap_or(crate::state::Selection::None);
-            let clicked_objects =
-                crate::selection_edit::selected_object_refs(&app.state.project, &clicked_selection);
-            let selected_objects = crate::selection_edit::selected_object_refs(
-                &app.state.project,
-                &app.session.selection,
-            );
-            let clicked_inside_selection = !clicked_objects.is_empty()
-                && clicked_objects
-                    .iter()
-                    .all(|clicked| selected_objects.contains(clicked));
-            if !clicked_inside_selection {
+            if !right_click_inside_selection(app, stage_pos, &clicked_selection) {
                 app.session.selection = clicked_selection;
             }
         }
@@ -1544,7 +1832,7 @@ fn q0rg_name(app: &EditorApp, id: u16, fallback: &str) -> String {
         .q0rgs
         .iter()
         .find(|q| q.q0rg_id == id)
-        .map(|q| q.name.clone())
+        .map(|q| crate::graphics::display_q0rg_name(q).to_string())
         .unwrap_or_else(|| fallback.to_string())
 }
 
@@ -1566,32 +1854,166 @@ fn current_q0rg_name(app: &EditorApp) -> String {
     q0rg_name(app, app.session.current_q0rg_id, "Unknown")
 }
 
-fn stage_context_menu(app: &mut EditorApp, ui: &mut egui::Ui) {
-    if app.session.onion.edit_frames {
-        if ui.button("Select all objects in range").clicked() {
-            crate::frame_edit::select_all(app);
-            ui.close_menu();
-        }
-        if ui
-            .add_enabled(
-                !app.session.frame_edit_selection.is_empty(),
-                egui::Button::new("Delete selected objects"),
-            )
-            .clicked()
-        {
-            app.queue(Action::DeleteSelection);
-            ui.close_menu();
-        }
-        if ui.button("Exit multiple-frame editing").clicked() {
-            crate::frame_edit::disable(app);
-            ui.close_menu();
-        }
-        return;
+fn right_click_inside_selection(
+    app: &mut EditorApp,
+    stage_pos: q0s_format::v2::Vec2,
+    clicked_selection: &crate::state::Selection,
+) -> bool {
+    use crate::state::{PlacementRef, Selection};
+
+    let current = app.session.selection.clone();
+    if matches!(
+        current,
+        Selection::None | Selection::Asset(_) | Selection::Q0rg(_)
+    ) {
+        return false;
     }
+
+    if let Selection::RawArea {
+        ref objects,
+        bounds_min,
+        bounds_max,
+        ref clip_region,
+        ..
+    } = current
+    {
+        let in_box = stage_pos.x >= bounds_min.x
+            && stage_pos.x <= bounds_max.x
+            && stage_pos.y >= bounds_min.y
+            && stage_pos.y <= bounds_max.y;
+        if in_box {
+            let inside = match clip_region {
+                Some(poly) => {
+                    use geo::Contains;
+                    poly.contains(&geo::Point::new(
+                        f64::from(stage_pos.x),
+                        f64::from(stage_pos.y),
+                    ))
+                }
+                None => true,
+            };
+            if inside {
+                return true;
+            }
+        }
+        let clicked_objects =
+            crate::selection_edit::selected_object_refs(&app.state.project, clicked_selection);
+        if !clicked_objects.is_empty()
+            && clicked_objects
+                .iter()
+                .all(|clicked| objects.contains(clicked))
+        {
+            return true;
+        }
+        return false;
+    }
+
+    let clicked_objects =
+        crate::selection_edit::selected_object_refs(&app.state.project, clicked_selection);
+    let selected_objects =
+        crate::selection_edit::selected_object_refs(&app.state.project, &current);
+    if !clicked_objects.is_empty()
+        && clicked_objects
+            .iter()
+            .all(|clicked| selected_objects.contains(clicked))
+    {
+        return true;
+    }
+
+    let selected_paths = selection_raw_paths(&current);
+    let clicked_paths = selection_raw_paths(clicked_selection);
+    if !clicked_paths.is_empty()
+        && clicked_paths
+            .iter()
+            .all(|path| selected_paths.contains(path))
+    {
+        return true;
+    }
+
+    let selected_raw_placements: Vec<PlacementRef> = selection_raw_placements(&current);
+    let clicked_raw_placements: Vec<PlacementRef> = selection_raw_placements(clicked_selection);
+    if !clicked_raw_placements.is_empty()
+        && clicked_raw_placements
+            .iter()
+            .all(|placement| selected_raw_placements.contains(placement))
+    {
+        return true;
+    }
+
+    if matches!(clicked_selection, Selection::None) {
+        if let Some((min_x, min_y, max_x, max_y)) =
+            crate::tools::selection_transform_bounds_scoped(app)
+        {
+            if stage_pos.x >= min_x
+                && stage_pos.x <= max_x
+                && stage_pos.y >= min_y
+                && stage_pos.y <= max_y
+            {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+fn selection_raw_paths(selection: &crate::state::Selection) -> Vec<crate::state::PathRef> {
+    use crate::state::{PathRef, Selection};
+    match selection {
+        Selection::Path {
+            q0rg_id,
+            layer_id,
+            placement_idx,
+            path_idx,
+        } => vec![PathRef {
+            q0rg_id: *q0rg_id,
+            layer_id: *layer_id,
+            placement_idx: *placement_idx,
+            path_idx: *path_idx,
+        }],
+        Selection::StrokeSegment(seg) => vec![seg.path],
+        Selection::Paths(paths) | Selection::Mixed { paths, .. } => paths.clone(),
+        Selection::RawParts {
+            fills,
+            strokes,
+            stroke_segments,
+            ..
+        } => {
+            let mut out = fills.clone();
+            out.extend(strokes.iter().copied());
+            out.extend(stroke_segments.iter().map(|seg| seg.path));
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn selection_raw_placements(
+    selection: &crate::state::Selection,
+) -> Vec<crate::state::PlacementRef> {
+    use crate::state::{PlacementRef, Selection};
+    match selection {
+        Selection::RawArea { placements, .. } => placements.clone(),
+        _ => selection_raw_paths(selection)
+            .into_iter()
+            .map(|p| PlacementRef {
+                q0rg_id: p.q0rg_id,
+                layer_id: p.layer_id,
+                placement_idx: p.placement_idx,
+            })
+            .collect(),
+    }
+}
+
+fn stage_context_menu(app: &mut EditorApp, ui: &mut egui::Ui) {
     use crate::state::Selection;
     let has_selection = !matches!(app.session.selection, Selection::None);
     let has_clip = app.has_clipboard();
     let is_placement = matches!(app.session.selection, Selection::Placement { .. });
+    let is_object_selection = matches!(
+        app.session.selection,
+        Selection::Placement { .. } | Selection::Multi(_)
+    );
     let can_clip = crate::selection_edit::selection_can_clip(&app.session.selection);
     let selected_q0rg_placement = match app.session.selection.clone() {
         Selection::Placement {
@@ -1695,6 +2117,18 @@ fn stage_context_menu(app: &mut EditorApp, ui: &mut egui::Ui) {
             ));
             ui.close_menu();
         }
+        if can_convert_to_symbol
+            && ui
+                .add(crate::ui::shortcut_button(
+                    &app.settings.hotkeys,
+                    crate::hotkeys::ShortcutCommand::GroupSelection,
+                    "Group",
+                ))
+                .clicked()
+        {
+            app.queue(Action::GroupSelection);
+            ui.close_menu();
+        }
         if ui
             .add_enabled(
                 app.can_break_apart_selection(),
@@ -1761,7 +2195,8 @@ fn stage_context_menu(app: &mut EditorApp, ui: &mut egui::Ui) {
             app.queue(Action::SpreadBetweenKeyframes);
             ui.close_menu();
         }
-        if is_placement {
+        let can_flip = crate::selection_edit::selection_can_clip(&app.session.selection);
+        if can_flip {
             let flip_horizontal = app
                 .settings
                 .hotkeys
@@ -1787,48 +2222,65 @@ fn stage_context_menu(app: &mut EditorApp, ui: &mut egui::Ui) {
                 ui.close_menu();
             }
             ui.separator();
-            if let Some((q0rg_id, layer_id, placement_idx)) = selected_q0rg_placement {
-                if ui.button("Edit In Place").clicked() {
-                    if let Some(q0s_format::v2::Target::Q0rg(child)) = app
-                        .state
-                        .project
-                        .q0rgs
-                        .iter()
-                        .find(|q| q.q0rg_id == q0rg_id)
-                        .and_then(|q| q.layers.iter().find(|l| l.layer_id == layer_id))
-                        .and_then(|l| l.placements.get(placement_idx))
-                        .map(|p| p.target)
-                    {
-                        app.queue(Action::EnterQ0rgInPlace {
-                            q0rg_id: child,
-                            layer_id,
-                            placement_idx,
-                        });
+        }
+        if is_object_selection {
+            if is_placement {
+                if let Some((q0rg_id, layer_id, placement_idx)) = selected_q0rg_placement {
+                    if ui.button("Edit In Place").clicked() {
+                        if let Some(q0s_format::v2::Target::Q0rg(child)) = app
+                            .state
+                            .project
+                            .q0rgs
+                            .iter()
+                            .find(|q| q.q0rg_id == q0rg_id)
+                            .and_then(|q| q.layers.iter().find(|l| l.layer_id == layer_id))
+                            .and_then(|l| l.placements.get(placement_idx))
+                            .map(|p| p.target)
+                        {
+                            app.queue(Action::EnterQ0rgInPlace {
+                                q0rg_id: child,
+                                layer_id,
+                                placement_idx,
+                            });
+                        }
+                        ui.close_menu();
                     }
-                    ui.close_menu();
+                    if ui
+                        .add_enabled(
+                            !app.state.project.layer_is_locked(q0rg_id, layer_id),
+                            egui::Button::new("Duplicate Symbol"),
+                        )
+                        .on_hover_text(
+                            "Create an independent library symbol and use it on this keyframe",
+                        )
+                        .clicked()
+                    {
+                        app.queue(Action::PromptSymbol(
+                            crate::symbol_prompt::SymbolRequest::Duplicate(
+                                q0rg_id,
+                                layer_id,
+                                placement_idx,
+                            ),
+                        ));
+                        ui.close_menu();
+                    }
+                    if ui.button("Replace q0rg").clicked() {
+                        app.open_replace_q0rg_dialog(q0rg_id, layer_id, placement_idx);
+                        ui.close_menu();
+                    }
                 }
-                if ui
-                    .add_enabled(
-                        !app.state.project.layer_is_locked(q0rg_id, layer_id),
-                        egui::Button::new("Duplicate Symbol"),
-                    )
-                    .on_hover_text(
-                        "Create an independent library symbol and use it on this keyframe",
-                    )
-                    .clicked()
-                {
-                    app.queue(Action::PromptSymbol(
-                        crate::symbol_prompt::SymbolRequest::Duplicate(
-                            q0rg_id,
-                            layer_id,
-                            placement_idx,
-                        ),
-                    ));
-                    ui.close_menu();
-                }
-                if ui.button("Replace q0rg").clicked() {
-                    app.open_replace_q0rg_dialog(q0rg_id, layer_id, placement_idx);
-                    ui.close_menu();
+            } else {
+                let replaceable = app.replaceable_symbol_count_in_selection();
+                if replaceable > 0 {
+                    let label = if replaceable == 1 {
+                        "Replace q0rg".to_string()
+                    } else {
+                        format!("Replace {replaceable} q0rgs")
+                    };
+                    if ui.button(label).clicked() {
+                        app.open_replace_q0rg_dialog_for_selection();
+                        ui.close_menu();
+                    }
                 }
             }
             // Lines → fills: enabled when lines are selected, or an object
@@ -1884,6 +2336,17 @@ fn stage_context_menu(app: &mut EditorApp, ui: &mut egui::Ui) {
                 .color(app.settings.theme.text_dim.to_color32())
                 .small(),
         );
+    }
+    if app.session.onion.edit_frames {
+        ui.separator();
+        if ui.button("Select all objects in range").clicked() {
+            crate::frame_edit::select_all(app);
+            ui.close_menu();
+        }
+        if ui.button("Exit Edit frames").clicked() {
+            crate::frame_edit::disable(app);
+            ui.close_menu();
+        }
     }
     let at = ui
         .ctx()
@@ -2001,6 +2464,39 @@ mod tests {
     use crate::state::Tool;
 
     #[test]
+    fn stage_readouts_follow_the_playhead_and_yield_to_navigation() {
+        use crate::settings::StageStyle;
+        let ctx = egui::Context::default();
+        let mut app = crate::app::EditorApp::default();
+        app.state.project.meta.fps = 24;
+        app.session.current_frame = 24 * 61 + 7;
+        crate::theme::install(&ctx);
+        for (style, expected) in [
+            (StageStyle::Rulers, "X -4   Y 25"),
+            (StageStyle::PixelGrid, "X -4   Y 25"),
+            (StageStyle::Lightbox, "1472"),
+            (StageStyle::CinemaFrame, "00:01:01:07"),
+            (StageStyle::BroadcastSafe, "00:01:01:07"),
+        ] {
+            app.settings.theme.stage_style = style;
+            app.settings.theme.apply(&ctx);
+            for width in [80.0, 320.0] {
+                let out = ctx.run(Default::default(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let r =
+                            egui::Rect::from_min_size(ui.min_rect().min, egui::vec2(width, 28.0));
+                        super::paint_stage_readout(ui, r, &app, Some(egui::vec2(-3.2, 25.9)));
+                    });
+                });
+                let label = out.shapes.iter().any(|item| {
+                    matches!(&item.shape, egui::Shape::Text(t) if t.galley.job.text == expected)
+                });
+                assert_eq!(label, width > 80.0, "{style:?} at {width}");
+            }
+        }
+    }
+
+    #[test]
     fn symbol_edit_backdrop_covers_the_whole_stage_and_stays_subtle() {
         let stage = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(100.0, 100.0));
         let (rect, color) =
@@ -2046,7 +2542,7 @@ mod tests {
         use q0s_format::v2::{Asset, BitmapAsset, Placement, PlacementFx, Target};
 
         let ctx = egui::Context::default();
-        let mut app = EditorApp::default();
+        let mut app = crate::app::EditorApp::default();
         app.handle(&ctx, Action::CreateProject(Default::default()));
         app.handle(&ctx, Action::NewModel);
         let project = &mut app.state.project;
@@ -2165,5 +2661,139 @@ mod tests {
                 "active layer filters the ghost passes"
             );
         }
+    }
+
+    #[test]
+    fn right_click_preserves_raw_graphics_multi_selection() {
+        use crate::state::{PathRef, PlacementRef, Selection};
+        use q0s_format::v2::{
+            Anchor, Asset, Path as VPath, Placement, PlacementFx, Rgba, Target, Transform2D, Tween,
+            Vec2, VectorAsset,
+        };
+
+        let mut app = crate::app::EditorApp::default();
+        let make_rect = |asset_id, x: f32, y: f32| {
+            Asset::Vector(VectorAsset {
+                asset_id,
+                paths: vec![VPath {
+                    anchors: vec![
+                        Anchor {
+                            point: Vec2::new(x, y),
+                            in_handle: None,
+                            out_handle: None,
+                        },
+                        Anchor {
+                            point: Vec2::new(x + 40.0, y),
+                            in_handle: None,
+                            out_handle: None,
+                        },
+                        Anchor {
+                            point: Vec2::new(x + 40.0, y + 40.0),
+                            in_handle: None,
+                            out_handle: None,
+                        },
+                        Anchor {
+                            point: Vec2::new(x, y + 40.0),
+                            in_handle: None,
+                            out_handle: None,
+                        },
+                    ],
+                    closed: true,
+                }],
+                fill: Some(Rgba {
+                    r: 220,
+                    g: 50,
+                    b: 50,
+                    a: 255,
+                }),
+                stroke: None,
+            })
+        };
+        app.state.project.assets.push(make_rect(10, 10.0, 10.0));
+        app.state.project.assets.push(make_rect(11, 100.0, 10.0));
+        let q0rg = app.state.project.q0rgs.first_mut().unwrap();
+        let q0rg_id = q0rg.q0rg_id;
+        let layer = q0rg.layers.first_mut().unwrap();
+        let layer_id = layer.layer_id;
+        layer.placements = vec![
+            Placement {
+                frame: 0,
+                target: Target::Asset(10),
+                transform: Transform2D::IDENTITY,
+                fx: PlacementFx::default(),
+                tween: Tween::None,
+                pivot: None,
+                instance_id: 0,
+            },
+            Placement {
+                frame: 0,
+                target: Target::Asset(11),
+                transform: Transform2D::IDENTITY,
+                fx: PlacementFx::default(),
+                tween: Tween::None,
+                pivot: None,
+                instance_id: 0,
+            },
+        ];
+        app.session.current_q0rg_id = q0rg_id;
+        app.session.current_layer_id = layer_id;
+        app.session.current_frame = 0;
+
+        let p0 = PathRef {
+            q0rg_id,
+            layer_id,
+            placement_idx: 0,
+            path_idx: 0,
+        };
+        let p1 = PathRef {
+            q0rg_id,
+            layer_id,
+            placement_idx: 1,
+            path_idx: 0,
+        };
+        app.session.selection = Selection::Paths(vec![p0, p1]);
+
+        let clicked_p0 = Selection::Path {
+            q0rg_id,
+            layer_id,
+            placement_idx: 0,
+            path_idx: 0,
+        };
+        assert!(
+            super::right_click_inside_selection(&mut app, Vec2::new(25.0, 25.0), &clicked_p0),
+            "right-clicking a selected raw shape must keep multi-selection"
+        );
+        assert!(
+            super::right_click_inside_selection(&mut app, Vec2::new(75.0, 25.0), &Selection::None),
+            "right-clicking empty gap inside multi-selection bounds must keep multi-selection"
+        );
+        assert!(
+            !super::right_click_inside_selection(
+                &mut app,
+                Vec2::new(300.0, 300.0),
+                &Selection::None
+            ),
+            "right-clicking far outside bounds should clear selection"
+        );
+
+        app.session.selection = Selection::RawArea {
+            placements: vec![PlacementRef {
+                q0rg_id,
+                layer_id,
+                placement_idx: 0,
+            }],
+            objects: Vec::new(),
+            bounds_min: Vec2::new(30.0, 10.0),
+            bounds_max: Vec2::new(50.0, 50.0),
+            clip_region: None,
+        };
+        assert!(
+            super::right_click_inside_selection(&mut app, Vec2::new(40.0, 30.0), &clicked_p0),
+            "right-clicking inside RawArea clip must keep it"
+        );
+        assert!(
+            !super::right_click_inside_selection(&mut app, Vec2::new(15.0, 30.0), &clicked_p0),
+            "right-clicking outside RawArea clip on unselected half should not count as inside"
+        );
     }
 }

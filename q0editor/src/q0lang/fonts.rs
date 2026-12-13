@@ -199,19 +199,53 @@ pub fn load_font_bytes(display_name: &str) -> Option<Vec<u8>> {
     None
 }
 
+/// Try to load raw font bytes + face index for any installed system font name,
+/// checking the full system font catalogue first and falling back to the fast
+/// built-in filename table while the catalogue finishes indexing on startup.
+pub fn load_ui_font_bytes(display_name: &str) -> Option<(Vec<u8>, u32)> {
+    if let Some(font) = crate::text_fonts::find(display_name) {
+        if let Ok(bytes) = std::fs::read(&font.path) {
+            return Some((bytes, font.index));
+        }
+    }
+    load_font_bytes(display_name).map(|bytes| (bytes, 0))
+}
+
 /// Install a font by display name into the egui context under
-/// `Q0LANG_FAMILY`. Replaces any previously installed q0lang font.
-/// Returns `true` if the font was found and installed; `false` falls
-/// back to the proportional default and the caller should surface that
-/// in the status bar.
+/// `Q0LANG_FAMILY`, keeping the default built-in UI font.
 pub fn install(ctx: &Context, display_name: &str) -> bool {
+    install_with_ui(ctx, None, display_name).1
+}
+
+/// Install both the optional application UI font (prepended to `Proportional`
+/// with built-in & script fallbacks kept behind it) and the `q0lang` editor
+/// font in a single `ctx.set_fonts` call. Returns `(ui_installed, q0lang_installed)`.
+pub fn install_with_ui(
+    ctx: &Context,
+    ui_font: Option<&str>,
+    q0lang_display_name: &str,
+) -> (bool, bool) {
     let mut defs = FontDefinitions::default();
     add_script_fallbacks(&mut defs);
-    let mut installed_real_font = false;
 
-    if let Some(bytes) = load_font_bytes(display_name) {
-        defs.font_data
-            .insert("q0lang_user".to_string(), FontData::from_owned(bytes));
+    let mut ui_installed = ui_font.is_none();
+    if let Some(name) = ui_font.map(str::trim).filter(|name| !name.is_empty()) {
+        if let Some((bytes, index)) = load_ui_font_bytes(name) {
+            let mut data = FontData::from_owned(bytes);
+            data.index = index;
+            defs.font_data.insert("ui_user".to_string(), data);
+            let chain = defs.families.entry(FontFamily::Proportional).or_default();
+            chain.retain(|entry| entry != "ui_user");
+            chain.insert(0, "ui_user".to_string());
+            ui_installed = true;
+        }
+    }
+
+    let mut q0lang_installed = false;
+    if let Some((bytes, index)) = load_ui_font_bytes(q0lang_display_name) {
+        let mut data = FontData::from_owned(bytes);
+        data.index = index;
+        defs.font_data.insert("q0lang_user".to_string(), data);
         let mut chain = vec!["q0lang_user".to_string()];
         if let Some(fallbacks) = defs.families.get(&FontFamily::Monospace) {
             for font in fallbacks {
@@ -222,11 +256,8 @@ pub fn install(ctx: &Context, display_name: &str) -> bool {
         }
         defs.families
             .insert(FontFamily::Name(Arc::from(Q0LANG_FAMILY)), chain);
-        installed_real_font = true;
+        q0lang_installed = true;
     } else {
-        // Fallback: alias q0lang family to whatever the monospace
-        // family is using, so FontId::new(size, FontFamily::Name("q0lang"))
-        // still resolves to *something* renderable.
         let monospace_chain = defs
             .families
             .get(&FontFamily::Monospace)
@@ -236,7 +267,7 @@ pub fn install(ctx: &Context, display_name: &str) -> bool {
             .insert(FontFamily::Name(Arc::from(Q0LANG_FAMILY)), monospace_chain);
     }
     ctx.set_fonts(defs);
-    installed_real_font
+    (ui_installed, q0lang_installed)
 }
 
 /// System fonts covering scripts egui's own fonts lack, file and face

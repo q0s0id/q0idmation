@@ -307,11 +307,17 @@ impl BrowserPlayer {
                     }
                 }
                 Inner::Q0v { media, frame_index } => {
-                    if let Ok(rgba) = media.decode_frame_rgba(*frame_index as usize) {
-                        let image = egui::ColorImage::from_rgba_unmultiplied(
-                            [media.spec.width as usize, media.spec.height as usize],
-                            &rgba,
-                        );
+                    if let Ok(premul) = media.decode_frame_premul_rgba(*frame_index as usize) {
+                        let pixels: Vec<egui::Color32> = premul
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|&[r, g, b, a]| egui::Color32::from_rgba_premultiplied(r, g, b, a))
+                            .collect();
+                        let image = egui::ColorImage {
+                            size: [media.spec.width as usize, media.spec.height as usize],
+                            pixels,
+                        };
                         if let Some(texture) = gpu.video.as_mut() {
                             texture.set(image, egui::TextureOptions::LINEAR);
                         } else {

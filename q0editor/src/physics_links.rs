@@ -606,7 +606,7 @@ pub(crate) fn paint_links(
                 .iter()
                 .find(|track| track.link_id == link.link_id)
                 .and_then(|track| {
-                    let offset = frame.checked_sub(simulation.start_frame)?;
+                    let offset = frame.checked_sub(track.start_frame)?;
                     track.frames.get(usize::from(offset))
                 })
             else {
@@ -807,6 +807,7 @@ fn drawn_anchors(
     simulation: &Simulation,
     instance_id: u32,
     anchor: [f32; 2],
+    start_frame: u16,
     frames: usize,
 ) -> Vec<Option<[f32; 2]>> {
     use std::collections::{BTreeMap, BTreeSet};
@@ -848,9 +849,7 @@ fn drawn_anchors(
     };
     (0..frames)
         .map(|offset| {
-            let frame = simulation
-                .start_frame
-                .checked_add(u16::try_from(offset).ok()?)?;
+            let frame = start_frame.checked_add(u16::try_from(offset).ok()?)?;
             let key = keys.get(keys.partition_point(|key| *key <= frame).checked_sub(1)?)?;
             if active_key != Some(*key) {
                 active_key = Some(*key);
@@ -897,7 +896,6 @@ pub(crate) fn bake_links(
 ) -> Result<usize, String> {
     use crate::sim_bake;
     let q0rg_id = simulation.q0rg_id;
-    let start = simulation.start_frame;
     let mut ids = sim_bake::AssetIds::new(project);
     let mut drawn = 0;
     for track in &simulation.links {
@@ -910,6 +908,7 @@ pub(crate) fn bake_links(
         else {
             continue;
         };
+        let start = track.start_frame;
         // Bodies are already keyed by physics::bake. Use those rendered keys,
         // not the original per-step pose; a sparse tween can be far away under
         // tension. Keep its rope attached without forcing extra object keys.
@@ -918,6 +917,7 @@ pub(crate) fn bake_links(
             simulation,
             link.from,
             link.from_anchor,
+            start,
             track.frames.len(),
         );
         let to = drawn_anchors(
@@ -925,6 +925,7 @@ pub(crate) fn bake_links(
             simulation,
             link.to,
             link.to_anchor,
+            start,
             track.frames.len(),
         );
         let layer_id = sim_bake::effect_layer(project, q0rg_id, link.layer_id, &link.name)?;

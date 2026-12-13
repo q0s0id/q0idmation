@@ -734,6 +734,17 @@ pub(super) fn critters(
                 paw(c, kind == CursorKind::Grabbing, m)
             });
         }
+        CursorKind::ScreenPick => {
+            // Keep the sampling centre completely clear so reading the pixel at
+            // the hotspot never hits the critter's own eyes; perch them on the
+            // loupe handle instead.
+            canvas_pass(shapes, at, scale, deform, pal, 1.2, |c| {
+                draw(c, kind, m);
+                let centre = vec2(12.2, 12.2);
+                eyes(c, centre, 2.6, m, seed, true, vec2(-0.5, -0.5));
+                snooze(c, centre + vec2(3.5, -2.5), m);
+            });
+        }
         _ => {
             // The standard drawing, alive: googly eyes stuck on it.
             canvas_pass(shapes, at, scale, deform, pal, 1.2, |c| {

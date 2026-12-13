@@ -4,7 +4,10 @@
 //! tools can paint new shapes with it.
 
 use q0s_format::transform::Affine;
-use q0s_format::v2::{GradientFill, GradientKind, GradientStop, Rgba, Vec2, VectorAsset};
+use q0s_format::v2::{
+    GradientFill, GradientKind, GradientStop, Rgba, Vec2, VectorAppearance, VectorAsset,
+    VectorMaterial,
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PaintGradient {
@@ -245,6 +248,49 @@ impl PaintGradient {
     }
 }
 
+/// The vector's gradient in local vector coordinates (`field_transform * gradient.transform`).
+pub(crate) fn effective_fill_gradient(appearance: &VectorAppearance) -> Option<GradientFill> {
+    let mut gradient = appearance.fill_gradient.clone()?;
+    gradient.transform = Affine::compose(appearance.field_transform, gradient.transform);
+    Some(gradient)
+}
+
+/// Stores a local-space `gradient` on `appearance` without letting a stale
+/// `field_transform` double-shift it. Plain `Solid` appearances with no masks
+/// drop any leftover frozen `material_source` and reset `field_transform` to
+/// identity; masked or halo appearances map the gradient back into canonical
+/// field space via `field_transform.inverse()`.
+pub(crate) fn set_fill_gradient_local(
+    appearance: &mut VectorAppearance,
+    mut gradient: GradientFill,
+) {
+    if matches!(appearance.material, VectorMaterial::Solid)
+        && appearance.erase_mask.is_empty()
+        && appearance.clip_mask.is_empty()
+    {
+        appearance.material_source.clear();
+        appearance.field_transform = Affine::IDENTITY;
+        appearance.fill_gradient = Some(gradient);
+        return;
+    }
+    if appearance.field_transform != Affine::IDENTITY {
+        if let Some(inverse) = appearance.field_transform.inverse() {
+            gradient.transform = Affine::compose(inverse, gradient.transform);
+        }
+    }
+    appearance.fill_gradient = Some(gradient);
+}
+
+/// True when `appearance` carries no visual effect (plain `Solid` with no
+/// gradient and no masks), even if an earlier drag or symbol conversion left a
+/// frozen `material_source` and `field_transform` behind.
+pub(crate) fn is_redundant_solid_appearance(appearance: &VectorAppearance) -> bool {
+    matches!(appearance.material, VectorMaterial::Solid)
+        && appearance.fill_gradient.is_none()
+        && appearance.erase_mask.is_empty()
+        && appearance.clip_mask.is_empty()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,5 +325,59 @@ mod tests {
         let fill = radial.fit(square());
         assert_eq!(fill.position_at(Vec2::new(50.0, 25.0)), Some(0.0));
         assert_eq!(fill.position_at(Vec2::new(100.0, 25.0)), Some(1.0));
+    }
+
+    #[test]
+    fn local_gradient_helpers_normalize_stale_solid_fields_and_preserve_masked_fields() {
+        let local_grad = PaintGradient::preset(0, GradientKind::Linear, 0.0).fit(square());
+        let shifted = Affine {
+            tx: -54.0,
+            ty: -166.0,
+            ..Affine::IDENTITY
+        };
+
+        // Plain Solid with stale frozen material_source + field_transform resets cleanly.
+        let mut solid_app = VectorAppearance {
+            material: VectorMaterial::Solid,
+            erase_mask: Vec::new(),
+            material_source: vec![q0s_format::v2::Path {
+                anchors: Vec::new(),
+                closed: true,
+            }],
+            clip_mask: Vec::new(),
+            field_transform: shifted,
+            fill_gradient: None,
+        };
+        assert!(is_redundant_solid_appearance(&solid_app));
+        set_fill_gradient_local(&mut solid_app, local_grad.clone());
+        assert!(!is_redundant_solid_appearance(&solid_app));
+        assert_eq!(solid_app.field_transform, Affine::IDENTITY);
+        assert!(solid_app.material_source.is_empty());
+        assert_eq!(
+            effective_fill_gradient(&solid_app),
+            Some(local_grad.clone())
+        );
+
+        // SoftHalo with field_transform keeps its field_transform and maps gradient to canonical space.
+        let mut halo_app = VectorAppearance {
+            material: VectorMaterial::SoftHalo {
+                radius: 8.0,
+                opacity: 0.6,
+            },
+            erase_mask: Vec::new(),
+            material_source: vec![q0s_format::v2::Path {
+                anchors: Vec::new(),
+                closed: true,
+            }],
+            clip_mask: Vec::new(),
+            field_transform: shifted,
+            fill_gradient: None,
+        };
+        assert!(!is_redundant_solid_appearance(&halo_app));
+        set_fill_gradient_local(&mut halo_app, local_grad.clone());
+        assert_eq!(halo_app.field_transform, shifted);
+        let eff = effective_fill_gradient(&halo_app).expect("effective gradient");
+        assert!((eff.transform.tx - local_grad.transform.tx).abs() < 1e-4);
+        assert!((eff.transform.ty - local_grad.transform.ty).abs() < 1e-4);
     }
 }

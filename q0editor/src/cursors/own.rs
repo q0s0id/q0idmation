@@ -10,7 +10,7 @@ use egui::{Rect, Ui};
 use super::*;
 
 /// Every pointer state, in the order the maker lists them.
-pub(crate) const EVERY: [CursorKind; 41] = [
+pub(crate) const EVERY: [CursorKind; 42] = [
     CursorKind::Arrow,
     CursorKind::Subselect,
     CursorKind::Link,
@@ -36,6 +36,7 @@ pub(crate) const EVERY: [CursorKind; 41] = [
     CursorKind::Line,
     CursorKind::Rect,
     CursorKind::Oval,
+    CursorKind::Polygon,
     CursorKind::RasterBrush,
     CursorKind::RasterEraser,
     CursorKind::Smudge,
@@ -447,7 +448,7 @@ pub(crate) fn maker(
             let (rect, _) = ui.allocate_exact_size(vec2(72.0, 72.0), Sense::hover());
             ui.painter()
                 .rect_filled(rect, 6.0, ui.visuals().extreme_bg_color);
-            if let Some(cursor) = own.get(&name) {
+            if let Some(cursor) = own.get(&name).filter(|_| ui.is_rect_visible(rect)) {
                 let mut shapes = Vec::new();
                 super::packs::set_pixels_per_point(ui.ctx().pixels_per_point());
                 let centre = rect.center()
@@ -480,43 +481,39 @@ fn canvas(
 ) -> bool {
     let side_px = (ui.available_width() - 100.0).clamp(160.0, 300.0);
     let (rect, response) = ui.allocate_exact_size(vec2(side_px, side_px), Sense::click_and_drag());
+    let finished = response.drag_stopped() || response.clicked() || response.secondary_clicked();
+    if !ui.is_rect_visible(rect) {
+        return finished;
+    }
     let (w, h) = own.get(name).map_or((state.side, state.side), |c| {
         (usize::from(c.width), usize::from(c.height))
     });
     let cell = side_px / w.max(h) as f32;
     let painter = ui.painter_at(rect);
-    // A checkerboard behind clear pixels.
+    // Batch the visible cells, including the checkerboard under translucent pixels.
+    let cursor = own.get(name);
+    let mut grid = egui::Mesh::default();
     for y in 0..h {
         for x in 0..w {
             let r = Rect::from_min_size(
                 rect.min + vec2(x as f32 * cell, y as f32 * cell),
                 vec2(cell, cell),
             );
-            let light = (x + y) % 2 == 0;
-            painter.rect_filled(
-                r,
-                0.0,
-                if light {
-                    Color32::from_gray(205)
-                } else {
-                    Color32::from_gray(170)
-                },
-            );
-        }
-    }
-    if let Some(cursor) = own.get(name) {
-        for y in 0..h {
-            for x in 0..w {
-                let c = cursor.pixel(x, y);
-                if c.a() > 0 {
-                    let r = Rect::from_min_size(
-                        rect.min + vec2(x as f32 * cell, y as f32 * cell),
-                        vec2(cell, cell),
-                    );
-                    painter.rect_filled(r, 0.0, c);
-                }
+            if !r.intersects(painter.clip_rect()) {
+                continue;
+            }
+            let pixel = cursor.map_or(Color32::TRANSPARENT, |c| c.pixel(x, y));
+            if pixel.a() < 255 {
+                let gray = if (x + y) % 2 == 0 { 205 } else { 170 };
+                grid.add_colored_rect(r, Color32::from_gray(gray));
+            }
+            if pixel.a() > 0 {
+                grid.add_colored_rect(r, pixel);
             }
         }
+    }
+    painter.add(Shape::mesh(grid));
+    if let Some(cursor) = cursor {
         let hot = rect.min
             + vec2(
                 (f32::from(cursor.hotspot[0]) + 0.5) * cell,
@@ -559,7 +556,7 @@ fn canvas(
         ui.ctx().request_repaint();
     }
     // Saved when the button comes up, not every frame of a stroke.
-    response.drag_stopped() || response.clicked() || response.secondary_clicked()
+    finished
 }
 
 #[cfg(test)]

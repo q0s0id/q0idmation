@@ -116,31 +116,13 @@ fn valid_library_folder_path(path: &str) -> bool {
         })
 }
 
-pub(crate) fn remapped_keyframe_placement_index(
-    before: &ProjectV2,
-    after: &ProjectV2,
-    q0rg_id: u16,
-    layer_id: u16,
+pub(crate) fn remapped_keyframe_placement_index_from_layers(
+    before_layer: &Layer,
+    after_layer: &Layer,
     placement_idx: usize,
     frame: u16,
 ) -> usize {
-    let Some(before_layer) = before
-        .q0rgs
-        .iter()
-        .find(|q0rg| q0rg.q0rg_id == q0rg_id)
-        .and_then(|q0rg| q0rg.layers.iter().find(|layer| layer.layer_id == layer_id))
-    else {
-        return placement_idx;
-    };
     let Some(source) = before_layer.placements.get(placement_idx) else {
-        return placement_idx;
-    };
-    let Some(after_layer) = after
-        .q0rgs
-        .iter()
-        .find(|q0rg| q0rg.q0rg_id == q0rg_id)
-        .and_then(|q0rg| q0rg.layers.iter().find(|layer| layer.layer_id == layer_id))
-    else {
         return placement_idx;
     };
 
@@ -188,6 +170,33 @@ pub(crate) fn remapped_keyframe_placement_index(
         .nth(occurrence)
         .map(|(index, _)| index)
         .unwrap_or(placement_idx)
+}
+
+pub(crate) fn remapped_keyframe_placement_index(
+    before: &ProjectV2,
+    after: &ProjectV2,
+    q0rg_id: u16,
+    layer_id: u16,
+    placement_idx: usize,
+    frame: u16,
+) -> usize {
+    let Some(before_layer) = before
+        .q0rgs
+        .iter()
+        .find(|q0rg| q0rg.q0rg_id == q0rg_id)
+        .and_then(|q0rg| q0rg.layers.iter().find(|layer| layer.layer_id == layer_id))
+    else {
+        return placement_idx;
+    };
+    let Some(after_layer) = after
+        .q0rgs
+        .iter()
+        .find(|q0rg| q0rg.q0rg_id == q0rg_id)
+        .and_then(|q0rg| q0rg.layers.iter().find(|layer| layer.layer_id == layer_id))
+    else {
+        return placement_idx;
+    };
+    remapped_keyframe_placement_index_from_layers(before_layer, after_layer, placement_idx, frame)
 }
 
 fn rebind_transform_pivot(
@@ -267,21 +276,24 @@ pub(crate) fn held_object_layers(
 
 /// Points a drag at the copies a keyframe insertion just made, so the drag
 /// carries on in the new keyframe.
-fn remap_tool_state_after_keyframes(
-    before: &ProjectV2,
+fn remap_tool_state_after_keyframes_with<'a>(
+    before_layer: impl Fn(u16) -> Option<&'a Layer>,
     after: &ProjectV2,
     state: &mut crate::state::ToolState,
     q0rg_id: u16,
     frame_by_layer: &std::collections::BTreeMap<u16, u16>,
 ) {
     use crate::state::ToolState;
+    let after_q0rg = after.q0rgs.iter().find(|q0rg| q0rg.q0rg_id == q0rg_id);
     let remap = |layer_id: u16, placement_idx: &mut usize| {
-        if let Some(frame) = frame_by_layer.get(&layer_id) {
-            *placement_idx = remapped_keyframe_placement_index(
-                before,
-                after,
-                q0rg_id,
-                layer_id,
+        if let (Some(frame), Some(before_layer), Some(after_layer)) = (
+            frame_by_layer.get(&layer_id),
+            before_layer(layer_id),
+            after_q0rg.and_then(|q| q.layers.iter().find(|l| l.layer_id == layer_id)),
+        ) {
+            *placement_idx = remapped_keyframe_placement_index_from_layers(
+                before_layer,
+                after_layer,
                 *placement_idx,
                 *frame,
             );
@@ -345,8 +357,8 @@ fn remap_tool_state_after_keyframes(
     }
 }
 
-pub(crate) fn remap_selection_after_keyframes(
-    before: &ProjectV2,
+fn remap_selection_after_keyframes_with<'a>(
+    before_layer: impl Fn(u16) -> Option<&'a Layer>,
     after: &ProjectV2,
     selection: &mut Selection,
     pivot: &mut Option<crate::state::TransformPivot>,
@@ -354,22 +366,26 @@ pub(crate) fn remap_selection_after_keyframes(
     frame_by_layer: &std::collections::BTreeMap<u16, u16>,
 ) {
     let previous_selection = selection.clone();
+    let after_q0rg = after.q0rgs.iter().find(|q0rg| q0rg.q0rg_id == q0rg_id);
     let remap_index = |reference_q0rg: u16, reference_layer: u16, placement_idx: usize| {
         if reference_q0rg != q0rg_id {
             return placement_idx;
         }
-        frame_by_layer
-            .get(&reference_layer)
-            .map_or(placement_idx, |frame| {
-                remapped_keyframe_placement_index(
-                    before,
-                    after,
-                    reference_q0rg,
-                    reference_layer,
+        match (
+            frame_by_layer.get(&reference_layer),
+            before_layer(reference_layer),
+            after_q0rg.and_then(|q| q.layers.iter().find(|l| l.layer_id == reference_layer)),
+        ) {
+            (Some(frame), Some(before_layer), Some(after_layer)) => {
+                remapped_keyframe_placement_index_from_layers(
+                    before_layer,
+                    after_layer,
                     placement_idx,
                     *frame,
                 )
-            })
+            }
+            _ => placement_idx,
+        }
     };
     let remap_placement = |reference: &mut PlacementRef| {
         reference.placement_idx = remap_index(
@@ -434,6 +450,25 @@ pub(crate) fn remap_selection_after_keyframes(
     rebind_transform_pivot(pivot, &previous_selection, selection);
 }
 
+pub(crate) fn remap_selection_after_keyframes(
+    before: &ProjectV2,
+    after: &ProjectV2,
+    selection: &mut Selection,
+    pivot: &mut Option<crate::state::TransformPivot>,
+    q0rg_id: u16,
+    frame_by_layer: &std::collections::BTreeMap<u16, u16>,
+) {
+    let before_q0rg = before.q0rgs.iter().find(|q0rg| q0rg.q0rg_id == q0rg_id);
+    remap_selection_after_keyframes_with(
+        |layer_id| before_q0rg.and_then(|q| q.layers.iter().find(|l| l.layer_id == layer_id)),
+        after,
+        selection,
+        pivot,
+        q0rg_id,
+        frame_by_layer,
+    );
+}
+
 pub struct EditorApp {
     pub state: ProjectState,
     pub session: Session,
@@ -468,10 +503,12 @@ pub struct EditorApp {
     /// real `Context` is available (the egui ctx isn't valid in
     /// `Default::default`).
     theme_applied: bool,
-    /// Set on first `update()` after `q0lang::fonts::install` runs, so
-    /// the persisted font choice (default `Consolas`) lands in egui before
-    /// any TextEdit asks for `FontFamily::Name("q0lang")`.
+    /// Set on first `update()` after `q0lang::fonts::install_with_ui` runs, so
+    /// persisted UI & q0lang font choices land in egui before rendering.
     q0lang_font_installed: bool,
+    /// Last UI font name installed into egui (`None` = not installed yet or
+    /// awaiting the async system font catalogue to resolve a non-builtin font).
+    applied_ui_font: Option<Option<String>>,
     last_window_title: Option<String>,
     pending: Vec<Action>,
     unsaved_action: Option<Action>,
@@ -481,6 +518,7 @@ pub struct EditorApp {
     pending_layer_delete: Option<(u16, u16, usize, usize)>,
     pending_frame_truncate: Option<(u16, u16, usize, usize, usize, usize)>,
     pending_q0rg_replacement: Option<ReplaceQ0rgDialog>,
+    pending_video_import: Option<VideoImportDialog>,
     media_import_job: Option<MediaImportJob>,
     fla_import_job: Option<FlaImportJob>,
     pending_clipboard_bitmap: Option<crate::system_clipboard::ClipboardBitmap>,
@@ -531,7 +569,87 @@ pub struct EditorApp {
 
 struct MediaImportJob {
     path: PathBuf,
+    progress: std::sync::Arc<q0video::import::ImportProgress>,
     receiver: Receiver<Result<Vec<u8>, String>>,
+    started_at: Instant,
+}
+
+impl Drop for MediaImportJob {
+    fn drop(&mut self) {
+        self.progress.cancel();
+    }
+}
+
+struct VideoImportDialog {
+    path: PathBuf,
+    info: q0video::import::VideoProbeInfo,
+    max_width: Option<u32>,
+    max_height: Option<u32>,
+    target_fps: u32,
+    trim_enabled: bool,
+    start_secs: f32,
+    end_secs: f32,
+}
+
+impl VideoImportDialog {
+    fn new(
+        path: PathBuf,
+        info: q0video::import::VideoProbeInfo,
+        stage_w: u32,
+        stage_h: u32,
+    ) -> Self {
+        let total = info.duration_secs.unwrap_or(0.0) as f32;
+        let limit = q0video::import::MAX_Q0V_PAYLOAD_BYTES as u64;
+        // Pick the highest resolution/fps preset that fits comfortably inside
+        // the 240 MiB Q0V budget.
+        let candidates: &[(Option<u32>, Option<u32>, u32)] = &[
+            (None, None, info.fps),
+            (Some(stage_w.max(64)), Some(stage_h.max(64)), info.fps),
+            (Some(1280), Some(720), info.fps),
+            (Some(960), Some(540), info.fps),
+            (Some(960), Some(540), info.fps.min(15)),
+            (Some(640), Some(360), info.fps),
+            (Some(640), Some(360), info.fps.min(15)),
+            (Some(480), Some(270), info.fps.min(12)),
+        ];
+        let mut chosen = (Some(640), Some(360), info.fps.min(15));
+        for &(mw, mh, fps) in candidates {
+            let opts = q0video::import::VideoImportOptions {
+                max_width: mw,
+                max_height: mh,
+                target_fps: (fps != info.fps).then_some(fps),
+                ..Default::default()
+            };
+            if info.estimated_q0v_bytes(&opts) <= (limit * 85) / 100 {
+                chosen = (mw, mh, fps);
+                break;
+            }
+        }
+        Self {
+            path,
+            info,
+            max_width: chosen.0,
+            max_height: chosen.1,
+            target_fps: chosen.2,
+            trim_enabled: false,
+            start_secs: 0.0,
+            end_secs: total.max(1.0),
+        }
+    }
+
+    fn options(&self) -> q0video::import::VideoImportOptions {
+        q0video::import::VideoImportOptions {
+            max_width: self.max_width,
+            max_height: self.max_height,
+            target_fps: (self.target_fps != self.info.fps).then_some(self.target_fps),
+            start_secs: self
+                .trim_enabled
+                .then_some(f64::from(self.start_secs.max(0.0))),
+            end_secs: self
+                .trim_enabled
+                .then_some(f64::from(self.end_secs.max(0.0))),
+        }
+    }
 }
 
 struct FlaImportJob {
@@ -598,7 +716,7 @@ fn replacement_candidates(
     let mut candidates = project
         .q0rgs
         .iter()
-        .filter(|q0rg| !forbidden.contains(&q0rg.q0rg_id))
+        .filter(|q0rg| !forbidden.contains(&q0rg.q0rg_id) && !crate::graphics::is_group_q0rg(q0rg))
         .map(|q0rg| {
             let folder = project
                 .runtime
@@ -656,14 +774,23 @@ fn replacement_groups(
     groups.into()
 }
 
-#[derive(Debug, Clone)]
-struct ReplaceQ0rgDialog {
-    tab_id: Option<u64>,
-    parent_q0rg_id: u16,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReplaceQ0rgTarget {
     layer_id: u16,
     placement_idx: usize,
     instance_id: u32,
     source_q0rg_id: u16,
+    frame: u16,
+}
+
+#[derive(Debug, Clone)]
+struct ReplaceQ0rgDialog {
+    tab_id: Option<u64>,
+    parent_q0rg_id: u16,
+    targets: Vec<ReplaceQ0rgTarget>,
+    /// `Some(id)` when every target references the same source symbol; `None`
+    /// when replacing a mixed selection of different symbols.
+    source_q0rg_id: Option<u16>,
     source_q0rg_name: String,
     source_folder: Option<String>,
     frame: u16,
@@ -962,6 +1089,8 @@ pub enum Action {
     SelectAll(crate::select_all::Scope),
     RemoveSelectedTimelineFrames,
     ConvertSelectionToQ0rg,
+    GroupSelection,
+    Q0rgifySelection,
     BreakApartSelection,
     /// Open the Trace Bitmap dialog for the selected bitmap.
     PromptTraceBitmap,
@@ -1172,6 +1301,8 @@ impl Action {
             "delete-selection" => Self::DeleteSelection,
             "remove-selected-timeline-frames" => Self::RemoveSelectedTimelineFrames,
             "convert-selection-to-q0rg" => Self::ConvertSelectionToQ0rg,
+            "group-selection" => Self::GroupSelection,
+            "q0rgify-selection" => Self::Q0rgifySelection,
             "break-apart-selection" => Self::BreakApartSelection,
             "prompt-trace-bitmap" => Self::PromptTraceBitmap,
             "trace-bitmap" => Self::TraceBitmap(Default::default()),
@@ -1304,6 +1435,8 @@ impl Action {
             Self::SelectAll(_) => "select-all",
             Self::RemoveSelectedTimelineFrames => "remove-selected-timeline-frames",
             Self::ConvertSelectionToQ0rg => "convert-selection-to-q0rg",
+            Self::GroupSelection => "group-selection",
+            Self::Q0rgifySelection => "q0rgify-selection",
             Self::BreakApartSelection => "break-apart-selection",
             Self::PromptTraceBitmap => "prompt-trace-bitmap",
             Self::TraceBitmap(_) => "trace-bitmap",
@@ -1590,6 +1723,7 @@ impl Default for EditorApp {
             release_feed: crate::release_feed::ReleaseFeedState::default(),
             theme_applied: false,
             q0lang_font_installed: false,
+            applied_ui_font: None,
             last_window_title: None,
             pending: Vec::new(),
             unsaved_action: None,
@@ -1599,6 +1733,7 @@ impl Default for EditorApp {
             pending_layer_delete: None,
             pending_frame_truncate: None,
             pending_q0rg_replacement: None,
+            pending_video_import: None,
             media_import_job: None,
             fla_import_job: None,
             pending_clipboard_bitmap: None,
@@ -2622,7 +2757,12 @@ impl EditorApp {
             return;
         };
         if self.project_active {
-            let _discarded = self.take_active_workspace();
+            let mut discarded = self.take_active_workspace();
+            let heavy_caches = discarded.textures.take_heavy_cpu_caches();
+            let heavy_state = (discarded.state, discarded.history, heavy_caches);
+            let _ = std::thread::Builder::new()
+                .name("q0 drop workspace".to_string())
+                .spawn(move || drop(heavy_state));
             self.project_active = false;
         }
         self.document_tabs.remove(index);
@@ -3565,21 +3705,14 @@ impl EditorApp {
         if self.session.onion.edit_frames
             && matches!(
                 &action,
-                Action::CopySelection
-                    | Action::CutSelection
-                    | Action::DuplicateSelection
-                    | Action::DuplicateSymbol(..)
+                Action::DuplicateSymbol(..)
                     | Action::MakeVariant(..)
                     | Action::SwapVariant(..)
-                    | Action::AltDragDuplicateSelection(_)
                     | Action::ConvertSelectionToQ0rg
+                    | Action::GroupSelection
                     | Action::BreakApartSelection
                     | Action::TraceBitmap(_)
                     | Action::ConvertStrokeToFill
-                    | Action::BringToFront
-                    | Action::SendToBack
-                    | Action::BringForward
-                    | Action::SendBackward
                     | Action::SpreadBetweenLayers
                     | Action::SpreadBetweenKeyframes
                     | Action::CreateMotionTween
@@ -3587,28 +3720,36 @@ impl EditorApp {
             )
         {
             crate::frame_edit::refresh_session(&mut self.session, &self.state.project);
-            if self
-                .session
-                .frame_edit_selection
-                .iter()
-                .any(|r| r.frame != self.session.current_frame)
-            {
-                self.session.status =
-                    "this command needs a single frame; exit Edit frames first".into();
-                return;
+            if !self.session.frame_edit_selection.is_empty() {
+                let Some(target_frame) = crate::frame_edit::single_selected_frame(self) else {
+                    self.session.status =
+                        "this command needs a single frame; select objects on one frame or exit Edit frames"
+                            .into();
+                    return;
+                };
+                if target_frame != self.session.current_frame {
+                    let saved = self.session.current_frame;
+                    self.session.current_frame = target_frame;
+                    self.session.onion.edit_frames = false;
+                    self.handle_inner(ctx, action);
+                    self.session.onion.edit_frames = true;
+                    self.session.current_frame = saved;
+                    crate::frame_edit::refresh_session(&mut self.session, &self.state.project);
+                    return;
+                }
             }
+        }
+        if matches!(&action, Action::Exit) {
+            self.cancel_media_import();
         }
         if self.media_import_job.is_some()
             && matches!(
                 &action,
-                Action::CreateProject(_)
-                    | Action::OpenProject
-                    | Action::OpenProjectFromPath(_)
-                    | Action::Exit
+                Action::CreateProject(_) | Action::OpenProject | Action::OpenProjectFromPath(_)
             )
         {
             self.session.status =
-                "media import is still running; wait for it to finish".to_string();
+                "media import is still running; cancel it or wait for it to finish".to_string();
             return;
         }
         match action {
@@ -4029,6 +4170,9 @@ impl EditorApp {
                         };
                     }
                 }
+                if tool != self.session.current_tool {
+                    crate::tools::force_settle_pending_raw_edit(self);
+                }
                 self.session.current_tool = tool;
                 self.session.tool_state = ToolState::Idle;
                 self.session.status = format!("tool: {}", tool.label());
@@ -4149,8 +4293,13 @@ impl EditorApp {
                 }
             }
             Action::InsertKeyframe => {
-                if !held_object_layers(&self.session.tool_state, self.session.current_q0rg_id)
-                    .is_empty()
+                if crate::frame_edit::is_transforming(self) {
+                    crate::frame_edit::key_held_gesture(self, true);
+                } else if !held_object_layers(
+                    &self.session.tool_state,
+                    self.session.current_q0rg_id,
+                )
+                .is_empty()
                 {
                     self.key_held_objects(true);
                 } else if let Some(selection) =
@@ -5596,7 +5745,13 @@ impl EditorApp {
                 self.remove_selected_timeline_frames();
             }
             Action::ConvertSelectionToQ0rg => {
-                self.convert_selection_to_q0rg();
+                self.convert_selection_to_q0rg_impl(false);
+            }
+            Action::GroupSelection => {
+                self.convert_selection_to_q0rg_impl(true);
+            }
+            Action::Q0rgifySelection => {
+                self.q0rgify_timeline_selection();
             }
             Action::BreakApartSelection => {
                 self.break_apart_selection();
@@ -5640,6 +5795,12 @@ impl EditorApp {
                 layer_id,
                 placement_idx,
             } => {
+                if self.session.onion.edit_frames {
+                    if let Some(target_frame) = crate::frame_edit::single_selected_frame(self) {
+                        self.session.current_frame = target_frame;
+                    }
+                    crate::frame_edit::disable(self);
+                }
                 self.enter_q0rg_in_place(q0rg_id, layer_id, placement_idx);
                 self.session.symbol_edit_click = None;
             }
@@ -5852,6 +6013,10 @@ impl EditorApp {
                         timeline: Some(TimelineClipboard::Layers(layers)),
                         ..Default::default()
                     })
+                } else if self.session.onion.edit_frames
+                    && !self.session.frame_edit_selection.is_empty()
+                {
+                    Some(crate::frame_edit::capture_clipboard(self))
                 } else {
                     Some(crate::selection_edit::capture_clipboard(
                         &self.state.project,
@@ -5954,6 +6119,22 @@ impl EditorApp {
                     self.session.reconcile_with(&self.state.project);
                     self.state.mark_dirty();
                     self.session.status = "cut layers".to_string();
+                } else if self.session.onion.edit_frames
+                    && !self.session.frame_edit_selection.is_empty()
+                {
+                    let payload = crate::frame_edit::capture_clipboard(self);
+                    if payload.is_empty() {
+                        self.session.status = "nothing to cut".to_string();
+                    } else {
+                        let clipboard_error = self.store_editor_clipboard(payload);
+                        if crate::frame_edit::delete(self) {
+                            self.session.status = clipboard_error
+                                .map(|error| {
+                                    format!("cut; cross-project paste unavailable: {error}")
+                                })
+                                .unwrap_or_else(|| "cut".to_string());
+                        }
+                    }
                 } else {
                     let payload = crate::selection_edit::capture_clipboard(
                         &self.state.project,
@@ -6191,6 +6372,7 @@ impl EditorApp {
                         };
                         self.session.selection =
                             crate::selection_edit::selection_from_paste(result);
+                        crate::frame_edit::sync_from_current_selection(self);
                         self.state.mark_dirty();
                         self.textures.invalidate();
                         self.session.status = if paste_in_place {
@@ -6259,6 +6441,18 @@ impl EditorApp {
                     } else {
                         self.session.status = "could not duplicate layers".to_string();
                     }
+                } else if self.session.onion.edit_frames
+                    && !self.session.frame_edit_selection.is_empty()
+                {
+                    if crate::frame_edit::duplicate_selection_in_place(
+                        self,
+                        q0s_format::v2::Vec2::new(10.0, 10.0),
+                        true,
+                    ) {
+                        self.session.status = "duplicated".to_string();
+                    } else {
+                        self.session.status = "nothing to duplicate".to_string();
+                    }
                 } else {
                     if self.current_layer_is_folder() {
                         self.session.status = "folders cannot contain artwork".to_string();
@@ -6283,6 +6477,7 @@ impl EditorApp {
                         );
                         self.session.selection =
                             crate::selection_edit::selection_from_paste(result);
+                        crate::frame_edit::sync_from_current_selection(self);
                         self.state.mark_dirty();
                         self.textures.invalidate();
                         self.session.status = "duplicated".to_string();
@@ -6302,6 +6497,18 @@ impl EditorApp {
                 self.swap_variant(q0rg_id, layer_id, placement_idx, step);
             }
             Action::AltDragDuplicateSelection(start_cursor) => {
+                if self.session.onion.edit_frames {
+                    if crate::frame_edit::duplicate_selection_in_place(
+                        self,
+                        q0s_format::v2::Vec2::new(0.0, 0.0),
+                        true,
+                    ) {
+                        self.session.status = "duplicated".to_string();
+                    } else {
+                        self.session.status = "nothing to duplicate".to_string();
+                    }
+                    return;
+                }
                 if self.current_layer_is_folder() {
                     self.session.status = "folders cannot contain artwork".to_string();
                     return;
@@ -7051,6 +7258,10 @@ impl EditorApp {
     }
 
     fn reorder_selection(&mut self, to_front: bool, one_step: bool) {
+        if self.session.onion.edit_frames {
+            crate::frame_edit::reorder_selection(self, to_front, one_step);
+            return;
+        }
         if self.selection_touches_locked_layer() {
             self.session.status = "layer is locked".to_string();
             return;
@@ -8653,14 +8864,23 @@ impl EditorApp {
     /// stage-space transforms so the visual result is byte-identical to
     /// before; the new outer placement uses IDENTITY transform and points
     /// at the new q0rg, so dragging it moves the whole group as one unit.
-    fn convert_selection_to_q0rg(&mut self) {
+    fn convert_selection_to_q0rg_impl(&mut self, as_group: bool) {
         let selection_before = self.session.selection.clone();
+        let label = if as_group {
+            "Group"
+        } else {
+            "Convert to Symbol"
+        };
         if !crate::selection_edit::selection_can_clip(&selection_before) {
-            self.session.status = "Convert to Symbol: select graphics or objects first".to_string();
+            self.session.status = format!("{label}: select graphics or objects first");
             return;
         }
         if self.selection_touches_locked_layer() {
-            self.session.status = "locked artwork cannot be converted".to_string();
+            self.session.status = if as_group {
+                "locked artwork cannot be grouped".to_string()
+            } else {
+                "locked artwork cannot be converted".to_string()
+            };
             return;
         }
         let Some(new_q0rg_id) = self
@@ -8824,11 +9044,14 @@ impl EditorApp {
             self.state.project = project_before;
             self.state.mark_render_dirty();
             self.textures.invalidate();
-            self.session.status = "Convert to Symbol: selection is empty".to_string();
+            self.session.status = format!("{label}: selection is empty");
             return;
         }
-        let symbol_name =
-            unique_symbol_name(&self.state.project, &format!("Symbol {new_q0rg_id}"), None);
+        let symbol_name = if as_group {
+            crate::graphics::group_name(new_q0rg_id)
+        } else {
+            unique_symbol_name(&self.state.project, &format!("Symbol {new_q0rg_id}"), None)
+        };
         self.history
             .snapshot_with_session(&project_before, &self.session);
         self.state.project.q0rgs.push(Q0rg {
@@ -8930,10 +9153,189 @@ impl EditorApp {
         );
         self.state.mark_dirty();
         self.textures.invalidate();
+        self.session.status = if as_group {
+            format!(
+                "Grouped {} object{}",
+                refs.len(),
+                if refs.len() == 1 { "" } else { "s" }
+            )
+        } else {
+            format!(
+                "Symbol {new_q0rg_id} created from {} object{}",
+                refs.len(),
+                if refs.len() == 1 { "" } else { "s" }
+            )
+        };
+    }
+
+    pub(crate) fn q0rgify_timeline_target(&self) -> Option<(Vec<u16>, u16, u16)> {
+        let project = &self.state.project;
+        let q0rg_id = self.session.current_q0rg_id;
+        let q0rg = project.q0rgs.iter().find(|q| q.q0rg_id == q0rg_id)?;
+        let max_frame = q0rg.frame_count.saturating_sub(1);
+
+        let (selected_set, first_frame, last_frame): (std::collections::HashSet<u16>, u16, u16) =
+            if let Some(layer_sel) = self.session.timeline_layer_selection {
+                let ids = crate::timeline_edit::selected_layer_ids(project, q0rg_id, layer_sel)?;
+                let non_folder: std::collections::HashSet<u16> = ids
+                    .into_iter()
+                    .filter(|&id| !project.layer_is_folder(q0rg_id, id))
+                    .collect();
+                if non_folder.is_empty() {
+                    return None;
+                }
+                let max_len = q0rg
+                    .layers
+                    .iter()
+                    .filter(|l| non_folder.contains(&l.layer_id))
+                    .map(|l| {
+                        l.timeline_frame_count
+                            .unwrap_or(q0rg.frame_count)
+                            .min(q0rg.frame_count)
+                    })
+                    .max()
+                    .unwrap_or(1)
+                    .max(1);
+                (non_folder, 0, max_len.saturating_sub(1).min(max_frame))
+            } else if let Some(frame_sel) = self.session.timeline_selection {
+                let (ids, first, last) =
+                    crate::timeline_edit::selected_frame_bounds(project, q0rg_id, frame_sel)?;
+                (
+                    ids.into_iter().collect(),
+                    first.min(max_frame),
+                    last.min(max_frame),
+                )
+            } else if let Some((cell_q0rg_id, cells)) = &self.session.timeline_cell_selection {
+                if *cell_q0rg_id != q0rg_id {
+                    return None;
+                }
+                let mut set = std::collections::HashSet::new();
+                let mut first = u16::MAX;
+                let mut last = 0_u16;
+                for &(layer_id, frame) in cells {
+                    if !project.layer_is_folder(q0rg_id, layer_id) {
+                        set.insert(layer_id);
+                        first = first.min(frame);
+                        last = last.max(frame);
+                    }
+                }
+                if set.is_empty() {
+                    return None;
+                }
+                (set, first.min(max_frame), last.min(max_frame))
+            } else {
+                let layer_id = self.session.current_layer_id;
+                if project.layer_is_folder(q0rg_id, layer_id) {
+                    return None;
+                }
+                let frame = self.session.current_frame.min(max_frame);
+                let mut set = std::collections::HashSet::new();
+                set.insert(layer_id);
+                (set, frame, frame)
+            };
+
+        let layers_bottom_to_top: Vec<u16> = q0rg
+            .layers
+            .iter()
+            .filter(|layer| selected_set.contains(&layer.layer_id))
+            .map(|layer| layer.layer_id)
+            .collect();
+        if layers_bottom_to_top.is_empty() {
+            return None;
+        }
+        if layers_bottom_to_top
+            .iter()
+            .any(|&layer_id| project.layer_is_locked(q0rg_id, layer_id))
+        {
+            return None;
+        }
+        Some((
+            layers_bottom_to_top,
+            first_frame,
+            last_frame.max(first_frame),
+        ))
+    }
+
+    pub(crate) fn can_q0rgify_timeline_selection(&self) -> bool {
+        !self.camera_track_is_selected() && self.q0rgify_timeline_target().is_some()
+    }
+
+    fn q0rgify_timeline_selection(&mut self) {
+        if self.camera_track_is_selected() {
+            self.session.status =
+                "Q0rgify: select artwork frames, not the camera track".to_string();
+            return;
+        }
+        let Some((layers_bottom_to_top, first_frame, last_frame)) = self.q0rgify_timeline_target()
+        else {
+            self.session.status =
+                "Q0rgify: select unlocked frames on at least one non-folder layer".to_string();
+            return;
+        };
+        let parent_q0rg_id = self.session.current_q0rg_id;
+        let Some(next_id) = self
+            .state
+            .project
+            .q0rgs
+            .iter()
+            .map(|q0rg| q0rg.q0rg_id)
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+        else {
+            self.session.status = "no free symbol ids".to_string();
+            return;
+        };
+        let default_name =
+            unique_symbol_name(&self.state.project, &format!("Symbol {next_id}"), None);
+        let project_before = self.state.project.clone();
+        let mut candidate = self.state.project.clone();
+        let result = match crate::timeline_edit::q0rgify_frames(
+            &mut candidate,
+            parent_q0rg_id,
+            &layers_bottom_to_top,
+            first_frame,
+            last_frame,
+            default_name,
+        ) {
+            Ok(result) => result,
+            Err(reason) => {
+                self.session.status = format!("Q0rgify: {reason}");
+                return;
+            }
+        };
+        if let Err(error) = q0s_format::v2::validate(&candidate) {
+            self.session.status = format!("Q0rgify failed: {error}");
+            return;
+        }
+        self.history
+            .snapshot_with_session(&project_before, &self.session);
+        self.state.project = candidate;
+        self.session.current_layer_id = result.anchor_layer_id;
+        self.session.current_frame = result.first_frame;
+        self.session.timeline_layer_selection = None;
+        self.session.timeline_cell_selection = None;
+        self.session.timeline_selection = Some(TimelineSelection {
+            anchor_layer_id: result.anchor_layer_id,
+            focus_layer_id: result.anchor_layer_id,
+            anchor_frame: result.first_frame,
+            focus_frame: result.last_frame,
+        });
+        self.session.timeline_scroll_to_layer = Some((parent_q0rg_id, result.anchor_layer_id));
+        self.session.selection = Selection::Placement {
+            q0rg_id: parent_q0rg_id,
+            layer_id: result.anchor_layer_id,
+            placement_idx: result.placement_idx,
+        };
+        self.state.mark_dirty();
+        self.textures.invalidate();
+        let frames = result.last_frame - result.first_frame + 1;
         self.session.status = format!(
-            "Symbol {new_q0rg_id} created from {} object{}",
-            refs.len(),
-            if refs.len() == 1 { "" } else { "s" }
+            "Q0rgified {frames} frame{} across {} layer{} into Symbol {}",
+            if frames == 1 { "" } else { "s" },
+            result.layer_count,
+            if result.layer_count == 1 { "" } else { "s" },
+            result.new_q0rg_id
         );
     }
 
@@ -9147,8 +9549,40 @@ impl EditorApp {
         }
     }
 
+    fn cancel_media_import(&mut self) {
+        self.pending_video_import = None;
+        if let Some(job) = self.media_import_job.take() {
+            job.progress.cancel();
+            self.session.status = "media import cancelled".to_string();
+        }
+    }
+
+    fn start_video_import_job(
+        &mut self,
+        ctx: &Context,
+        source_path: PathBuf,
+        options: q0video::import::VideoImportOptions,
+    ) {
+        match q0video::import::spawn_video_to_q0v_with_options(source_path.clone(), options) {
+            Ok((progress, receiver)) => {
+                self.session.status = format!("converting {} to q0v...", source_path.display());
+                self.media_import_job = Some(MediaImportJob {
+                    path: source_path,
+                    progress,
+                    receiver,
+                    started_at: Instant::now(),
+                });
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+            Err(error) => {
+                self.session.status = format!("video import failed: {error}");
+            }
+        }
+    }
+
     fn import_media_from_path(&mut self, ctx: &Context, path: &std::path::Path) {
-        if crate::bitmap_import::is_supported_bitmap_path(path) {
+        let is_animated_image = q0video::import::is_animated_image_path(path);
+        if !is_animated_image && crate::bitmap_import::is_supported_bitmap_path(path) {
             self.import_bitmap_from_path(path);
             return;
         }
@@ -9162,6 +9596,31 @@ impl EditorApp {
             .and_then(|extension| extension.to_str())
             .unwrap_or_default();
         let source_path = path.to_path_buf();
+        let is_video_transcode =
+            is_animated_image || q0video::import::is_supported_video_extension(extension);
+        if is_video_transcode {
+            // For large/long clips whose lossless PNG sequence would exceed the
+            // 240 MiB Q0V budget at original size, open the fast import options
+            // dialog (scale / FPS / trim) instead of burning minutes only to fail.
+            if let Some(info) = q0video::import::probe_video_info(&source_path) {
+                let est = info.estimated_q0v_bytes(&q0video::import::VideoImportOptions::default());
+                if est > 180 * 1024 * 1024 {
+                    let stage_w = u32::from(self.state.project.meta.stage_width.max(64));
+                    let stage_h = u32::from(self.state.project.meta.stage_height.max(64));
+                    self.pending_video_import =
+                        Some(VideoImportDialog::new(source_path, info, stage_w, stage_h));
+                    return;
+                }
+            }
+            self.start_video_import_job(
+                ctx,
+                source_path,
+                q0video::import::VideoImportOptions::default(),
+            );
+            return;
+        }
+
+        let progress = q0video::import::ImportProgress::new();
         let receiver = if extension.eq_ignore_ascii_case("q0v") {
             let (sender, receiver) = mpsc::channel();
             let worker_path = source_path.clone();
@@ -9181,14 +9640,6 @@ impl EditorApp {
                 return;
             }
             receiver
-        } else if extension.eq_ignore_ascii_case("mp4") {
-            match q0video::import::spawn_mp4_to_q0v(source_path.clone()) {
-                Ok(receiver) => receiver,
-                Err(error) => {
-                    self.session.status = format!("mp4 import failed: {error}");
-                    return;
-                }
-            }
         } else if crate::audio::is_supported_audio_path(path) {
             let (sender, receiver) = mpsc::channel();
             let worker_path = source_path.clone();
@@ -9205,7 +9656,7 @@ impl EditorApp {
             receiver
         } else {
             self.session.status = format!(
-                "unsupported media file: {} (expected png, jpg, webp, wav, mp3, ogg, flac, mp4 or q0v)",
+                "unsupported media file: {} (expected png, jpg, webp, bmp, gif, apng, webm, mp4, mov, mkv, avi, wav, mp3, ogg, flac, m4a, opus or q0v)",
                 path.display()
             );
             return;
@@ -9213,11 +9664,11 @@ impl EditorApp {
 
         self.media_import_job = Some(MediaImportJob {
             path: source_path,
+            progress,
             receiver,
+            started_at: Instant::now(),
         });
-        self.session.status = if extension.eq_ignore_ascii_case("mp4") {
-            format!("converting {} to q0v...", path.display())
-        } else if crate::audio::is_supported_audio_path(path) {
+        self.session.status = if crate::audio::is_supported_audio_path(path) {
             format!("decoding audio {}...", path.display())
         } else {
             format!("reading {}...", path.display())
@@ -9229,7 +9680,29 @@ impl EditorApp {
         let completed = match self.media_import_job.as_ref() {
             Some(job) => match job.receiver.try_recv() {
                 Ok(result) => Some(result),
-                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Empty) => {
+                    let snap = job.progress.snapshot();
+                    if snap.frames_done > 0 {
+                        let name = job
+                            .path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("media");
+                        let mb = snap.payload_bytes as f64 / (1024.0 * 1024.0);
+                        self.session.status = if snap.total_frames_hint > 0 {
+                            format!(
+                                "converting {name}: {}/{} frames ({mb:.1} MiB)",
+                                snap.frames_done, snap.total_frames_hint
+                            )
+                        } else {
+                            format!(
+                                "converting {name}: {} frames ({mb:.1} MiB)",
+                                snap.frames_done
+                            )
+                        };
+                    }
+                    None
+                }
                 Err(TryRecvError::Disconnected) => Some(Err(
                     "media import worker stopped before returning a result".to_string(),
                 )),
@@ -9246,14 +9719,15 @@ impl EditorApp {
         match result {
             Ok(bytes) => self.finish_media_import(&job.path, bytes),
             Err(error) => {
-                let is_mp4 = job
-                    .path
-                    .extension()
-                    .and_then(|extension| extension.to_str())
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case("mp4"));
+                if error == "import cancelled" {
+                    self.session.status = "media import cancelled".to_string();
+                    return;
+                }
+                let is_video = q0video::import::is_supported_video_path(&job.path)
+                    || q0video::import::is_animated_image_path(&job.path);
                 let is_audio = crate::audio::is_supported_audio_path(&job.path);
-                let prefix = if is_mp4 {
-                    "mp4 import failed"
+                let prefix = if is_video {
+                    "video import failed"
                 } else if is_audio {
                     "audio import failed"
                 } else {
@@ -9265,6 +9739,192 @@ impl EditorApp {
                     format!("{prefix}: {error}")
                 };
             }
+        }
+    }
+
+    fn render_media_import_dialogs(&mut self, ctx: &Context) {
+        // 1. Options dialog for large/long video files
+        let mut start_import: Option<(PathBuf, q0video::import::VideoImportOptions)> = None;
+        let mut close_options = false;
+        if let Some(dialog) = self.pending_video_import.as_mut() {
+            let stage_w = u32::from(self.state.project.meta.stage_width.max(64));
+            let stage_h = u32::from(self.state.project.meta.stage_height.max(64));
+            let mut open = true;
+            crate::dialog::Dialog::new("Import video to Q0V")
+                .open(&mut open)
+                .default_width(430.0)
+                .show(ctx, |ui| {
+                    let name = dialog
+                        .path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("video");
+                    ui.strong(name);
+                    let duration_label = dialog
+                        .info
+                        .duration_secs
+                        .map(|d| format!("{d:.1}s"))
+                        .unwrap_or_else(|| "unknown length".to_string());
+                    let alpha_label = if dialog.info.has_alpha {
+                        " • alpha channel"
+                    } else {
+                        ""
+                    };
+                    let audio_label = if dialog.info.has_audio {
+                        " • audio"
+                    } else {
+                        ""
+                    };
+                    ui.label(format!(
+                        "{}×{} • {} fps • {duration_label}{alpha_label}{audio_label}",
+                        dialog.info.width, dialog.info.height, dialog.info.fps
+                    ));
+                    ui.add_space(6.0);
+                    ui.label(
+                        "This video is very large even with Q0V H.264 compression (240 MiB limit per asset). Pick resolution, FPS, or trim range:",
+                    );
+                    ui.add_space(6.0);
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Resolution:");
+                        let presets: &[(&str, Option<u32>, Option<u32>)] = &[
+                            ("Original", None, None),
+                            ("Fit stage", Some(stage_w), Some(stage_h)),
+                            ("1280×720", Some(1280), Some(720)),
+                            ("960×540", Some(960), Some(540)),
+                            ("640×360", Some(640), Some(360)),
+                        ];
+                        for &(label, mw, mh) in presets {
+                            let selected = dialog.max_width == mw && dialog.max_height == mh;
+                            if ui.selectable_label(selected, label).clicked() {
+                                dialog.max_width = mw;
+                                dialog.max_height = mh;
+                            }
+                        }
+                    });
+
+                    ui.horizontal(|ui| {
+                        ui.label("FPS:");
+                        for &fps in &[dialog.info.fps, 24, 15, 12] {
+                            let fps = fps.min(dialog.info.fps).max(1);
+                            let selected = dialog.target_fps == fps;
+                            if ui.selectable_label(selected, format!("{fps}")).clicked() {
+                                dialog.target_fps = fps;
+                            }
+                        }
+                    });
+
+                    if let Some(total) = dialog.info.duration_secs.filter(|&d| d > 0.5) {
+                        let total = total as f32;
+                        ui.checkbox(&mut dialog.trim_enabled, "Trim time range (seconds)");
+                        if dialog.trim_enabled {
+                            ui.horizontal(|ui| {
+                                ui.label("Start");
+                                ui.add(
+                                    egui::DragValue::new(&mut dialog.start_secs)
+                                        .speed(0.25)
+                                        .clamp_range(0.0..=(total - 0.1).max(0.0))
+                                        .suffix(" s"),
+                                );
+                                ui.label("End");
+                                if dialog.end_secs <= dialog.start_secs + 0.1 {
+                                    dialog.end_secs = (dialog.start_secs + 1.0).min(total);
+                                }
+                                ui.add(
+                                    egui::DragValue::new(&mut dialog.end_secs)
+                                        .speed(0.25)
+                                        .clamp_range((dialog.start_secs + 0.1).min(total)..=total)
+                                        .suffix(" s"),
+                                );
+                            });
+                        }
+                    }
+
+                    let opts = dialog.options();
+                    let (out_w, out_h) = dialog.info.scaled_dimensions(&opts);
+                    let est_mb = dialog.info.estimated_q0v_bytes(&opts) as f64 / (1024.0 * 1024.0);
+                    ui.add_space(6.0);
+                    let summary = format!(
+                        "Output: {out_w}×{out_h} @ {} fps • est. ~{est_mb:.0} MiB (limit 240 MiB)",
+                        dialog.target_fps
+                    );
+                    if est_mb > 235.0 {
+                        ui.colored_label(egui::Color32::from_rgb(240, 160, 60), summary);
+                    } else {
+                        ui.label(summary);
+                    }
+
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Import").clicked() {
+                            start_import = Some((dialog.path.clone(), opts));
+                        }
+                        if ui.button("Cancel").clicked() {
+                            close_options = true;
+                        }
+                    });
+                });
+            if !open {
+                close_options = true;
+            }
+        }
+        if let Some((path, opts)) = start_import {
+            self.pending_video_import = None;
+            self.start_video_import_job(ctx, path, opts);
+        } else if close_options {
+            self.pending_video_import = None;
+            self.session.status = "media import cancelled".to_string();
+        }
+
+        // 2. Active background import progress window with instant Cancel button
+        let mut cancel_clicked = false;
+        if let Some(job) = self.media_import_job.as_ref() {
+            let snap = job.progress.snapshot();
+            let elapsed = job.started_at.elapsed().as_secs_f32();
+            let name = job
+                .path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("media");
+            egui::Window::new("Importing media")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -32.0))
+                .default_width(320.0)
+                .show(ctx, |ui| {
+                    ui.label(name);
+                    let mb = snap.payload_bytes as f64 / (1024.0 * 1024.0);
+                    if snap.total_frames_hint > 0 {
+                        let frac = (snap.frames_done as f32 / snap.total_frames_hint as f32)
+                            .clamp(0.0, 1.0);
+                        ui.add(
+                            egui::ProgressBar::new(frac)
+                                .text(format!(
+                                    "{} / {} frames ({:.0}%)",
+                                    snap.frames_done,
+                                    snap.total_frames_hint,
+                                    frac * 100.0
+                                ))
+                                .animate(true),
+                        );
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(format!("{} frames decoded...", snap.frames_done));
+                        });
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(format!("{mb:.1} / 240 MiB • {elapsed:.1}s"));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Cancel").clicked() {
+                                cancel_clicked = true;
+                            }
+                        });
+                    });
+                });
+        }
+        if cancel_clicked {
+            self.cancel_media_import();
         }
     }
 
@@ -9369,18 +10029,24 @@ impl EditorApp {
             | Selection::Mixed { objects, .. } => objects.clone(),
             _ => Vec::new(),
         };
+        let mut seen = std::collections::BTreeSet::new();
         let mut unique = Vec::with_capacity(raw.len());
         for item in raw {
-            if !unique.contains(&item) {
+            if seen.insert((item.q0rg_id, item.layer_id, item.placement_idx)) {
                 unique.push(item);
             }
         }
         unique
     }
 
-    fn placement_break_apart_fx_block_reason(
+    fn placement_break_apart_fx_block_reason_cached(
         &self,
         placement_ref: PlacementRef,
+        active_fx_by_layer: &mut std::collections::BTreeMap<
+            (u16, u16),
+            std::collections::HashMap<usize, q0s_format::v2::PlacementFx>,
+        >,
+        grouped_child_q0rgs: &mut std::collections::BTreeMap<u16, bool>,
     ) -> Option<&'static str> {
         let layer = self
             .state
@@ -9392,41 +10058,48 @@ impl EditorApp {
             .iter()
             .find(|layer| layer.layer_id == placement_ref.layer_id)?;
         let placement = layer.placements.get(placement_ref.placement_idx)?;
-        let active_fx =
-            q0s_format::raster::active_placement_states_at(layer, self.session.current_frame)
-                .into_iter()
-                .find(|active| active.index == placement_ref.placement_idx)
-                .map(|active| active.fx)
-                .unwrap_or(placement.fx);
+        let frame = self.session.current_frame;
+        let active_fx = active_fx_by_layer
+            .entry((placement_ref.q0rg_id, placement_ref.layer_id))
+            .or_insert_with(|| {
+                q0s_format::raster::active_placement_motion_at(layer, frame)
+                    .into_iter()
+                    .map(|active| (active.index, active.fx))
+                    .collect()
+            })
+            .get(&placement_ref.placement_idx)
+            .copied()
+            .unwrap_or(placement.fx);
         if !active_fx.is_identity() || active_fx.three.is_some() {
             return Some(
                 "Reset instance FX before Break Apart: group effects cannot be flattened losslessly.",
             );
         }
         if let Target::Q0rg(child_id) = placement.target {
-            let grouped_layers = self
-                .state
-                .project
-                .q0rgs
-                .iter()
-                .find(|q| q.q0rg_id == child_id)
-                .is_some_and(|child| {
-                    child.layers.iter().any(|layer| {
-                        self.state
-                            .project
-                            .layer_is_visible(child_id, layer.layer_id)
-                            && {
-                                let metadata =
-                                    self.state.project.layer_metadata(child_id, layer.layer_id);
-                                !metadata.fx.is_identity()
-                                    || !self
-                                        .state
-                                        .project
-                                        .layer_clipping_masks(child_id, layer.layer_id)
-                                        .is_empty()
-                            }
+            let grouped_layers = *grouped_child_q0rgs.entry(child_id).or_insert_with(|| {
+                self.state
+                    .project
+                    .q0rgs
+                    .iter()
+                    .find(|q| q.q0rg_id == child_id)
+                    .is_some_and(|child| {
+                        child.layers.iter().any(|layer| {
+                            self.state
+                                .project
+                                .layer_is_visible(child_id, layer.layer_id)
+                                && {
+                                    let metadata =
+                                        self.state.project.layer_metadata(child_id, layer.layer_id);
+                                    !metadata.fx.is_identity()
+                                        || !self
+                                            .state
+                                            .project
+                                            .layer_clipping_masks(child_id, layer.layer_id)
+                                            .is_empty()
+                                }
+                        })
                     })
-                });
+            });
             if grouped_layers {
                 return Some(
                     "Break Apart requires the symbol's layer masks and layer FX to stay grouped.",
@@ -9436,7 +10109,24 @@ impl EditorApp {
         None
     }
 
-    fn placement_is_breakable_target(&self, placement_ref: PlacementRef) -> bool {
+    fn placement_break_apart_fx_block_reason(
+        &self,
+        placement_ref: PlacementRef,
+    ) -> Option<&'static str> {
+        let mut active_fx_by_layer = std::collections::BTreeMap::new();
+        let mut grouped_child_q0rgs = std::collections::BTreeMap::new();
+        self.placement_break_apart_fx_block_reason_cached(
+            placement_ref,
+            &mut active_fx_by_layer,
+            &mut grouped_child_q0rgs,
+        )
+    }
+
+    fn placement_is_breakable_target_cached(
+        &self,
+        placement_ref: PlacementRef,
+        vector_assets: &mut std::collections::BTreeMap<u16, bool>,
+    ) -> bool {
         let target = self
             .state
             .project
@@ -9452,45 +10142,58 @@ impl EditorApp {
             .map(|placement| placement.target);
         match target {
             Some(Target::Q0rg(_)) => true,
-            Some(Target::Asset(asset_id)) => matches!(
-                self.state
-                    .project
-                    .assets
-                    .iter()
-                    .find(|asset| asset.id() == asset_id),
-                Some(Asset::Vector(_))
-            ),
+            Some(Target::Asset(asset_id)) => *vector_assets.entry(asset_id).or_insert_with(|| {
+                matches!(
+                    self.state
+                        .project
+                        .assets
+                        .iter()
+                        .find(|asset| asset.id() == asset_id),
+                    Some(Asset::Vector(_))
+                )
+            }),
             None => false,
         }
     }
 
-    pub(crate) fn break_apart_fx_block_reason(&self) -> Option<&'static str> {
+    fn placement_is_breakable_target(&self, placement_ref: PlacementRef) -> bool {
+        let mut vector_assets = std::collections::BTreeMap::new();
+        self.placement_is_breakable_target_cached(placement_ref, &mut vector_assets)
+    }
+
+    /// Evaluates both whether Break Apart is enabled and any FX block reason in a
+    /// single pass, resolving each touched layer's active placement FX at most once.
+    pub(crate) fn break_apart_selection_state(&self) -> (bool, Option<&'static str>) {
         let selected = self.selected_break_apart_placements();
         if selected.is_empty() {
-            return None;
+            return (false, None);
         }
+        let mut active_fx_by_layer = std::collections::BTreeMap::new();
+        let mut grouped_child_q0rgs = std::collections::BTreeMap::new();
+        let mut vector_assets = std::collections::BTreeMap::new();
         let mut first_reason = None;
         for placement_ref in selected {
-            if let Some(reason) = self.placement_break_apart_fx_block_reason(placement_ref) {
+            if let Some(reason) = self.placement_break_apart_fx_block_reason_cached(
+                placement_ref,
+                &mut active_fx_by_layer,
+                &mut grouped_child_q0rgs,
+            ) {
                 if first_reason.is_none() {
                     first_reason = Some(reason);
                 }
-            } else if self.placement_is_breakable_target(placement_ref) {
-                return None;
+            } else if self.placement_is_breakable_target_cached(placement_ref, &mut vector_assets) {
+                return (true, None);
             }
         }
-        first_reason
+        (false, first_reason)
+    }
+
+    pub(crate) fn break_apart_fx_block_reason(&self) -> Option<&'static str> {
+        self.break_apart_selection_state().1
     }
 
     pub fn can_break_apart_selection(&self) -> bool {
-        self.selected_break_apart_placements()
-            .into_iter()
-            .any(|placement_ref| {
-                self.placement_is_breakable_target(placement_ref)
-                    && self
-                        .placement_break_apart_fx_block_reason(placement_ref)
-                        .is_none()
-            })
+        self.break_apart_selection_state().0
     }
 
     fn break_apart_selection(&mut self) {
@@ -12956,6 +13659,14 @@ impl EditorApp {
     }
 
     pub(crate) fn refresh_audio_playback(&mut self) -> Result<(), String> {
+        self.sync_audio_playback_with(self.session.playing, true)
+    }
+
+    fn sync_audio_playback_with(
+        &mut self,
+        playing: bool,
+        wrap_timeline: bool,
+    ) -> Result<(), String> {
         let has_audio = crate::audio::has_audible_timeline_audio(
             &self.state.project,
             self.session.current_q0rg_id,
@@ -12972,15 +13683,17 @@ impl EditorApp {
         self.audio_playback
             .as_mut()
             .expect("editor audio initialized")
-            .sync(
+            .sync_with_wrap(
                 &self.state.project,
                 self.session.current_q0rg_id,
                 self.session.current_frame,
-                self.session.playing,
+                playing,
+                wrap_timeline,
             )
     }
 
     pub(crate) fn stop_audio_playback(&mut self) {
+        self.session.record_held_audio_active = false;
         if let Some(audio) = self.audio_playback.as_mut() {
             audio.stop();
         }
@@ -13048,7 +13761,36 @@ impl EditorApp {
             &self.session.tool_state,
             q0rg_id,
         );
-        let before = self.state.project.clone();
+        // Only clone the full project when recording an undo step (first frame
+        // of a hold or manual F6). Subsequent frames during live `record_held`
+        // clone only the 1–2 touched layers so recording stays smooth at full
+        // frame rate even on large projects with audio/video assets.
+        let before_project = undo_step.then(|| self.state.project.clone());
+        let old_assets_len = self.state.project.assets.len();
+        let old_frame_count = self
+            .state
+            .project
+            .q0rgs
+            .iter()
+            .find(|q0rg| q0rg.q0rg_id == q0rg_id)
+            .map(|q0rg| q0rg.frame_count);
+        let before_layers: std::collections::BTreeMap<u16, Layer> = if before_project.is_none() {
+            self.state
+                .project
+                .q0rgs
+                .iter()
+                .find(|q0rg| q0rg.q0rg_id == q0rg_id)
+                .map(|q0rg| {
+                    q0rg.layers
+                        .iter()
+                        .filter(|layer| layers.contains(&layer.layer_id))
+                        .map(|layer| (layer.layer_id, layer.clone()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            std::collections::BTreeMap::new()
+        };
         // Keying past the end carries every layer that ended there on to the
         // new frame, as F6 does, so the rest of the scene does not drop out
         // behind the held objects.
@@ -13067,26 +13809,43 @@ impl EditorApp {
             &cells,
         ) {
             Some(created) if created > 0 => {
-                if undo_step {
-                    self.history.snapshot_with_session(&before, &self.session);
+                if let Some(before) = before_project.as_ref() {
+                    self.history.snapshot_with_session(before, &self.session);
                 }
-                self.state.mark_dirty();
-                self.textures.invalidate_assets(
-                    self.state.project.assets[before.assets.len()..]
-                        .iter()
-                        .map(Asset::id),
-                );
+                let added_assets = self.state.project.assets.len() != old_assets_len;
+                if added_assets || !raw.is_empty() {
+                    self.state.mark_dirty();
+                } else {
+                    self.state.mark_render_dirty();
+                }
+                if added_assets {
+                    self.textures.invalidate_assets(
+                        self.state.project.assets[old_assets_len..]
+                            .iter()
+                            .map(Asset::id),
+                    );
+                }
                 let frames = cells.into_iter().collect();
-                remap_selection_after_keyframes(
-                    &before,
+                let before_q0rg = before_project
+                    .as_ref()
+                    .and_then(|before| before.q0rgs.iter().find(|q0rg| q0rg.q0rg_id == q0rg_id));
+                let lookup_before = |layer_id: u16| -> Option<&Layer> {
+                    if let Some(q0rg) = before_q0rg {
+                        q0rg.layers.iter().find(|layer| layer.layer_id == layer_id)
+                    } else {
+                        before_layers.get(&layer_id)
+                    }
+                };
+                remap_selection_after_keyframes_with(
+                    lookup_before,
                     &self.state.project,
                     &mut self.session.selection,
                     &mut self.session.transform_pivot,
                     q0rg_id,
                     &frames,
                 );
-                remap_tool_state_after_keyframes(
-                    &before,
+                remap_tool_state_after_keyframes_with(
+                    lookup_before,
                     &self.state.project,
                     &mut self.session.tool_state,
                     q0rg_id,
@@ -13106,28 +13865,72 @@ impl EditorApp {
                 self.session.status = format!("keyed frame {}", u32::from(target) + 1);
             }
             _ => {
-                self.state.project = before;
+                if let Some(before) = before_project {
+                    self.state.project = before;
+                } else {
+                    self.state.project.assets.truncate(old_assets_len);
+                    if let Some(q0rg) = self
+                        .state
+                        .project
+                        .q0rgs
+                        .iter_mut()
+                        .find(|q0rg| q0rg.q0rg_id == q0rg_id)
+                    {
+                        if let Some(count) = old_frame_count {
+                            q0rg.frame_count = count;
+                        }
+                        for (layer_id, saved) in before_layers {
+                            if let Some(layer) =
+                                q0rg.layers.iter_mut().find(|l| l.layer_id == layer_id)
+                            {
+                                *layer = saved;
+                            }
+                        }
+                    }
+                }
                 self.session.status = "could not key the held objects here".to_string();
             }
         }
     }
 
     /// While recording is on, objects held mid-drag get a keyframe at every
-    /// frame tick of the project's frame rate. A whole hold undoes as one step.
+    /// frame tick of the project's frame rate, with live timeline audio preview
+    /// synced to the recording run. A whole hold undoes as one step.
     fn record_held_objects(&mut self, ctx: &Context) {
+        let frame_edit_held = crate::frame_edit::is_transforming(self);
         if !self.session.record_held
-            || held_object_layers(&self.session.tool_state, self.session.current_q0rg_id).is_empty()
+            || (!frame_edit_held
+                && held_object_layers(&self.session.tool_state, self.session.current_q0rg_id)
+                    .is_empty())
         {
+            if self.session.record_held_audio_active {
+                self.session.record_held_audio_active = false;
+                if !self.session.playing {
+                    self.stop_audio_playback();
+                }
+            }
             self.session.last_held_key = None;
             self.session.held_run_keyed = false;
             return;
+        }
+        if !self.session.record_held_audio_active {
+            self.session.record_held_audio_active = true;
+            if let Err(error) = self.sync_audio_playback_with(true, false) {
+                self.session.status = format!("record audio warning: {error}");
+            }
+        } else if let Some(audio) = self.audio_playback.as_mut() {
+            audio.pump(&self.state.project, self.session.current_q0rg_id);
         }
         let now = ctx.input(|input| input.time);
         let interval = 1.0 / f64::from(self.state.project.meta.fps.max(1));
         match self.session.last_held_key {
             None => self.session.last_held_key = Some(now),
             Some(last) if now - last >= interval => {
-                self.key_held_objects(!self.session.held_run_keyed);
+                if frame_edit_held {
+                    crate::frame_edit::key_held_gesture(self, !self.session.held_run_keyed);
+                } else {
+                    self.key_held_objects(!self.session.held_run_keyed);
+                }
                 self.session.held_run_keyed = true;
                 // Keep the cadence when a frame runs late, without bursting
                 // to catch up after a long stall.
@@ -13310,6 +14113,9 @@ impl EditorApp {
             .unwrap_or(false);
         if has_exact_key && (inserted > 0 || target_exists) {
             self.session.current_frame = target;
+        }
+        if inserted > 0 {
+            crate::lights::retarget_drag_after_keyframe(self);
         }
     }
 
@@ -14171,7 +14977,7 @@ impl EditorApp {
             self.queue(Action::ImportMediaFromPath(path.clone()));
         } else {
             self.session.status = format!(
-                "unsupported dropped file: {} (expected .q1s, .fla, .xfl, .q0l, .q0lang, png, jpg, webp, wav, mp3, ogg, flac, mp4 or q0v)",
+                "unsupported dropped file: {} (expected .q1s, .fla, .xfl, .q0l, .q0lang, png, jpg, webp, bmp, gif, apng, webm, mp4, mov, mkv, avi, wav, mp3, ogg, flac, m4a, opus or q0v)",
                 path.display()
             );
         }
@@ -14553,6 +15359,86 @@ impl EditorApp {
         self.session.status = format!("showing {name}");
     }
 
+    fn collect_replaceable_symbol_targets(&self) -> Option<(u16, Vec<ReplaceQ0rgTarget>)> {
+        if !self.project_active || self.show_home || self.active_document_is_q0lang() {
+            return None;
+        }
+        let parent_q0rg_id = self.session.current_q0rg_id;
+        let q0rg = self
+            .state
+            .project
+            .q0rgs
+            .iter()
+            .find(|q| q.q0rg_id == parent_q0rg_id)?;
+        let raw_entries: Vec<(u16, usize, u16)> = if self.session.onion.edit_frames {
+            self.session
+                .frame_edit_selection
+                .iter()
+                .filter(|r| r.reference.q0rg_id == parent_q0rg_id)
+                .map(|r| (r.reference.layer_id, r.reference.placement_idx, r.frame))
+                .collect()
+        } else {
+            let frame = self.session.current_frame;
+            crate::selection_edit::selected_object_refs(
+                &self.state.project,
+                &self.session.selection,
+            )
+            .into_iter()
+            .filter(|r| r.q0rg_id == parent_q0rg_id)
+            .map(|r| (r.layer_id, r.placement_idx, frame))
+            .collect()
+        };
+        let mut targets = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut active_keyframes = std::collections::BTreeMap::<(u16, u16), Option<u16>>::new();
+        for (layer_id, placement_idx, frame) in raw_entries {
+            if !seen.insert((layer_id, placement_idx, frame)) {
+                continue;
+            }
+            if self.state.project.layer_is_locked(parent_q0rg_id, layer_id) {
+                continue;
+            }
+            let Some(layer) = q0rg.layers.iter().find(|l| l.layer_id == layer_id) else {
+                continue;
+            };
+            let Some(placement) = layer.placements.get(placement_idx) else {
+                continue;
+            };
+            let Target::Q0rg(source_q0rg_id) = placement.target else {
+                continue;
+            };
+            if crate::graphics::is_group_id(&self.state.project, source_q0rg_id) {
+                continue;
+            }
+            let active_keyframe = *active_keyframes
+                .entry((layer_id, frame))
+                .or_insert_with(|| crate::render::layer_active_keyframe_at(layer, frame));
+            if active_keyframe == Some(placement.frame) {
+                targets.push(ReplaceQ0rgTarget {
+                    layer_id,
+                    placement_idx,
+                    instance_id: placement.instance_id,
+                    source_q0rg_id,
+                    frame,
+                });
+            }
+        }
+        (!targets.is_empty()).then_some((parent_q0rg_id, targets))
+    }
+
+    pub(crate) fn replaceable_symbol_count_in_selection(&self) -> usize {
+        self.collect_replaceable_symbol_targets()
+            .map_or(0, |(_, targets)| targets.len())
+    }
+
+    pub(crate) fn open_replace_q0rg_dialog_for_selection(&mut self) {
+        let Some((parent_q0rg_id, targets)) = self.collect_replaceable_symbol_targets() else {
+            self.session.status = "select one or more unlocked symbols to replace".to_string();
+            return;
+        };
+        self.open_replace_q0rg_dialog_with_targets(parent_q0rg_id, targets);
+    }
+
     pub(crate) fn open_replace_q0rg_dialog(
         &mut self,
         parent_q0rg_id: u16,
@@ -14567,7 +15453,14 @@ impl EditorApp {
             return;
         }
 
-        let frame = self.session.current_frame;
+        let frame = crate::frame_edit::frame_for(
+            self,
+            crate::state::PlacementRef {
+                q0rg_id: parent_q0rg_id,
+                layer_id,
+                placement_idx,
+            },
+        );
         let selected = self
             .state
             .project
@@ -14590,21 +15483,56 @@ impl EditorApp {
             self.session.status = "selected symbol is no longer on this frame".to_string();
             return;
         };
-        let source_q0rg_name = self
-            .state
-            .project
-            .q0rgs
+        self.open_replace_q0rg_dialog_with_targets(
+            parent_q0rg_id,
+            vec![ReplaceQ0rgTarget {
+                layer_id,
+                placement_idx,
+                instance_id,
+                source_q0rg_id,
+                frame,
+            }],
+        );
+    }
+
+    fn open_replace_q0rg_dialog_with_targets(
+        &mut self,
+        parent_q0rg_id: u16,
+        targets: Vec<ReplaceQ0rgTarget>,
+    ) {
+        let Some(first) = targets.first().copied() else {
+            return;
+        };
+        let shared_source = targets
             .iter()
-            .find(|q0rg| q0rg.q0rg_id == source_q0rg_id)
-            .map(|q0rg| q0rg.name.clone())
-            .unwrap_or_else(|| format!("q0rg {source_q0rg_id}"));
-        let source_folder = self
-            .state
-            .project
-            .runtime
-            .library_item_folders
-            .get(&q0s_format::v2::LibraryItemReference::Q0rg(source_q0rg_id))
-            .cloned();
+            .all(|t| t.source_q0rg_id == first.source_q0rg_id)
+            .then_some(first.source_q0rg_id);
+        let source_q0rg_name = match shared_source {
+            Some(id) => {
+                let name = self
+                    .state
+                    .project
+                    .q0rgs
+                    .iter()
+                    .find(|q0rg| q0rg.q0rg_id == id)
+                    .map(|q0rg| crate::graphics::display_q0rg_name(q0rg).to_string())
+                    .unwrap_or_else(|| format!("q0rg {id}"));
+                if targets.len() > 1 {
+                    format!("{name} ({} instances)", targets.len())
+                } else {
+                    name
+                }
+            }
+            None => format!("{} symbols (mixed)", targets.len()),
+        };
+        let source_folder = shared_source.and_then(|id| {
+            self.state
+                .project
+                .runtime
+                .library_item_folders
+                .get(&q0s_format::v2::LibraryItemReference::Q0rg(id))
+                .cloned()
+        });
 
         let candidates = replacement_candidates(
             &self.state.project,
@@ -14615,20 +15543,27 @@ impl EditorApp {
         self.pending_q0rg_replacement = Some(ReplaceQ0rgDialog {
             tab_id: self.active_project_tab_id(),
             parent_q0rg_id,
-            layer_id,
-            placement_idx,
-            instance_id,
-            source_q0rg_id,
+            targets,
+            source_q0rg_id: shared_source,
             source_q0rg_name,
             source_folder,
-            frame,
+            frame: first.frame,
             search: String::new(),
-            scroll_to_source: true,
+            scroll_to_source: shared_source.is_some(),
             candidate_revision: self.state.library_revision(),
             candidates,
             filtered_search: String::new(),
             groups,
         });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_pending_q0rg_replacement(&mut self, replacement_id: u16) -> bool {
+        let Some(dialog) = self.pending_q0rg_replacement.clone() else {
+            return false;
+        };
+        self.replace_q0rg_instance(&dialog, replacement_id);
+        true
     }
 
     fn replace_q0rg_instance(&mut self, dialog: &ReplaceQ0rgDialog, replacement_id: u16) {
@@ -14639,16 +15574,7 @@ impl EditorApp {
         {
             return;
         }
-        if self
-            .state
-            .project
-            .layer_is_locked(dialog.parent_q0rg_id, dialog.layer_id)
-        {
-            self.pending_q0rg_replacement = None;
-            self.session.status = "layer is locked".to_string();
-            return;
-        }
-        if replacement_id == dialog.source_q0rg_id
+        if dialog.source_q0rg_id == Some(replacement_id)
             || !self
                 .state
                 .project
@@ -14658,57 +15584,10 @@ impl EditorApp {
             || self.would_create_q0rg_cycle(dialog.parent_q0rg_id, replacement_id)
         {
             self.pending_q0rg_replacement = None;
-            self.session.status = "that symbol cannot replace this instance".to_string();
+            self.session.status = "that symbol cannot replace this selection".to_string();
             return;
         }
 
-        let resolved = self
-            .state
-            .project
-            .q0rgs
-            .iter()
-            .find(|q0rg| q0rg.q0rg_id == dialog.parent_q0rg_id)
-            .and_then(|q0rg| {
-                q0rg.layers
-                    .iter()
-                    .find(|layer| layer.layer_id == dialog.layer_id)
-            })
-            .and_then(|layer| {
-                let active = q0s_format::raster::active_placement_states_at(layer, dialog.frame);
-                let matches_source = |index: usize| {
-                    layer.placements.get(index).is_some_and(|placement| {
-                        placement.target == Target::Q0rg(dialog.source_q0rg_id)
-                            && (dialog.instance_id == 0
-                                || placement.instance_id == dialog.instance_id)
-                    }) && active.iter().any(|state| state.index == index)
-                };
-                let placement_idx = if matches_source(dialog.placement_idx) {
-                    Some(dialog.placement_idx)
-                } else {
-                    let matches = active
-                        .iter()
-                        .filter(|state| matches_source(state.index))
-                        .map(|state| state.index)
-                        .collect::<Vec<_>>();
-                    if matches.len() == 1 {
-                        Some(matches[0])
-                    } else {
-                        None
-                    }
-                }?;
-                let state = active
-                    .iter()
-                    .find(|state| state.index == placement_idx)
-                    .copied()?;
-                Some((placement_idx, state))
-            });
-        let Some((placement_idx, active)) = resolved else {
-            self.pending_q0rg_replacement = None;
-            self.session.status = "selected symbol changed before replacement".to_string();
-            return;
-        };
-
-        let mut fx = active.fx;
         let replacement_max_frame = self
             .state
             .project
@@ -14717,107 +15596,208 @@ impl EditorApp {
             .find(|q0rg| q0rg.q0rg_id == replacement_id)
             .map(|q0rg| q0rg.frame_count.max(1) - 1)
             .unwrap_or(0);
-        if !fx.q0rg_playback.placement_relative {
-            fx.q0rg_playback.first_frame = fx.q0rg_playback.first_frame.min(replacement_max_frame);
-            fx.q0rg_playback.last_frame = fx.q0rg_playback.last_frame.map(|last| {
-                last.min(replacement_max_frame)
-                    .max(fx.q0rg_playback.first_frame)
-            });
-        }
-        fx.q0rg_playback.single_frame = fx.q0rg_playback.single_frame.min(replacement_max_frame);
 
-        // Swap the library definition while preserving the instance transform
-        // and registration origin. Pose-dependent bounds must never rescale or
-        // recenter it: an open hand and a fist naturally have different bounds.
-        let transform = active.transform;
-        let old_center = crate::tools::placement_local_center(
-            &self.state.project,
-            dialog.parent_q0rg_id,
-            dialog.layer_id,
-            placement_idx,
-            dialog.frame,
-        );
-        self.history
-            .snapshot_with_session(&self.state.project, &self.session);
-        let Some(new_idx) = crate::tools::materialize_placement_keyframe_for_edit(
-            &mut self.state.project,
-            dialog.parent_q0rg_id,
-            dialog.layer_id,
-            placement_idx,
-            dialog.frame,
-        ) else {
+        // Group targets by (layer_id, frame) so materializing a keyframe once
+        // remaps every target on that same (layer, frame) cleanly.
+        let mut by_cell: std::collections::BTreeMap<(u16, u16), Vec<ReplaceQ0rgTarget>> =
+            std::collections::BTreeMap::new();
+        for &target in &dialog.targets {
+            if self
+                .state
+                .project
+                .layer_is_locked(dialog.parent_q0rg_id, target.layer_id)
+                || target.source_q0rg_id == replacement_id
+            {
+                continue;
+            }
+            by_cell
+                .entry((target.layer_id, target.frame))
+                .or_default()
+                .push(target);
+        }
+        if by_cell.is_empty() {
             self.pending_q0rg_replacement = None;
-            self.session.status = "could not create a keyframe for this replacement".to_string();
+            self.session.status = "nothing to replace".to_string();
             return;
-        };
-        let Some(placement) = self
-            .state
-            .project
-            .q0rgs
-            .iter_mut()
-            .find(|q0rg| q0rg.q0rg_id == dialog.parent_q0rg_id)
-            .and_then(|q0rg| {
-                q0rg.layers
-                    .iter_mut()
-                    .find(|layer| layer.layer_id == dialog.layer_id)
-            })
-            .and_then(|layer| layer.placements.get_mut(new_idx))
-        else {
-            self.pending_q0rg_replacement = None;
-            self.session.status = "could not apply the symbol replacement".to_string();
-            return;
-        };
-        placement.target = Target::Q0rg(replacement_id);
-        placement.transform = transform;
-        placement.fx = fx;
-        // Each symbol is drawn around its own origin, so keeping the old
-        // origin dropped the new one off to the side. Its middle goes where
-        // the old one's was instead, and a moved anchor keeps its place
-        // relative to that middle. (Variants, which share an origin, swap
-        // through `swap_variant` and keep it.)
-        let new_center = crate::tools::placement_local_center(
-            &self.state.project,
-            dialog.parent_q0rg_id,
-            dialog.layer_id,
-            new_idx,
-            dialog.frame,
-        );
-        if let (Some(old), Some(new)) = (old_center, new_center) {
-            let affine = q0s_format::transform::Affine::from_transform(transform);
-            let (was, now) = (affine.apply(old), affine.apply(new));
-            if let Some(placement) = self
+        }
+
+        let before = self.state.project.clone();
+        let mut replaced_count = 0_usize;
+        let mut new_single_selection: Option<(u16, usize)> = None;
+        let mut remapped_frame_refs: Vec<(
+            crate::frame_edit::FrameRef,
+            crate::frame_edit::FrameRef,
+        )> = Vec::new();
+
+        for ((layer_id, frame), cell_targets) in by_cell {
+            // Resolve each target on this (layer, frame) before materializing.
+            let mut resolved_targets = Vec::new();
+            let Some(layer) = self
                 .state
                 .project
                 .q0rgs
-                .iter_mut()
+                .iter()
                 .find(|q0rg| q0rg.q0rg_id == dialog.parent_q0rg_id)
-                .and_then(|q0rg| {
-                    q0rg.layers
-                        .iter_mut()
-                        .find(|layer| layer.layer_id == dialog.layer_id)
-                })
-                .and_then(|layer| layer.placements.get_mut(new_idx))
-            {
-                placement.transform.tx += was.x - now.x;
-                placement.transform.ty += was.y - now.y;
-                if let Some(pivot) = placement.pivot.as_mut() {
-                    pivot.x += new.x - old.x;
-                    pivot.y += new.y - old.y;
+                .and_then(|q0rg| q0rg.layers.iter().find(|l| l.layer_id == layer_id))
+            else {
+                continue;
+            };
+            let active = q0s_format::raster::active_placement_states_at(layer, frame);
+            for target in cell_targets {
+                let matches_source = |index: usize| {
+                    layer.placements.get(index).is_some_and(|placement| {
+                        placement.target == Target::Q0rg(target.source_q0rg_id)
+                            && (target.instance_id == 0
+                                || placement.instance_id == target.instance_id)
+                    }) && active.iter().any(|state| state.index == index)
+                };
+                let placement_idx = if matches_source(target.placement_idx) {
+                    Some(target.placement_idx)
+                } else {
+                    let matches: Vec<usize> = active
+                        .iter()
+                        .filter(|state| matches_source(state.index))
+                        .map(|state| state.index)
+                        .collect();
+                    (matches.len() == 1).then(|| matches[0])
+                };
+                let Some(placement_idx) = placement_idx else {
+                    continue;
+                };
+                let Some(state) = active
+                    .iter()
+                    .find(|state| state.index == placement_idx)
+                    .copied()
+                else {
+                    continue;
+                };
+                let old_center = crate::tools::placement_local_center(
+                    &self.state.project,
+                    dialog.parent_q0rg_id,
+                    layer_id,
+                    placement_idx,
+                    frame,
+                );
+                resolved_targets.push((target.placement_idx, placement_idx, state, old_center));
+            }
+            if resolved_targets.is_empty() {
+                continue;
+            }
+            let Some(index_map) = crate::tools::materialize_layer_keyframe_for_edit(
+                &mut self.state.project,
+                dialog.parent_q0rg_id,
+                layer_id,
+                frame,
+            ) else {
+                continue;
+            };
+            for (orig_idx, active_idx, active_state, old_center) in resolved_targets {
+                let Some(&new_idx) = index_map.get(&active_idx) else {
+                    continue;
+                };
+                let mut fx = active_state.fx;
+                if !fx.q0rg_playback.placement_relative {
+                    fx.q0rg_playback.first_frame =
+                        fx.q0rg_playback.first_frame.min(replacement_max_frame);
+                    fx.q0rg_playback.last_frame = fx.q0rg_playback.last_frame.map(|last| {
+                        last.min(replacement_max_frame)
+                            .max(fx.q0rg_playback.first_frame)
+                    });
                 }
+                fx.q0rg_playback.single_frame =
+                    fx.q0rg_playback.single_frame.min(replacement_max_frame);
+                let transform = active_state.transform;
+                let Some(placement) = self
+                    .state
+                    .project
+                    .q0rgs
+                    .iter_mut()
+                    .find(|q0rg| q0rg.q0rg_id == dialog.parent_q0rg_id)
+                    .and_then(|q0rg| q0rg.layers.iter_mut().find(|l| l.layer_id == layer_id))
+                    .and_then(|layer| layer.placements.get_mut(new_idx))
+                else {
+                    continue;
+                };
+                placement.target = Target::Q0rg(replacement_id);
+                placement.transform = transform;
+                placement.fx = fx;
+
+                let new_center = crate::tools::placement_local_center(
+                    &self.state.project,
+                    dialog.parent_q0rg_id,
+                    layer_id,
+                    new_idx,
+                    frame,
+                );
+                if let (Some(old), Some(new)) = (old_center, new_center) {
+                    let affine = q0s_format::transform::Affine::from_transform(transform);
+                    let (was, now) = (affine.apply(old), affine.apply(new));
+                    if let Some(placement) = self
+                        .state
+                        .project
+                        .q0rgs
+                        .iter_mut()
+                        .find(|q0rg| q0rg.q0rg_id == dialog.parent_q0rg_id)
+                        .and_then(|q0rg| q0rg.layers.iter_mut().find(|l| l.layer_id == layer_id))
+                        .and_then(|layer| layer.placements.get_mut(new_idx))
+                    {
+                        placement.transform.tx += was.x - now.x;
+                        placement.transform.ty += was.y - now.y;
+                        if let Some(pivot) = placement.pivot.as_mut() {
+                            pivot.x += new.x - old.x;
+                            pivot.y += new.y - old.y;
+                        }
+                    }
+                }
+                replaced_count += 1;
+                new_single_selection = Some((layer_id, new_idx));
+                remapped_frame_refs.push((
+                    crate::frame_edit::FrameRef {
+                        reference: crate::state::PlacementRef {
+                            q0rg_id: dialog.parent_q0rg_id,
+                            layer_id,
+                            placement_idx: orig_idx,
+                        },
+                        frame,
+                    },
+                    crate::frame_edit::FrameRef {
+                        reference: crate::state::PlacementRef {
+                            q0rg_id: dialog.parent_q0rg_id,
+                            layer_id,
+                            placement_idx: new_idx,
+                        },
+                        frame,
+                    },
+                ));
             }
         }
 
+        if replaced_count == 0 {
+            self.state.project = before;
+            self.pending_q0rg_replacement = None;
+            self.session.status = "selected symbol changed before replacement".to_string();
+            return;
+        }
+
+        self.history.snapshot_with_session(&before, &self.session);
         self.state.mark_dirty();
-        // Only the placement target changed. Revision-scoped frame/bounds/FX
-        // caches refresh on the next paint; immutable asset meshes and media
-        // textures remain valid and must not be rebuilt for the whole scene.
-        self.session.selection = Selection::Placement {
-            q0rg_id: dialog.parent_q0rg_id,
-            layer_id: dialog.layer_id,
-            placement_idx: new_idx,
-        };
-        // An anchor parked on the stage would stay behind; the placement's
-        // own (moved above) or the new symbol's middle is the one to show.
+        if self.session.onion.edit_frames {
+            for item in &mut self.session.frame_edit_selection {
+                if let Some((_, mapped)) = remapped_frame_refs.iter().find(|(orig, _)| orig == item)
+                {
+                    *item = *mapped;
+                }
+            }
+            crate::frame_edit::refresh_session(&mut self.session, &self.state.project);
+        } else if dialog.targets.len() == 1 {
+            if let Some((layer_id, new_idx)) = new_single_selection {
+                self.session.selection = Selection::Placement {
+                    q0rg_id: dialog.parent_q0rg_id,
+                    layer_id,
+                    placement_idx: new_idx,
+                };
+            }
+        }
         self.session.transform_pivot = None;
         let replacement_name = self
             .state
@@ -14825,12 +15805,16 @@ impl EditorApp {
             .q0rgs
             .iter()
             .find(|q0rg| q0rg.q0rg_id == replacement_id)
-            .map(|q0rg| q0rg.name.as_str())
+            .map(crate::graphics::display_q0rg_name)
             .unwrap_or("q0rg");
-        self.session.status = format!(
-            "replaced with {replacement_name} on frame {}",
-            dialog.frame + 1
-        );
+        self.session.status = if replaced_count == 1 {
+            format!(
+                "replaced with {replacement_name} on frame {}",
+                dialog.frame + 1
+            )
+        } else {
+            format!("replaced {replaced_count} symbols with {replacement_name}")
+        };
         self.pending_q0rg_replacement = None;
     }
 
@@ -14852,15 +15836,17 @@ impl EditorApp {
         if self.active_project_tab_id() != dialog.tab_id {
             return;
         }
-        if !self
-            .state
-            .project
-            .q0rgs
-            .iter()
-            .any(|q0rg| q0rg.q0rg_id == dialog.source_q0rg_id)
-        {
-            self.pending_q0rg_replacement = None;
-            return;
+        if let Some(source_id) = dialog.source_q0rg_id {
+            if !self
+                .state
+                .project
+                .q0rgs
+                .iter()
+                .any(|q0rg| q0rg.q0rg_id == source_id)
+            {
+                self.pending_q0rg_replacement = None;
+                return;
+            }
         }
 
         let candidates = &dialog.candidates;
@@ -14877,6 +15863,22 @@ impl EditorApp {
         let mut cancel_requested = false;
         let mut picked = None;
         let mut source_located = false;
+        let frame_count = dialog
+            .targets
+            .iter()
+            .map(|t| t.frame)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
+        let subtitle = if dialog.targets.len() == 1 {
+            format!("replacing on frame {}", dialog.frame + 1)
+        } else {
+            format!(
+                "replacing {} instances across {} frame{}",
+                dialog.targets.len(),
+                frame_count,
+                if frame_count == 1 { "" } else { "s" }
+            )
+        };
         crate::dialog::Dialog::new("Replace q0rg")
             .open(&mut open)
             .default_size([560.0, 540.0])
@@ -14888,10 +15890,7 @@ impl EditorApp {
             .show(ctx, |ui| {
                 ui.label(format!("replacing: {}", dialog.source_q0rg_name));
                 crate::ui::search_field(ui, &mut search, "Search symbols...");
-                ui.label(
-                    egui::RichText::new(format!("replacing on frame {}", dialog.frame + 1))
-                        .small(),
-                );
+                ui.label(egui::RichText::new(&subtitle).small());
                 ui.separator();
 
                 let needle = search.trim().to_lowercase();
@@ -14926,11 +15925,13 @@ impl EditorApp {
                                     )
                                     .show(ui, |ui| {
                                         let source_index = dialog.scroll_to_source.then(|| {
-                                            items.iter().position(|index| candidates[*index].id == dialog.source_q0rg_id)
+                                            dialog.source_q0rg_id.and_then(|src| {
+                                                items.iter().position(|index| candidates[*index].id == src)
+                                            })
                                         }).flatten();
                                         let source_rect = crate::ui::preview_card_grid(ui, items.len(), source_index, |ui, index, rect| {
                                             let candidate = &candidates[items[index]];
-                                            let selected = candidate.id == dialog.source_q0rg_id;
+                                            let selected = dialog.source_q0rg_id == Some(candidate.id);
                                             let (response, preview_rect) = crate::ui::preview_card_at(ui, &candidate.name, selected, rect);
                                             crate::panels::library::draw_cached_q0rg_frame_preview(
                                                 &ui.painter_at(preview_rect), project, candidate.id, 0, preview_rect,
@@ -15299,6 +16300,7 @@ impl EditorApp {
                     );
                 }
                 RuntimeAction::ShellCommand { .. }
+                | RuntimeAction::ScenePose { .. }
                 | RuntimeAction::SceneSwitch { .. }
                 | RuntimeAction::RigSetPosition { .. }
                 | RuntimeAction::RigSetValue { .. }
@@ -15529,13 +16531,27 @@ impl EditorApp {
             self.settings.theme.apply(ctx);
             self.theme_applied = true;
         }
-        // Install the user's chosen q0lang font once a real ctx exists.
-        // `set_fonts` is expensive (rebuilds the atlas), so do it once on
-        // start and afterwards only when the user picks a different font
-        // in the script editor toolbar (handled inline there).
-        if !self.q0lang_font_installed {
-            let _ = crate::q0lang::fonts::install(ctx, &self.settings.q0lang_font_name);
+        // Install the user's chosen UI & q0lang fonts once a real ctx exists,
+        // and whenever the theme's `ui_font` changes (Settings or loading a
+        // .q7s file). If a custom system font isn't resolved yet because the
+        // background font catalogue is still indexing on startup, retry once
+        // the catalogue becomes ready.
+        let desired_ui_font = self.settings.theme.ui_font.clone();
+        let fonts_changed =
+            !self.q0lang_font_installed || self.applied_ui_font.as_ref() != Some(&desired_ui_font);
+        if fonts_changed {
+            let (ui_ok, _) = crate::q0lang::fonts::install_with_ui(
+                ctx,
+                desired_ui_font.as_deref(),
+                &self.settings.q0lang_font_name,
+            );
             self.q0lang_font_installed = true;
+            if ui_ok || crate::text_fonts::installed().is_some() {
+                self.applied_ui_font = Some(desired_ui_font);
+            } else {
+                // Keep retrying briefly while the background font scan completes.
+                ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            }
         }
         self.perf
             .record(crate::perf::PerfSpan::AppStartup, startup_started.elapsed());
@@ -15581,12 +16597,13 @@ impl EditorApp {
 
         let prelude_started = Instant::now();
         if ctx.input(|input| input.viewport().close_requested()) && !self.close_requested {
-            if self.media_import_job.is_some() || self.fla_import_job.is_some() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.session.status =
-                    "an import is active; wait for it to finish before closing q0editor"
-                        .to_string();
-            } else if self.q0enc.has_active_job() && !self.q0enc.is_cancelling() {
+            if self.media_import_job.is_some() || self.pending_video_import.is_some() {
+                self.cancel_media_import();
+            }
+            if self.fla_import_job.is_some() {
+                self.fla_import_job = None;
+            }
+            if self.q0enc.has_active_job() && !self.q0enc.is_cancelling() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.q0enc.open = true;
                 self.session.status =
@@ -15730,6 +16747,7 @@ impl EditorApp {
         }
         self.render_new_project_dialog(ctx);
         self.render_replace_q0rg_dialog(ctx);
+        self.render_media_import_dialogs(ctx);
         crate::symbol_prompt::render(self, ctx);
         crate::bitmap_trace_ui::render(self, ctx);
         self.render_destructive_change_dialogs(ctx);
@@ -15956,7 +16974,14 @@ fn baked_vector_appearance(
     transform: Affine,
 ) -> Option<q0s_format::v2::VectorAppearance> {
     let mut appearance = project.asset_appearances.get(&source.asset_id)?.clone();
-    crate::appearance::freeze_material_source_from_current_body(source, &mut appearance);
+    let plain_gradient_only = matches!(appearance.material, q0s_format::v2::VectorMaterial::Solid)
+        && appearance.erase_mask.is_empty()
+        && appearance.clip_mask.is_empty()
+        && appearance.material_source.is_empty()
+        && appearance.field_transform == Affine::IDENTITY;
+    if !plain_gradient_only {
+        crate::appearance::freeze_material_source_from_current_body(source, &mut appearance);
+    }
     Some(crate::appearance::transform_appearance(
         &appearance,
         transform,
@@ -18013,6 +19038,76 @@ mod tests {
         assert!(preview(locked));
         assert!(!preview(open));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[ignore = "set Q0EDITOR_GAME_FIXTURE to a local q1s with a scripted root and a library symbol"]
+    fn editable_game_survives_symbol_edit_save_reopen_and_fast_preview() {
+        let path = std::path::PathBuf::from(std::env::var_os("Q0EDITOR_GAME_FIXTURE").unwrap());
+        let root = std::env::temp_dir().join(format!("q0editor-game-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let copy = root.join("test.q1s");
+        let ctx = Context::default();
+        let mut app = EditorApp::default();
+        assert!(app.open_from_path(&ctx, &path), "{}", app.session.status);
+        let stage = app.state.project.meta.entry_q0rg_id;
+        let script = app
+            .state
+            .project
+            .q0rgs
+            .iter()
+            .find(|q| q.q0rg_id == stage)
+            .unwrap()
+            .script
+            .clone();
+        assert!(!script.is_empty());
+        let report =
+            q0s_format::q0lang::runtime::Runtime::new().execute_source_with_budget(&script, 4096);
+        assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
+        let id = app
+            .state
+            .project
+            .q0rgs
+            .iter()
+            .filter(|q| q.q0rg_id != stage)
+            .max_by_key(|q| q.frame_count)
+            .unwrap()
+            .q0rg_id;
+        app.enter_q0rg(id);
+        assert_eq!(app.session.current_q0rg_id, id);
+        let q = app
+            .state
+            .project
+            .q0rgs
+            .iter_mut()
+            .find(|q| q.q0rg_id == id)
+            .unwrap();
+        q.name.push_str(" edited");
+        app.state.mark_dirty();
+        assert!(app.save_to(&copy), "{}", app.session.status);
+        let mut reopened = EditorApp::default();
+        assert!(reopened.open_from_path(&ctx, &copy));
+        assert_eq!(reopened.session.current_q0rg_id, stage);
+        let project = reopened.state.project.clone();
+        assert!(project
+            .q0rgs
+            .iter()
+            .any(|q| q.q0rg_id == id && q.name.ends_with(" edited")));
+        let bytes = crate::export::export_fast_preview_bytes(project, Some(&copy)).unwrap();
+        let movie = q0s_format::parse_q0s_v2(&bytes).unwrap();
+        assert!(movie
+            .q0rgs
+            .iter()
+            .any(|q| q.q0rg_id == stage && q.script == script));
+        if let Some(output) = std::env::var_os("Q0EDITOR_GAME_PREVIEW") {
+            use std::io::Write;
+            std::fs::File::create_new(output)
+                .unwrap()
+                .write_all(&bytes)
+                .unwrap();
+        }
+        std::fs::remove_file(copy).unwrap();
+        std::fs::remove_dir(root).unwrap();
     }
 
     #[test]
@@ -21473,5 +22568,87 @@ mod tests {
         assert_eq!(app.session.current_q0rg_id, 2);
         assert_eq!(app.session.current_frame, 3);
         assert_eq!(app.session.timeline_scroll_to_frame, Some((2, 3)));
+    }
+
+    #[test]
+    fn break_apart_and_selection_validation_handle_dense_particle_multi_selection() {
+        let mut app = EditorApp::default();
+        app.project_active = true;
+        app.show_home = false;
+        let stage_id = app.state.project.meta.entry_q0rg_id;
+        let layer_id = app.state.project.q0rgs[0].layers[0].layer_id;
+        app.state.project.q0rgs[0].frame_count = 300;
+        let asset_id = 500;
+        app.state.project.assets.push(Asset::Vector(VectorAsset {
+            asset_id,
+            fill: Some(q0s_format::v2::Rgba {
+                r: 255,
+                g: 120,
+                b: 40,
+                a: 255,
+            }),
+            stroke: None,
+            paths: vec![test_square(0.0, 10.0)],
+        }));
+        let mut fx = q0s_format::v2::PlacementFx::default();
+        fx.opacity = 0.5;
+        let mut selected = Vec::new();
+        let mut next_instance = 1u32;
+        for frame in 0..300u16 {
+            for slot in 0..40usize {
+                let idx = app.state.project.q0rgs[0].layers[0].placements.len();
+                app.state.project.q0rgs[0].layers[0].push_placement(Placement {
+                    pivot: None,
+                    instance_id: next_instance,
+                    frame,
+                    target: Target::Asset(asset_id),
+                    transform: Transform2D {
+                        tx: (slot as f32) * 5.0,
+                        ty: (frame as f32) * 0.5,
+                        ..Transform2D::IDENTITY
+                    },
+                    tween: Tween::None,
+                    fx,
+                });
+                next_instance += 1;
+                if frame == 299 {
+                    selected.push(PlacementRef {
+                        q0rg_id: stage_id,
+                        layer_id,
+                        placement_idx: idx,
+                    });
+                }
+            }
+        }
+        app.session.current_q0rg_id = stage_id;
+        app.session.current_frame = 299;
+        app.session.selection = Selection::Multi(selected.clone());
+
+        let (can_break, reason) = app.break_apart_selection_state();
+        assert!(!can_break);
+        assert!(reason.is_some());
+        assert_eq!(app.can_break_apart_selection(), can_break);
+        assert_eq!(app.break_apart_fx_block_reason(), reason);
+        assert_eq!(app.replaceable_symbol_count_in_selection(), 0);
+
+        app.session
+            .clear_inactive_frame_selection(&app.state.project);
+        assert_eq!(app.session.selection, Selection::Multi(selected));
+
+        // Clearing opacity on one selected placement makes the selection breakable.
+        app.state.project.q0rgs[0].layers[0]
+            .placements
+            .last_mut()
+            .unwrap()
+            .fx = q0s_format::v2::PlacementFx::default();
+        let (can_break, reason) = app.break_apart_selection_state();
+        assert!(can_break);
+        assert!(reason.is_none());
+
+        // Moving to another frame drops the inactive multi-selection cleanly.
+        app.session.current_frame = 100;
+        app.session
+            .clear_inactive_frame_selection(&app.state.project);
+        assert_eq!(app.session.selection, Selection::None);
     }
 }

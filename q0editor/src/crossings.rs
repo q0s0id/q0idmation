@@ -289,6 +289,95 @@ fn refine_nearest(c: &Cubic, affine: Affine, point: Vec2, guess: f32) -> f32 {
     (low + high) * 0.5
 }
 
+fn cubic_tangent(c: &Cubic, affine: Affine, t: f32) -> Vec2 {
+    let u = 1.0 - t;
+    let local = Vec2::new(
+        3.0 * u * u * (c[1].x - c[0].x)
+            + 6.0 * u * t * (c[2].x - c[1].x)
+            + 3.0 * t * t * (c[3].x - c[2].x),
+        3.0 * u * u * (c[1].y - c[0].y)
+            + 6.0 * u * t * (c[2].y - c[1].y)
+            + 3.0 * t * t * (c[3].y - c[2].y),
+    );
+    Vec2::new(
+        affine.a11 * local.x + affine.a12 * local.y,
+        affine.a21 * local.x + affine.a22 * local.y,
+    )
+}
+
+/// Returns true when two curved segments run nearly parallel and stay within
+/// `MEET * 2.0` of each other on both sides of `(ta, tb)` (coincident or
+/// flattened copies of the same curve), rather than crossing transversely.
+fn is_coincident_grazing(
+    a: &Cubic,
+    a_affine: Affine,
+    ta: f32,
+    b: &Cubic,
+    b_affine: Affine,
+    tb: f32,
+) -> bool {
+    let da = cubic_tangent(a, a_affine, ta);
+    let db = cubic_tangent(b, b_affine, tb);
+    let len_a = da.x.hypot(da.y);
+    let len_b = db.x.hypot(db.y);
+    if len_a <= 1.0e-6 || len_b <= 1.0e-6 {
+        return false;
+    }
+    let sin_angle = (da.x * db.y - da.y * db.x).abs() / (len_a * len_b);
+    if sin_angle >= 0.08 {
+        return false;
+    }
+    // Two curved segments meeting tangentially at a shared anchor/endpoint are
+    // continuing smoothly along the same contour (e.g. an oval's adjacent
+    // quadrants meeting its own fill), not crossing transversely.
+    if ta <= 0.02 || ta >= 0.98 || tb <= 0.02 || tb >= 0.98 {
+        return true;
+    }
+    let near_curve = |target: Vec2, curve: &Cubic, affine: Affine, center: f32| {
+        let t = refine_nearest(curve, affine, target, center);
+        distance(placed_at(curve, affine, t), target) <= MEET * 2.0
+    };
+    let a_lo = placed_at(a, a_affine, (ta - 0.04).max(0.0));
+    let a_hi = placed_at(a, a_affine, (ta + 0.04).min(1.0));
+    if near_curve(a_lo, b, b_affine, tb) && near_curve(a_hi, b, b_affine, tb) {
+        return true;
+    }
+    let b_lo = placed_at(b, b_affine, (tb - 0.04).max(0.0));
+    let b_hi = placed_at(b, b_affine, (tb + 0.04).min(1.0));
+    near_curve(b_lo, a, a_affine, ta) && near_curve(b_hi, a, a_affine, ta)
+}
+
+fn is_sharp_boundary_corner(boundary: &VPath, index: usize) -> bool {
+    let count = boundary.anchors.len();
+    if !boundary.closed || count < 3 {
+        return false;
+    }
+    let prev_seg = (index + count - 1) % count;
+    let prev_cubic = cubic(boundary, prev_seg);
+    let next_cubic = cubic(boundary, index);
+    let mut incoming = cubic_tangent(&prev_cubic, Affine::IDENTITY, 1.0);
+    if incoming.x.hypot(incoming.y) <= 1.0e-5 {
+        let p = boundary.anchors[prev_seg].point;
+        let c = boundary.anchors[index].point;
+        incoming = Vec2::new(c.x - p.x, c.y - p.y);
+    }
+    let mut outgoing = cubic_tangent(&next_cubic, Affine::IDENTITY, 0.0);
+    if outgoing.x.hypot(outgoing.y) <= 1.0e-5 {
+        let c = boundary.anchors[index].point;
+        let n = boundary.anchors[(index + 1) % count].point;
+        outgoing = Vec2::new(n.x - c.x, n.y - c.y);
+    }
+    let len_in = incoming.x.hypot(incoming.y);
+    let len_out = outgoing.x.hypot(outgoing.y);
+    if len_in <= 1.0e-5 || len_out <= 1.0e-5 {
+        return false;
+    }
+    let dot = (incoming.x * outgoing.x + incoming.y * outgoing.y) / (len_in * len_out);
+    // Smooth Bezier anchors (e.g. an oval's 4 handles) have dot ~ 1.0, and
+    // flattened circle polygons have dot ~ 0.99. Only sharp corners turn > ~32 deg.
+    dot < 0.85
+}
+
 /// Parameters along a line, each with the stage point it is cut at.
 type Cuts = Vec<(f32, Vec2)>;
 
@@ -351,11 +440,14 @@ fn crossings(a: &VPath, a_affine: Affine, b: &VPath, b_affine: Affine) -> (Cuts,
                             pb[0].0 + (pb[1].0 - pb[0].0) * v - base_b,
                         ),
                     );
-                    let shared = lerp(
-                        placed_at(&cubic_a, a_affine, ta),
-                        placed_at(&cubic_b, b_affine, tb),
-                        0.5,
-                    );
+                    let point_a = placed_at(&cubic_a, a_affine, ta);
+                    let point_b = placed_at(&cubic_b, b_affine, tb);
+                    if distance(point_a, point_b) > MEET
+                        || is_coincident_grazing(&cubic_a, a_affine, ta, &cubic_b, b_affine, tb)
+                    {
+                        continue;
+                    }
+                    let shared = lerp(point_a, point_b, 0.5);
                     on_a.push((base_a + ta, shared));
                     on_b.push((base_b + tb, shared));
                 }
@@ -502,6 +594,16 @@ fn anchors_of(cubics: &[Cubic]) -> Vec<Anchor> {
 /// piece. A closed path's run before its first cut carries on after its
 /// last, so its piece `k` runs from cut `k` to the next cut round.
 fn split_cubics(path: &VPath, cuts: &[f32]) -> Vec<Vec<Cubic>> {
+    let with_points: Vec<(f32, Option<Vec2>)> = cuts.iter().map(|&t| (t, None)).collect();
+    split_cubics_inner(path, &with_points)
+}
+
+fn split_cubics_with_points(path: &VPath, cuts: &[(f32, Vec2)]) -> Vec<Vec<Cubic>> {
+    let with_points: Vec<(f32, Option<Vec2>)> = cuts.iter().map(|&(t, p)| (t, Some(p))).collect();
+    split_cubics_inner(path, &with_points)
+}
+
+fn split_cubics_inner(path: &VPath, cuts: &[(f32, Option<Vec2>)]) -> Vec<Vec<Cubic>> {
     let count = segment_count(path);
     let mut pieces: Vec<Vec<Cubic>> = vec![Vec::new()];
     for segment in 0..count {
@@ -510,13 +612,13 @@ fn split_cubics(path: &VPath, cuts: &[f32]) -> Vec<Vec<Cubic>> {
         let straight = same(whole[1], whole[0]) && same(whole[2], whole[3]);
         let mut rest = whole;
         let mut done = 0.0;
-        for t in cuts
+        for (t, exact_point) in cuts
             .iter()
-            .filter(|t| (t.floor().max(0.0) as usize).min(count - 1) == segment)
-            .map(|t| (t - segment as f32).clamp(0.0, 1.0))
+            .filter(|(t, _)| (t.floor().max(0.0) as usize).min(count - 1) == segment)
+            .map(|(t, p)| ((t - segment as f32).clamp(0.0, 1.0), *p))
         {
             let (left, right) = if straight {
-                let cut = at(&whole, t);
+                let cut = exact_point.unwrap_or_else(|| at(&whole, t));
                 ([rest[0], rest[0], cut, cut], [cut, cut, whole[3], whole[3]])
             } else {
                 split_cubic(
@@ -628,6 +730,145 @@ pub(crate) fn trim_path_in_region(
         !inside
     });
     removed.then(|| finish_pieces(pieces, affine))
+}
+
+fn region_boundary_paths(region: &geo::MultiPolygon<f64>) -> Vec<VPath> {
+    let mut paths = Vec::new();
+    for polygon in &region.0 {
+        for ring in std::iter::once(polygon.exterior()).chain(polygon.interiors()) {
+            let mut coords = ring.0.as_slice();
+            if coords.len() >= 2 && coords.first() == coords.last() {
+                coords = &coords[..coords.len() - 1];
+            }
+            if coords.len() < 3 {
+                continue;
+            }
+            let anchors = coords
+                .iter()
+                .map(|coord| Anchor {
+                    point: Vec2::new(coord.x as f32, coord.y as f32),
+                    in_handle: None,
+                    out_handle: None,
+                })
+                .collect();
+            paths.push(VPath {
+                anchors,
+                closed: true,
+            });
+        }
+    }
+    paths
+}
+
+/// Split a stroked path by `region` into `(selected, remainder)` pieces while
+/// preserving exact cubic Bezier curves on both sides instead of flattening to
+/// linear segments.
+pub(crate) fn split_path_by_region(
+    path: &VPath,
+    region: &geo::MultiPolygon<f64>,
+) -> (Vec<VPath>, Vec<VPath>) {
+    use geo::{BoundingRect, Intersects};
+
+    let count = segment_count(path);
+    if count == 0 {
+        return (Vec::new(), vec![path.clone()]);
+    }
+    let Some(bounds) = region.bounding_rect() else {
+        return (Vec::new(), vec![path.clone()]);
+    };
+    let path_box = control_box(path, Affine::IDENTITY);
+    let region_box = (
+        bounds.min().x as f32,
+        bounds.min().y as f32,
+        bounds.max().x as f32,
+        bounds.max().y as f32,
+    );
+    if !overlap(path_box, region_box, MEET) {
+        return (Vec::new(), vec![path.clone()]);
+    }
+
+    let boundaries = region_boundary_paths(region);
+    let raw_cuts: Cuts = boundaries
+        .iter()
+        .filter(|boundary| overlap(path_box, control_box(boundary, Affine::IDENTITY), MEET))
+        .flat_map(|boundary| crossings(path, Affine::IDENTITY, boundary, Affine::IDENTITY).0)
+        .collect();
+    let cuts = clean_cuts(path, Affine::IDENTITY, raw_cuts);
+
+    if cuts.is_empty() {
+        let inside = (0..count).any(|segment| {
+            let c = cubic(path, segment);
+            let mid = at(&c, 0.5);
+            region.intersects(&geo::Point::new(f64::from(mid.x), f64::from(mid.y)))
+        });
+        return if inside {
+            (vec![path.clone()], Vec::new())
+        } else {
+            (Vec::new(), vec![path.clone()])
+        };
+    }
+
+    let raw_pieces = split_cubics_with_points(path, &cuts);
+    let mut classified: Vec<(bool, Vec<Cubic>)> = Vec::with_capacity(raw_pieces.len());
+    for mut cubics in raw_pieces {
+        cubics.retain(|c| !degenerate(c));
+        let Some(sample_cubic) = cubics.get(cubics.len() / 2) else {
+            continue;
+        };
+        let mid = at(sample_cubic, 0.5);
+        let inside = region.intersects(&geo::Point::new(f64::from(mid.x), f64::from(mid.y)));
+        if let Some((last_inside, last_cubics)) = classified.last_mut() {
+            if *last_inside == inside
+                && last_cubics
+                    .last()
+                    .is_some_and(|prev| same(prev[3], cubics[0][0]))
+            {
+                last_cubics.extend(cubics);
+                continue;
+            }
+        }
+        classified.push((inside, cubics));
+    }
+    if path.closed && classified.len() > 1 && classified[0].0 == classified[classified.len() - 1].0
+    {
+        let (first_inside, first_cubics) = classified.remove(0);
+        let merged = classified.last_mut().is_some_and(|(_, last_cubics)| {
+            if last_cubics
+                .last()
+                .is_some_and(|prev| same(prev[3], first_cubics[0][0]))
+            {
+                last_cubics.extend(first_cubics.iter().copied());
+                true
+            } else {
+                false
+            }
+        });
+        if !merged {
+            classified.insert(0, (first_inside, first_cubics));
+        }
+    }
+
+    let any_inside = classified.iter().any(|(inside, _)| *inside);
+    let any_outside = classified.iter().any(|(inside, _)| !*inside);
+    if !any_inside {
+        return (Vec::new(), vec![path.clone()]);
+    }
+    if !any_outside {
+        return (vec![path.clone()], Vec::new());
+    }
+    let mut inside_runs = Vec::new();
+    let mut outside_runs = Vec::new();
+    for (inside, cubics) in classified {
+        if inside {
+            inside_runs.push(cubics);
+        } else {
+            outside_runs.push(cubics);
+        }
+    }
+    (
+        finish_pieces(inside_runs, Affine::IDENTITY),
+        finish_pieces(outside_runs, Affine::IDENTITY),
+    )
 }
 
 /// Move the start of a run of cubics to `point`, a straight start staying
@@ -933,22 +1174,41 @@ pub(crate) fn part_strokes_at_edited_fills(
                     cuts.extend(crossed);
                     continue;
                 }
-                // A corner can touch the visible width of the stroke while
-                // staying just outside its centerline.
+                // A genuine sharp corner can touch the visible width of the
+                // stroke while staying just outside its centerline. Smooth
+                // curve anchors and flattened curve vertices running along the
+                // stroke must not shatter an oval outline.
                 let samples = samples_on_stroke.get_or_insert_with(|| samples(path, affine));
                 let closest = boundary
                     .anchors
                     .iter()
-                    .filter_map(|anchor| {
+                    .enumerate()
+                    .filter(|(anchor_idx, _)| is_sharp_boundary_corner(boundary, *anchor_idx))
+                    .filter_map(|(anchor_idx, anchor)| {
                         let point = anchor.point;
                         let point_box = (point.x, point.y, point.x, point.y);
                         if !overlap(path_box, point_box, reach) {
                             return None;
                         }
-                        nearest_on(samples, point).map(|(t, distance)| (t, distance, point))
+                        let (t, dist) = nearest_on(samples, point)?;
+                        if dist > reach {
+                            return None;
+                        }
+                        let count = boundary.anchors.len();
+                        let prev_sample =
+                            at(&cubic(boundary, (anchor_idx + count - 1) % count), 0.85);
+                        let next_sample = at(&cubic(boundary, anchor_idx), 0.15);
+                        let prev_near =
+                            nearest_on(samples, prev_sample).is_some_and(|(_, d)| d <= reach);
+                        let next_near =
+                            nearest_on(samples, next_sample).is_some_and(|(_, d)| d <= reach);
+                        if prev_near && next_near {
+                            return None;
+                        }
+                        Some((t, dist, point))
                     })
                     .min_by(|a, b| a.1.total_cmp(&b.1));
-                if let Some((t, _, point)) = closest.filter(|entry| entry.1 <= reach) {
+                if let Some((t, _, point)) = closest {
                     let segment = (t.floor() as usize).min(segment_count(path) - 1);
                     let cubic = cubic(path, segment);
                     let local = refine_nearest(&cubic, affine, point, t - segment as f32);

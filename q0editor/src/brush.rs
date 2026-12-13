@@ -589,7 +589,49 @@ pub fn brush_finish(mut stroke: BrushStroke, settings: BrushSettings) -> MultiPo
                 ));
             }
         }
+        strip_spurious_smoothing_holes(&stroke.coverage, &mut finished);
         finished
+    }
+}
+
+/// Remove any interior holes that did not exist in the unsmoothed `raw` stroke.
+/// Smoothing relaxes boundaries inward and re-unioning circular end caps can
+/// trap tiny sliver holes beside the stroke that were never drawn by the user.
+fn strip_spurious_smoothing_holes(raw: &MultiPolygon<f64>, finished: &mut MultiPolygon<f64>) {
+    let raw_hole_bounds: Vec<FillControlBounds> = raw
+        .0
+        .iter()
+        .flat_map(|polygon| polygon.interiors().iter())
+        .filter_map(|ring| {
+            Polygon::new(ring.clone(), Vec::new())
+                .bounding_rect()
+                .map(rect_to_fill_bounds)
+        })
+        .collect();
+    for polygon in &mut finished.0 {
+        if polygon.interiors().is_empty() {
+            continue;
+        }
+        let kept: Vec<LineString<f64>> = polygon
+            .interiors()
+            .iter()
+            .filter(|hole| {
+                if raw_hole_bounds.is_empty() || is_speck(hole) {
+                    return false;
+                }
+                let Some(rect) = Polygon::new((*hole).clone(), Vec::new()).bounding_rect() else {
+                    return false;
+                };
+                let bounds = rect_to_fill_bounds(rect);
+                raw_hole_bounds
+                    .iter()
+                    .any(|&raw_bounds| fill_bounds_overlap(bounds, raw_bounds))
+            })
+            .cloned()
+            .collect();
+        if kept.len() != polygon.interiors().len() {
+            *polygon = Polygon::new(polygon.exterior().clone(), kept);
+        }
     }
 }
 
@@ -3249,6 +3291,162 @@ pub(crate) fn merge_touching_raw_fills_after_edit_focused(
         edited_asset_ids,
     )
     .is_empty()
+}
+
+pub(crate) fn cut_other_raw_fills_under_edited(
+    project: &mut ProjectV2,
+    q0rg_id: u16,
+    layer_id: u16,
+    frame: u16,
+    edited_asset_ids: &BTreeSet<u16>,
+) -> Vec<u16> {
+    if edited_asset_ids.is_empty() {
+        return Vec::new();
+    }
+    let (metas, vectors_by_id) = collect_raw_fill_metas_and_vectors(
+        project,
+        q0rg_id,
+        layer_id,
+        frame,
+        false,
+        Some(edited_asset_ids),
+    );
+    if metas.is_empty() {
+        return Vec::new();
+    }
+    let mut edited_items: Vec<(
+        RawFillMeta,
+        MultiPolygon<f64>,
+        FillControlBounds,
+        Vec<VPath>,
+    )> = Vec::new();
+    let mut seen_edited = std::collections::HashSet::new();
+    for meta in &metas {
+        if !edited_asset_ids.contains(&meta.asset_id) || !seen_edited.insert(meta.asset_id) {
+            continue;
+        }
+        let Some(vector) = vectors_by_id.get(&meta.asset_id).copied() else {
+            continue;
+        };
+        let geometry = build_raw_fill_geometry(project, meta.asset_id, vector);
+        let Some(rect) = geometry.bounding_rect() else {
+            continue;
+        };
+        edited_items.push((
+            *meta,
+            geometry,
+            rect_to_fill_bounds(rect),
+            vector.paths.clone(),
+        ));
+    }
+    if edited_items.is_empty() {
+        return Vec::new();
+    }
+
+    let mut seen_targets = BTreeSet::new();
+    let mut updates: Vec<(u16, MultiPolygon<f64>, Vec<VPath>)> = Vec::new();
+    for target in &metas {
+        if edited_asset_ids.contains(&target.asset_id) || seen_targets.contains(&target.asset_id) {
+            continue;
+        }
+        let matching_cutters: Vec<usize> = edited_items
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, (edited_meta, _, _, _))| {
+                let cuts_target = target.style != edited_meta.style
+                    || target.style.gradient
+                    || target.style.fragmented;
+                (cuts_target
+                    && fill_bounds_overlap(target.control_bounds, edited_meta.control_bounds))
+                .then_some(idx)
+            })
+            .collect();
+        if matching_cutters.is_empty() {
+            continue;
+        }
+        let Some(target_vector) = vectors_by_id.get(&target.asset_id).copied() else {
+            continue;
+        };
+        let target_geometry = build_raw_fill_geometry(project, target.asset_id, target_vector);
+        let Some(target_rect) = target_geometry.bounding_rect() else {
+            continue;
+        };
+        let target_bounds = rect_to_fill_bounds(target_rect);
+        let mut cutter_polys = Vec::new();
+        let mut cutter_paths = Vec::new();
+        for idx in matching_cutters {
+            let (_, ref edited_geom, edited_bounds, ref paths) = edited_items[idx];
+            if raw_regions_intersect_with_bounds(
+                &target_geometry,
+                target_bounds,
+                edited_geom,
+                edited_bounds,
+            ) {
+                cutter_polys.extend(edited_geom.0.iter().cloned());
+                cutter_paths.extend(paths.iter().cloned());
+            }
+        }
+        if cutter_polys.is_empty() {
+            continue;
+        }
+        let cutter = geo::unary_union(cutter_polys.iter());
+        let remaining = target_geometry.difference(&cutter);
+        if seen_targets.insert(target.asset_id) {
+            updates.push((target.asset_id, remaining, cutter_paths));
+        }
+    }
+    if updates.is_empty() {
+        return Vec::new();
+    }
+
+    let writable = prepare_writable_raw_assets(project, q0rg_id, layer_id, frame, &seen_targets);
+    let mut remove_asset_ids = BTreeSet::new();
+    let mut changed_ids = Vec::with_capacity(updates.len());
+    for (original_id, remaining, cutter_paths) in &updates {
+        let asset_id = *writable.get(original_id).unwrap_or(original_id);
+        let Some(Asset::Vector(source)) = project
+            .assets
+            .iter()
+            .rev()
+            .find(|asset| asset.id() == asset_id)
+        else {
+            continue;
+        };
+        let paths =
+            crate::brush_geometry::BoundarySources::new(source.paths.iter().chain(cutter_paths))
+                .paths(remaining);
+        changed_ids.push(*original_id);
+        if asset_id != *original_id {
+            changed_ids.push(asset_id);
+        }
+        if paths.is_empty() {
+            remove_asset_ids.insert(asset_id);
+        } else if let Some(Asset::Vector(vector)) = project
+            .assets
+            .iter_mut()
+            .rev()
+            .find(|asset| asset.id() == asset_id)
+        {
+            vector.paths = paths;
+            vector.stroke = None;
+            #[cfg(feature = "appearance-mask-eraser")]
+            if project
+                .asset_appearances
+                .get(&asset_id)
+                .is_some_and(|appearance| {
+                    appearance.material == VectorMaterial::Solid
+                        && appearance.fill_gradient.is_none()
+                })
+            {
+                project.asset_appearances.remove(&asset_id);
+            }
+        }
+    }
+    if !remove_asset_ids.is_empty() {
+        remove_current_layer_asset_placements(project, q0rg_id, layer_id, frame, &remove_asset_ids);
+        remove_unreferenced_assets(project, &remove_asset_ids);
+    }
+    changed_ids
 }
 
 pub(crate) fn merge_touching_raw_fills_after_edit_focused_with_remap(
@@ -8438,6 +8636,104 @@ mod grouped_union_tests {
         assert!(
             sizes[1] >= 50.0 - 1.30 * 10.0 - 1e-3,
             "radius dropped inside neighbor circle: {sizes:?}"
+        );
+    }
+
+    #[test]
+    fn smoothed_brush_strokes_over_existing_fill_leave_no_holes() {
+        let mut app = EditorApp::default();
+        app.state.project.assets.clear();
+        app.state.project.q0rgs[0].layers[0].placements.clear();
+        app.session.current_q0rg_id = app.state.project.q0rgs[0].q0rg_id;
+        app.session.current_layer_id = app.state.project.q0rgs[0].layers[0].layer_id;
+        app.session.current_frame = 0;
+
+        let base_color = Rgba {
+            r: 180,
+            g: 200,
+            b: 230,
+            a: 255,
+        };
+        let stroke_color = Rgba {
+            r: 25,
+            g: 25,
+            b: 30,
+            a: 255,
+        };
+        let base_rect = Polygon::new(
+            LineString::new(vec![
+                Coord { x: 100.0, y: 100.0 },
+                Coord { x: 400.0, y: 100.0 },
+                Coord { x: 400.0, y: 350.0 },
+                Coord { x: 100.0, y: 350.0 },
+                Coord { x: 100.0, y: 100.0 },
+            ]),
+            Vec::new(),
+        );
+        commit_brush_region(
+            &mut app,
+            MultiPolygon(vec![base_rect.clone()]),
+            BrushSettings {
+                color: base_color,
+                ..BrushSettings::default()
+            },
+        );
+
+        for (smoothing, pressure_size, y_offset) in [
+            (46, false, 0.0_f32),
+            (46, true, 50.0_f32),
+            (90, false, 100.0_f32),
+            (90, true, 150.0_f32),
+        ] {
+            let paint = BrushSettings {
+                size: 8.0,
+                smoothing,
+                color: stroke_color,
+                pressure_size,
+                ..BrushSettings::default()
+            };
+            let mut stroke = brush_begin(
+                paint,
+                BrushSample::pointer(Vec2::new(140.0, 140.0 + y_offset), Some(0.4), 0.0),
+            );
+            for i in 1..=24 {
+                let t = i as f32 / 24.0;
+                let x = 140.0 + t * 200.0;
+                let y = 140.0 + y_offset + (t * std::f32::consts::TAU * 1.5).sin() * 14.0;
+                let p = 0.25 + 0.75 * (t * std::f32::consts::PI).sin();
+                brush_add_sample(
+                    &mut stroke,
+                    paint,
+                    BrushSample::pointer(Vec2::new(x, y), Some(p), f64::from(i) * 0.01),
+                );
+            }
+            let finished = brush_finish(stroke, paint);
+            for poly in &finished.0 {
+                assert!(
+                    poly.interiors().is_empty(),
+                    "smoothing={smoothing} pressure={pressure_size} created spurious interior hole"
+                );
+            }
+            commit_brush_region(&mut app, finished, paint);
+        }
+
+        let all_polys: Vec<Polygon<f64>> = app
+            .state
+            .project
+            .assets
+            .iter()
+            .filter_map(|a| match a {
+                Asset::Vector(v) if v.fill.is_some() => Some(vector_fill_geometry(v).0),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let combined = geo::unary_union(all_polys.iter());
+        let missing = MultiPolygon(vec![base_rect]).difference(&combined);
+        assert!(
+            missing.unsigned_area() < 1.0e-2,
+            "smoothed brush strokes over fill left holes totaling area {:.6}",
+            missing.unsigned_area()
         );
     }
 }

@@ -211,12 +211,13 @@ fn selection_look(project: &ProjectV2, selection: &Selection, slot: Slot) -> Opt
         Slot::Fill => Look {
             color: vector.fill.unwrap_or(crate::state::DEFAULT_FILL),
             gradient: vector.fill.and_then(|_| {
-                project
-                    .asset_appearances
-                    .get(&asset_id)?
-                    .fill_gradient
-                    .as_ref()
-                    .map(|fill| PaintGradient::from_fill(fill, crate::paint::vector_bounds(vector)))
+                let fill = crate::paint::effective_fill_gradient(
+                    project.asset_appearances.get(&asset_id)?,
+                )?;
+                Some(PaintGradient::from_fill(
+                    &fill,
+                    crate::paint::vector_bounds(vector),
+                ))
             }),
             none: vector.fill.is_none(),
         },
@@ -592,7 +593,7 @@ fn would_repaint(
     let mut gradient = project
         .asset_appearances
         .get(&asset_id)
-        .and_then(|appearance| appearance.fill_gradient.clone());
+        .and_then(crate::paint::effective_fill_gradient);
     repaint(&mut vector, &mut gradient, slot, paint, stroke)
 }
 
@@ -607,7 +608,7 @@ fn repaint_drawing(
     let old_gradient = project
         .asset_appearances
         .get(&asset_id)
-        .and_then(|appearance| appearance.fill_gradient.clone());
+        .and_then(crate::paint::effective_fill_gradient);
     let mut gradient = old_gradient.clone();
     let Some(Asset::Vector(vector)) = project
         .assets
@@ -620,17 +621,16 @@ fn repaint_drawing(
     if gradient != old_gradient {
         match gradient {
             Some(gradient) => {
-                project
+                let appearance = project
                     .asset_appearances
                     .entry(asset_id)
-                    .or_insert_with(plain_appearance)
-                    .fill_gradient = Some(gradient);
+                    .or_insert_with(plain_appearance);
+                crate::paint::set_fill_gradient_local(appearance, gradient);
             }
             None => {
-                let plain = plain_appearance();
                 if let Some(appearance) = project.asset_appearances.get_mut(&asset_id) {
                     appearance.fill_gradient = None;
-                    if *appearance == plain {
+                    if crate::paint::is_redundant_solid_appearance(appearance) {
                         project.asset_appearances.remove(&asset_id);
                     }
                 }

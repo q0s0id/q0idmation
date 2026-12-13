@@ -529,6 +529,10 @@ impl Compiler {
                             })
                         }
                         Some(_) => {}
+                        None if name.starts_with("q0data.") => self.diagnostics.push(Diagnostic {
+                            line,
+                            message: format!("unknown q0.data function {name}"),
+                        }),
                         None => self.diagnostics.push(Diagnostic {
                             line,
                             message: format!("unknown q0.layer function `{name}`"),
@@ -655,6 +659,7 @@ fn is_math_call(name: &str) -> bool {
             | "max"
             | "clamp"
             | "lerp"
+            | "atan2"
     )
 }
 

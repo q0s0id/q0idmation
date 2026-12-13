@@ -15,7 +15,7 @@ pub fn render(app: &mut EditorApp, ctx: &egui::Context) {
         .q0rgs
         .iter()
         .find(|q0rg| q0rg.q0rg_id == draft.q0rg_id)
-        .map(|q0rg| q0rg.name.clone())
+        .map(|q0rg| crate::graphics::display_q0rg_name(q0rg).to_string())
         .unwrap_or_else(|| format!("q0rg {}", draft.q0rg_id));
     let layer_name = app
         .state

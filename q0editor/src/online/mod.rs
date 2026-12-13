@@ -1400,8 +1400,32 @@ pub fn tick(app: &mut EditorApp, ctx: &Context) {
     for command in outgoing {
         online.send(command);
     }
-    if online.room.is_some() || online.login.is_some() || !online.busy.is_empty() {
+    if online.login.is_some() || !online.busy.is_empty() {
         ctx.request_repaint_after(Duration::from_millis(100));
+    } else if let Some(room) = &online.room {
+        // Incoming server events wake egui directly via `transport::send` ->
+        // `ctx.request_repaint()`. Only schedule timer wakeups for local
+        // debounces, active sync jobs, and the periodic presence heartbeat so
+        // an idle room does not force a 10 Hz full-stage repaint.
+        let mut next = PRESENCE_HEARTBEAT.saturating_sub(room.last_presence.elapsed());
+        if active {
+            let place = (
+                app.session.current_q0rg_id,
+                app.session.current_layer_id,
+                app.session.current_frame,
+            );
+            if room.sent_presence != Some(place) {
+                next = next
+                    .min(Duration::from_millis(750).saturating_sub(room.last_presence.elapsed()));
+            }
+        }
+        if let Some(changed_at) = room.changed_at {
+            next = next.min(SYNC_DEBOUNCE.saturating_sub(changed_at.elapsed()));
+        }
+        if room.sync_job.is_some() || room.pending.is_some() || !room.history_requests.is_empty() {
+            next = next.min(Duration::from_millis(100));
+        }
+        ctx.request_repaint_after(next.max(Duration::from_millis(16)));
     }
     app.online = online;
 }

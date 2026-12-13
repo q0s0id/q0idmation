@@ -24,6 +24,7 @@ enum ToolIcon {
     Line,
     Rectangle,
     Oval,
+    Polygon,
     Bucket,
     Eyedropper,
     Text,
@@ -45,6 +46,7 @@ impl ToolIcon {
             Tool::Line => Self::Line,
             Tool::Rectangle => Self::Rectangle,
             Tool::Oval => Self::Oval,
+            Tool::Polygon => Self::Polygon,
             Tool::Bucket => Self::Bucket,
             Tool::Eyedropper => Self::Eyedropper,
             Tool::Text => Self::Text,
@@ -56,19 +58,40 @@ impl ToolIcon {
 pub fn render(app: &mut EditorApp, ui: &mut Ui) {
     let three = app.state.project_uses_3d();
     let raster = crate::raster::offered(&app.state.project);
+    let style = app.settings.theme.toolbar_style;
+    match style {
+        crate::settings::ToolbarStyle::ClassicTwoColumn => {
+            render_classic_two_column(app, ui, raster, three);
+            return;
+        }
+        crate::settings::ToolbarStyle::FramedRack => {
+            render_framed_rack(app, ui, raster, three);
+            return;
+        }
+        crate::settings::ToolbarStyle::LabeledDock => {
+            render_labeled_dock(app, ui, raster, three);
+            return;
+        }
+        crate::settings::ToolbarStyle::FloatingPills => {
+            render_floating_pills(app, ui, raster, three);
+            return;
+        }
+        crate::settings::ToolbarStyle::Auto | crate::settings::ToolbarStyle::CompactStrip => {}
+    }
     if ui.available_width() >= 90.0 {
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+            let gap = if style == crate::settings::ToolbarStyle::CompactStrip {
+                2.0
+            } else {
+                4.0
+            };
+            ui.spacing_mut().item_spacing = vec2(gap, gap);
             for tool in Tool::ALL {
                 render_tool_button(app, ui, tool);
             }
         });
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
-            render_paint_well(app, ui);
-            ui.vertical(|ui| render_paint_buttons(app, ui));
-        });
+        render_paint_section(app, ui);
         if raster {
             ui.add_space(4.0);
             ui.separator();
@@ -91,7 +114,12 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
         }
     } else {
         ui.vertical_centered(|ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.spacing_mut().item_spacing.y =
+                if style == crate::settings::ToolbarStyle::CompactStrip {
+                    1.0
+                } else {
+                    2.0
+                };
             ui.add_space(4.0);
             for tool in Tool::ALL {
                 if matches!(tool, Tool::Pen | Tool::Line | Tool::Bucket | Tool::Text) {
@@ -135,6 +163,406 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
     }
 }
 
+/// Classic Flash 2-column tool dock with horizontal section dividers and a
+/// framed fill/stroke swatch section at the bottom.
+fn render_classic_two_column(app: &mut EditorApp, ui: &mut Ui, raster: bool, three: bool) {
+    const GROUPS: &[&[Tool]] = &[
+        &[Tool::Select, Tool::Subselect, Tool::Lasso, Tool::Hand],
+        &[
+            Tool::Pen,
+            Tool::Pencil,
+            Tool::Brush,
+            Tool::Eraser,
+            Tool::Knife,
+        ],
+        &[Tool::Line, Tool::Rectangle, Tool::Oval, Tool::Polygon],
+        &[Tool::Bucket, Tool::Eyedropper, Tool::Text, Tool::Rig],
+    ];
+    let columns = classic_columns(ui.available_width());
+    ui.vertical_centered(|ui| {
+        ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
+        ui.add_space(4.0);
+        for (idx, group) in GROUPS.iter().enumerate() {
+            if idx > 0 {
+                ui.add_space(3.0);
+                ui.separator();
+                ui.add_space(3.0);
+            }
+            for pair in group.chunks(columns) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
+                    for &tool in pair {
+                        render_tool_button(app, ui, tool);
+                    }
+                });
+            }
+        }
+        ui.add_space(4.0);
+        ui.separator();
+        ui.add_space(4.0);
+        egui::Frame::none()
+            .fill(crate::ui::chrome(ui.ctx()).deep_flat)
+            .stroke(Stroke::new(
+                1.0_f32,
+                app.settings.theme.stroke_dark.to_color32(),
+            ))
+            .inner_margin(egui::Margin::symmetric(2.0, 4.0))
+            .show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    render_paint_well(app, ui);
+                    ui.add_space(3.0);
+                    render_paint_buttons(app, ui);
+                });
+            });
+        if raster {
+            ui.add_space(4.0);
+            ui.separator();
+            for pair in crate::raster::RasterTool::ALL.chunks(columns) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
+                    for &tool in pair {
+                        render_raster_button(app, ui, tool);
+                    }
+                });
+            }
+        }
+        if three {
+            ui.add_space(4.0);
+            ui.separator();
+            for pair in crate::tools3d::Tool3d::ALL.chunks(columns) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
+                    for &tool in pair {
+                        render_tool3d_button(app, ui, tool);
+                    }
+                });
+            }
+        }
+        ui.add_space(6.0);
+    });
+}
+
+/// Recessed framed trays grouping Selection, Draw, Shapes, and Paint tools.
+fn render_framed_rack(app: &mut EditorApp, ui: &mut Ui, raster: bool, three: bool) {
+    const TRAYS: &[(&str, &[Tool])] = &[
+        (
+            "Select",
+            &[Tool::Select, Tool::Subselect, Tool::Lasso, Tool::Hand],
+        ),
+        (
+            "Draw",
+            &[
+                Tool::Pen,
+                Tool::Pencil,
+                Tool::Brush,
+                Tool::Eraser,
+                Tool::Knife,
+            ],
+        ),
+        (
+            "Shapes",
+            &[Tool::Line, Tool::Rectangle, Tool::Oval, Tool::Polygon],
+        ),
+        (
+            "Paint",
+            &[Tool::Bucket, Tool::Eyedropper, Tool::Text, Tool::Rig],
+        ),
+    ];
+    let tray_bg = crate::ui::chrome(ui.ctx()).deep_flat;
+    let tray_border = app.settings.theme.stroke_dark.to_color32();
+    let dim = app.settings.theme.text_dim.to_color32();
+    let show_labels = ui.available_width() >= 76.0;
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 5.0);
+        for (title, tools) in TRAYS {
+            egui::Frame::none()
+                .fill(tray_bg)
+                .stroke(Stroke::new(1.0_f32, tray_border))
+                .rounding(2.0)
+                .inner_margin(egui::Margin::same(4.0))
+                .show(ui, |ui| {
+                    if show_labels {
+                        ui.label(egui::RichText::new(*title).small().color(dim));
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+                        for &tool in *tools {
+                            render_tool_button(app, ui, tool);
+                        }
+                    });
+                });
+        }
+        egui::Frame::none()
+            .fill(tray_bg)
+            .stroke(Stroke::new(1.0_f32, tray_border))
+            .rounding(2.0)
+            .inner_margin(egui::Margin::same(5.0))
+            .show(ui, |ui| {
+                render_paint_section(app, ui);
+            });
+        if raster {
+            egui::Frame::none()
+                .fill(tray_bg)
+                .stroke(Stroke::new(1.0_f32, tray_border))
+                .rounding(2.0)
+                .inner_margin(egui::Margin::same(4.0))
+                .show(ui, |ui| {
+                    if show_labels {
+                        ui.label(egui::RichText::new("Raster").small().color(dim));
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+                        for tool in crate::raster::RasterTool::ALL {
+                            render_raster_button(app, ui, tool);
+                        }
+                    });
+                });
+        }
+        if three {
+            egui::Frame::none()
+                .fill(tray_bg)
+                .stroke(Stroke::new(1.0_f32, tray_border))
+                .rounding(2.0)
+                .inner_margin(egui::Margin::same(4.0))
+                .show(ui, |ui| {
+                    if show_labels {
+                        ui.label(egui::RichText::new("3D").small().color(dim));
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+                        for tool in crate::tools3d::Tool3d::ALL {
+                            render_tool3d_button(app, ui, tool);
+                        }
+                    });
+                });
+        }
+    });
+}
+
+/// Studio tool dock showing crisp icons alongside short tool labels when wide enough,
+/// falling back cleanly to compact icon tiles when docked into a narrow strip.
+fn render_labeled_dock(app: &mut EditorApp, ui: &mut Ui, raster: bool, three: bool) {
+    const GROUPS: &[(&str, &[Tool])] = &[
+        (
+            "Select",
+            &[Tool::Select, Tool::Subselect, Tool::Lasso, Tool::Hand],
+        ),
+        (
+            "Draw",
+            &[
+                Tool::Pen,
+                Tool::Pencil,
+                Tool::Brush,
+                Tool::Eraser,
+                Tool::Knife,
+            ],
+        ),
+        (
+            "Shapes",
+            &[Tool::Line, Tool::Rectangle, Tool::Oval, Tool::Polygon],
+        ),
+        (
+            "Paint",
+            &[Tool::Bucket, Tool::Eyedropper, Tool::Text, Tool::Rig],
+        ),
+    ];
+    let wide = ui.available_width() >= 104.0;
+    let two_cols = ui.available_width() >= 200.0;
+    let dim = app.settings.theme.text_dim.to_color32();
+    let text = app.settings.theme.text.to_color32();
+    let accent = app.settings.theme.accent.to_color32();
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+        for (idx, (title, tools)) in GROUPS.iter().enumerate() {
+            if idx > 0 {
+                ui.add_space(2.0);
+                ui.separator();
+                ui.add_space(2.0);
+            }
+            if wide {
+                ui.label(egui::RichText::new(*title).small().color(dim));
+            }
+            if !wide {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
+                    for &tool in *tools {
+                        render_tool_button(app, ui, tool);
+                    }
+                });
+            } else if two_cols {
+                let chip_w = ((ui.available_width() - 4.0) * 0.5).max(88.0);
+                for pair in tools.chunks(2) {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+                        for &tool in pair {
+                            render_labeled_tool_chip(app, ui, tool, chip_w, text, accent);
+                        }
+                    });
+                }
+            } else {
+                let chip_w = ui.available_width().max(88.0);
+                for &tool in *tools {
+                    render_labeled_tool_chip(app, ui, tool, chip_w, text, accent);
+                }
+            }
+        }
+        ui.add_space(4.0);
+        ui.separator();
+        ui.add_space(4.0);
+        render_paint_section(app, ui);
+        if raster {
+            ui.add_space(4.0);
+            ui.separator();
+            if wide {
+                ui.label(egui::RichText::new("Raster").small().color(dim));
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+                for tool in crate::raster::RasterTool::ALL {
+                    render_raster_button(app, ui, tool);
+                }
+            });
+        }
+        if three {
+            ui.add_space(4.0);
+            ui.separator();
+            if wide {
+                ui.label(egui::RichText::new("3D").small().color(dim));
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+                for tool in crate::tools3d::Tool3d::ALL {
+                    render_tool3d_button(app, ui, tool);
+                }
+            });
+        }
+    });
+}
+
+fn render_labeled_tool_chip(
+    app: &mut EditorApp,
+    ui: &mut Ui,
+    tool: Tool,
+    width: f32,
+    text: Color32,
+    accent: Color32,
+) {
+    let selected = app.session.current_tool == tool
+        && !app.session.tools3d.active()
+        && !app.session.raster.active();
+    let height = if crate::touch::ENABLED { 34.0 } else { 24.0 };
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    response
+        .widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, selected, tool.label()));
+    if ui.is_rect_visible(rect) {
+        crate::ui::paint_control(ui, &response, rect.shrink(0.5), 5.0, selected);
+        let icon_rect =
+            Rect::from_center_size(pos2(rect.left() + 13.0, rect.center().y), vec2(15.0, 15.0));
+        let (primary, secondary) = tool_icon_colors(text, accent, selected);
+        draw_tool_icon(
+            ui.painter(),
+            icon_rect,
+            ToolIcon::for_tool(tool),
+            primary,
+            secondary,
+        );
+        let label_rect = Rect::from_min_max(
+            pos2(rect.left() + 24.0, rect.top()),
+            pos2(rect.right() - 4.0, rect.bottom()),
+        );
+        crate::ui::clipped_label(
+            ui.painter(),
+            label_rect,
+            tool.label(),
+            egui::FontId::proportional(11.5),
+            text,
+        );
+    }
+    let response = response.on_hover_text(
+        tool_shortcut(tool)
+            .map(|command| app.settings.hotkeys.hint(command, tool.label()))
+            .unwrap_or_else(|| tool.label().to_string()),
+    );
+    if response.clicked() {
+        app.queue(Action::SelectTool(tool));
+    }
+}
+
+/// Softly rounded elevated pill pods separating each tool group and the paint well.
+fn render_floating_pills(app: &mut EditorApp, ui: &mut Ui, raster: bool, three: bool) {
+    const PODS: &[&[Tool]] = &[
+        &[Tool::Select, Tool::Subselect, Tool::Lasso, Tool::Hand],
+        &[
+            Tool::Pen,
+            Tool::Pencil,
+            Tool::Brush,
+            Tool::Eraser,
+            Tool::Knife,
+        ],
+        &[Tool::Line, Tool::Rectangle, Tool::Oval, Tool::Polygon],
+        &[Tool::Bucket, Tool::Eyedropper, Tool::Text, Tool::Rig],
+    ];
+    let chrome = crate::ui::chrome(ui.ctx());
+    let pod_bg = crate::ui::blend(chrome.panel_flat, chrome.deep_flat, 0.45).gamma_multiply(0.76);
+    let pod_border = ui.visuals().widgets.noninteractive.bg_stroke.color;
+    let pod_frame = |ui: &mut Ui, add: &mut dyn FnMut(&mut Ui)| {
+        egui::Frame::none()
+            .fill(pod_bg)
+            .stroke(Stroke::new(1.0_f32, pod_border))
+            .rounding(10.0)
+            .inner_margin(egui::Margin::same(5.0))
+            .show(ui, |ui| add(ui));
+    };
+    ui.vertical_centered(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 6.0);
+        ui.add_space(2.0);
+        for tools in PODS {
+            pod_frame(ui, &mut |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+                    for &tool in *tools {
+                        render_tool_button(app, ui, tool);
+                    }
+                });
+            });
+        }
+        pod_frame(ui, &mut |ui| {
+            render_paint_section(app, ui);
+        });
+        if raster {
+            pod_frame(ui, &mut |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+                    for tool in crate::raster::RasterTool::ALL {
+                        render_raster_button(app, ui, tool);
+                    }
+                });
+            });
+        }
+        if three {
+            pod_frame(ui, &mut |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+                    for tool in crate::tools3d::Tool3d::ALL {
+                        render_tool3d_button(app, ui, tool);
+                    }
+                });
+            });
+        }
+        ui.add_space(4.0);
+    });
+}
+
+/// Swatch well with the three mini action buttons (default, swap, none)
+/// stacked cleanly underneath so they never poke out past narrow toolbars.
+fn render_paint_section(app: &mut EditorApp, ui: &mut Ui) {
+    ui.vertical_centered(|ui| {
+        ui.spacing_mut().item_spacing = vec2(2.0, 3.0);
+        render_paint_well(app, ui);
+        render_paint_buttons(app, ui);
+    });
+}
+
 /// Fill and stroke, Animate style: the fill a solid square, the stroke a
 /// hollow frame lower and to the right over it, the one being edited in
 /// front. Click either to pick its colour; a change paints the selection
@@ -142,7 +570,7 @@ pub fn render(app: &mut EditorApp, ui: &mut Ui) {
 fn render_paint_well(app: &mut EditorApp, ui: &mut Ui) {
     use crate::color_panel::{self as colors, Slot};
     let ctx = ui.ctx().clone();
-    let size = tool_button_size() + 4.0;
+    let size = (tool_button_size_for(ui).max(28.0) + 4.0).min(ui.available_width().max(24.0));
     let (rect, response) = ui.allocate_exact_size(vec2(size, size), Sense::click());
     let swatch = (size * 0.64).round();
     let fill_rect = Rect::from_min_size(rect.min + vec2(1.0, 1.0), vec2(swatch, swatch));
@@ -255,8 +683,12 @@ fn render_paint_well(app: &mut EditorApp, ui: &mut Ui) {
 fn render_paint_buttons(app: &mut EditorApp, ui: &mut Ui) {
     use crate::color_panel::{self as colors, Mini};
     let ctx = ui.ctx().clone();
-    let side = if crate::touch::ENABLED { 18.0 } else { 13.0 };
     let gap = 1.0;
+    let side = if crate::touch::ENABLED {
+        18.0
+    } else {
+        ((ui.available_width() - gap * 2.0) / 3.0).clamp(9.0, 13.0)
+    };
     let (row, _) = ui.allocate_exact_size(vec2(side * 3.0 + gap * 2.0, side), Sense::hover());
     for (index, mini) in Mini::ALL.into_iter().enumerate() {
         let rect = Rect::from_min_size(
@@ -320,7 +752,7 @@ fn paint_magnet(painter: &Painter, center: Pos2, radius: f32, color: Color32) {
 /// A 3D tool's button, styled like the 2D ones.
 fn render_tool3d_button(app: &mut EditorApp, ui: &mut Ui, tool: crate::tools3d::Tool3d) {
     let selected = app.session.tools3d.tool == Some(tool);
-    let size = tool_button_size();
+    let size = tool_button_size_for(ui);
     let (rect, response) = ui.allocate_exact_size(vec2(size, size), Sense::click());
     response
         .widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, selected, tool.label()));
@@ -352,7 +784,7 @@ fn render_tool3d_button(app: &mut EditorApp, ui: &mut Ui, tool: crate::tools3d::
 /// A raster tool's button, styled like the 2D ones.
 fn render_raster_button(app: &mut EditorApp, ui: &mut Ui, tool: crate::raster::RasterTool) {
     let selected = app.session.raster.tool == Some(tool);
-    let size = tool_button_size();
+    let size = tool_button_size_for(ui);
     let (rect, response) = ui.allocate_exact_size(vec2(size, size), Sense::click());
     response
         .widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, selected, tool.label()));
@@ -414,6 +846,7 @@ fn tool_shortcut(tool: Tool) -> Option<crate::hotkeys::ShortcutCommand> {
         Tool::Line => C::ToolLine,
         Tool::Rectangle => C::ToolRectangle,
         Tool::Oval => C::ToolOval,
+        Tool::Polygon => C::ToolPolygon,
         Tool::Bucket => C::ToolBucket,
         Tool::Eyedropper => C::ToolEyedropper,
         Tool::Text => C::ToolText,
@@ -421,12 +854,41 @@ fn tool_shortcut(tool: Tool) -> Option<crate::hotkeys::ShortcutCommand> {
     })
 }
 
-/// Tool buttons grow to fingertip size in the touch layout.
-fn tool_button_size() -> f32 {
+/// Tool buttons grow to fingertip size in the touch layout, and tighten up
+/// in Flash 2-column / Compact toolbar packs.
+fn tool_button_size_for(ui: &Ui) -> f32 {
     if crate::touch::ENABLED {
+        return crate::ui::TOUCH_CONTROL_SIZE;
+    }
+    match crate::ui::chrome(ui.ctx()).toolbar_style {
+        crate::settings::ToolbarStyle::CompactStrip => 25.0,
+        crate::settings::ToolbarStyle::ClassicTwoColumn => {
+            let width = ui.max_rect().width();
+            if classic_columns(width) == 2 {
+                ((width - 2.0) * 0.5).floor().min(28.0)
+            } else {
+                width.clamp(20.0, 28.0)
+            }
+        }
+        crate::settings::ToolbarStyle::Auto
+        | crate::settings::ToolbarStyle::FramedRack
+        | crate::settings::ToolbarStyle::LabeledDock
+        | crate::settings::ToolbarStyle::FloatingPills => {
+            ui.max_rect().width().clamp(20.0, TOOL_BUTTON_SIZE)
+        }
+    }
+}
+
+fn classic_columns(width: f32) -> usize {
+    let minimum = if crate::touch::ENABLED {
         crate::ui::TOUCH_CONTROL_SIZE
     } else {
-        TOOL_BUTTON_SIZE
+        20.0
+    };
+    if width >= minimum * 2.0 + 2.0 {
+        2
+    } else {
+        1
     }
 }
 
@@ -438,7 +900,7 @@ fn tool_button(
     _panel: Color32,
     accent: Color32,
 ) -> Response {
-    let size = tool_button_size();
+    let size = tool_button_size_for(ui);
     let (rect, response) = ui.allocate_exact_size(vec2(size, size), Sense::click());
     response.widget_info(|| {
         WidgetInfo::selected(
@@ -766,6 +1228,14 @@ fn draw_tool_icon(
         }
         ToolIcon::Oval => {
             fill(painter, c.ellipse(0.5, 0.5, 0.38, 0.29), glow, line);
+        }
+        ToolIcon::Polygon => {
+            let mut pts = Vec::with_capacity(5);
+            for i in 0..5 {
+                let a = -std::f32::consts::FRAC_PI_2 + (i as f32) * std::f32::consts::TAU / 5.0;
+                pts.push(c.point(0.5 + 0.38 * a.cos(), 0.52 + 0.36 * a.sin()));
+            }
+            fill(painter, pts, glow, line);
         }
         ToolIcon::Bucket => {
             // A pail tipped to the right, paint running from its lip.

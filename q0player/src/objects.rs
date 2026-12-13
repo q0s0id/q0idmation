@@ -7,7 +7,7 @@ use q0s_format::q0lang::runtime::{
     ExecutionReport, Runtime, RuntimeAction, RuntimeDiagnostic, RuntimeValue, TimelineTarget,
 };
 use q0s_format::raster::{
-    active_placement_states_at, active_placement_states_with,
+    active_placement_states_at, active_placement_states_with, placement_contains_point_with_cache,
     placement_instance_metrics_with_cache, runtime_instance_metrics_with_cache, LayerTimeline,
     RuntimeBoundsCache,
 };
@@ -238,6 +238,7 @@ impl ObjectWorld {
             (object.hovered
                 && object.runtime.as_ref().is_some_and(|runtime| {
                     runtime.listeners.contains_key("mouse.click")
+                        || runtime.listeners.contains_key("mouse.right")
                         || runtime.listeners.contains_key("mouse.down")
                 }))
                 || object.children.has_hovered_clickable()
@@ -511,6 +512,7 @@ impl ObjectPass<'_> {
                     || runtime.listeners.contains_key("time.tick")
                     || (mouse_inside
                         && (runtime.listeners.contains_key("mouse.click")
+                            || runtime.listeners.contains_key("mouse.right")
                             || runtime.listeners.contains_key("mouse.down")
                             || runtime.listeners.contains_key("mouse.up")
                             || runtime.listeners.contains_key("mouse.move")
@@ -548,6 +550,18 @@ impl ObjectPass<'_> {
                     && point.x <= bounds.right
                     && point.y >= bounds.top
                     && point.y <= bounds.bottom
+                    && placement_contains_point_with_cache(
+                        self.project,
+                        owner,
+                        placement,
+                        placed_at,
+                        resolved_fx,
+                        frame,
+                        local,
+                        point,
+                        scene,
+                        self.bounds,
+                    )
             });
             let local_pointer = pointer.and_then(|point| {
                 world_transform
@@ -594,7 +608,7 @@ impl ObjectPass<'_> {
                         }
                         let deliver = match event {
                             "mouse.click" => hovered && object.click_armed,
-                            "mouse.double" | "mouse.wheel" => hovered,
+                            "mouse.double" | "mouse.wheel" | "mouse.right" => hovered,
                             "mouse.down" => hovered,
                             "mouse.up" => hovered || object.captured,
                             "mouse.over" => hovered && !object.hovered,
@@ -782,7 +796,8 @@ impl ObjectPass<'_> {
                         self.diagnostic(&object.name, format!("unknown frame label: {target:?}"));
                     }
                 }
-                RuntimeAction::SceneSwitch { .. }
+                RuntimeAction::ScenePose { .. }
+                | RuntimeAction::SceneSwitch { .. }
                 | RuntimeAction::Physics(_)
                 | RuntimeAction::Particles(_)
                 | RuntimeAction::Light(_)

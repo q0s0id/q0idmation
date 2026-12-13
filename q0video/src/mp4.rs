@@ -707,33 +707,46 @@ pub fn rgba_to_nv12(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, Str
     }
     let mut output = vec![0_u8; pixels + pixels / 2];
     let width_usize = width as usize;
-    for y in 0..height as usize {
-        for x in 0..width_usize {
-            let source = (y * width_usize + x) * 4;
-            let r = i32::from(rgba[source]);
-            let g = i32::from(rgba[source + 1]);
-            let b = i32::from(rgba[source + 2]);
-            output[y * width_usize + x] = clamp_u8(((66 * r + 129 * g + 25 * b + 128) >> 8) + 16);
-        }
-    }
-    let uv_start = pixels;
-    for y in (0..height as usize).step_by(2) {
-        for x in (0..width_usize).step_by(2) {
-            let mut sum_u = 0_i32;
-            let mut sum_v = 0_i32;
-            for dy in 0..2 {
-                for dx in 0..2 {
-                    let source = ((y + dy) * width_usize + x + dx) * 4;
-                    let r = i32::from(rgba[source]);
-                    let g = i32::from(rgba[source + 1]);
-                    let b = i32::from(rgba[source + 2]);
-                    sum_u += ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
-                    sum_v += ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
-                }
-            }
-            let uv = uv_start + (y / 2) * width_usize + x;
-            output[uv] = clamp_u8((sum_u + 2) / 4);
-            output[uv + 1] = clamp_u8((sum_v + 2) / 4);
+    let height_usize = height as usize;
+    let (y_plane, uv_plane) = output.split_at_mut(pixels);
+    let row_stride = width_usize * 4;
+    for pair in 0..(height_usize / 2) {
+        let y0 = pair * 2;
+        let src0 = &rgba[y0 * row_stride..(y0 + 1) * row_stride];
+        let src1 = &rgba[(y0 + 1) * row_stride..(y0 + 2) * row_stride];
+        let (dst_y0, dst_y1) =
+            y_plane[y0 * width_usize..(y0 + 2) * width_usize].split_at_mut(width_usize);
+        let dst_uv = &mut uv_plane[pair * width_usize..(pair + 1) * width_usize];
+        for cx in 0..(width_usize / 2) {
+            let x = cx * 2;
+            let p0 = x * 4;
+            let p1 = p0 + 4;
+            let r00 = i32::from(src0[p0]);
+            let g00 = i32::from(src0[p0 + 1]);
+            let b00 = i32::from(src0[p0 + 2]);
+            let r01 = i32::from(src0[p1]);
+            let g01 = i32::from(src0[p1 + 1]);
+            let b01 = i32::from(src0[p1 + 2]);
+            let r10 = i32::from(src1[p0]);
+            let g10 = i32::from(src1[p0 + 1]);
+            let b10 = i32::from(src1[p0 + 2]);
+            let r11 = i32::from(src1[p1]);
+            let g11 = i32::from(src1[p1 + 1]);
+            let b11 = i32::from(src1[p1 + 2]);
+            dst_y0[x] = clamp_u8(((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16);
+            dst_y0[x + 1] = clamp_u8(((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16);
+            dst_y1[x] = clamp_u8(((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16);
+            dst_y1[x + 1] = clamp_u8(((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16);
+            let sum_u = (((-38 * r00 - 74 * g00 + 112 * b00 + 128) >> 8) + 128)
+                + (((-38 * r01 - 74 * g01 + 112 * b01 + 128) >> 8) + 128)
+                + (((-38 * r10 - 74 * g10 + 112 * b10 + 128) >> 8) + 128)
+                + (((-38 * r11 - 74 * g11 + 112 * b11 + 128) >> 8) + 128);
+            let sum_v = (((112 * r00 - 94 * g00 - 18 * b00 + 128) >> 8) + 128)
+                + (((112 * r01 - 94 * g01 - 18 * b01 + 128) >> 8) + 128)
+                + (((112 * r10 - 94 * g10 - 18 * b10 + 128) >> 8) + 128)
+                + (((112 * r11 - 94 * g11 - 18 * b11 + 128) >> 8) + 128);
+            dst_uv[x] = clamp_u8((sum_u + 2) >> 2);
+            dst_uv[x + 1] = clamp_u8((sum_v + 2) >> 2);
         }
     }
     Ok(output)

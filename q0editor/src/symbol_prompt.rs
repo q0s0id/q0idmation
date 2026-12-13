@@ -15,6 +15,8 @@ pub enum SymbolRequest {
     New,
     /// The selection turned into a symbol.
     Convert,
+    /// The selected timeline frames moved into a new symbol.
+    Q0rgify,
     /// An independent copy of the symbol placed at (timeline, layer, placement).
     Duplicate(u16, u16, usize),
 }
@@ -24,6 +26,7 @@ impl SymbolRequest {
         match self {
             Self::New => "New symbol",
             Self::Convert => "Convert to symbol",
+            Self::Q0rgify => "Q0rgify",
             Self::Duplicate(..) => "Duplicate symbol",
         }
     }
@@ -32,6 +35,7 @@ impl SymbolRequest {
         match self {
             Self::New => Action::AddQ0rg,
             Self::Convert => Action::ConvertSelectionToQ0rg,
+            Self::Q0rgify => Action::Q0rgifySelection,
             Self::Duplicate(q0rg_id, layer_id, placement) => {
                 Action::DuplicateSymbol(q0rg_id, layer_id, placement)
             }
@@ -82,6 +86,11 @@ pub(crate) fn open(app: &mut EditorApp, ctx: &Context, request: SymbolRequest) {
         app.session.status = "Convert to Symbol: select graphics or objects first".to_string();
         return;
     }
+    if request == SymbolRequest::Q0rgify && !app.can_q0rgify_timeline_selection() {
+        app.session.status =
+            "Q0rgify: select unlocked frames on at least one non-folder layer".to_string();
+        return;
+    }
     let project = &app.state.project;
     let next_id = project
         .q0rgs
@@ -94,7 +103,7 @@ pub(crate) fn open(app: &mut EditorApp, ctx: &Context, request: SymbolRequest) {
         SymbolRequest::Duplicate(q0rg_id, layer_id, placement) => {
             duplicate_source(app, q0rg_id, layer_id, placement)
         }
-        SymbolRequest::New | SymbolRequest::Convert => None,
+        SymbolRequest::New | SymbolRequest::Convert | SymbolRequest::Q0rgify => None,
     };
     // A duplicate starts from its original's name, made unique the way it
     // will be saved ("Walk" becomes "Walk #2").

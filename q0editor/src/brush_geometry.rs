@@ -24,14 +24,36 @@ pub(crate) fn flatten_segment(a: &Anchor, b: &Anchor, mut emit: impl FnMut(Vec2,
     if a.out_handle.is_none() && b.in_handle.is_none() {
         emit(a.point, b.point, 0.0, 1.0);
     } else {
-        cubic(a, b).for_each_flattened_with_t(FLATNESS, &mut |line, t| {
-            emit(
-                Vec2::new(line.from.x, line.from.y),
-                Vec2::new(line.to.x, line.to.y),
-                t.start,
-                t.end,
-            );
-        });
+        // Canonicalize flattening direction by endpoints so a shared curve on a
+        // brush stroke (forward) and the underlying fill it cuts (reversed)
+        // always subdivides into the exact same polyline vertices, preventing
+        // sliver/crescent seam gaps between adjacent fills.
+        let forward = (a.point.x, a.point.y) <= (b.point.x, b.point.y);
+        if forward {
+            cubic(a, b).for_each_flattened_with_t(FLATNESS, &mut |line, t| {
+                emit(
+                    Vec2::new(line.from.x, line.from.y),
+                    Vec2::new(line.to.x, line.to.y),
+                    t.start,
+                    t.end,
+                );
+            });
+        } else {
+            let mut pieces = Vec::new();
+            cubic(a, b)
+                .flip()
+                .for_each_flattened_with_t(FLATNESS, &mut |line, t| {
+                    pieces.push((
+                        Vec2::new(line.to.x, line.to.y),
+                        Vec2::new(line.from.x, line.from.y),
+                        1.0 - t.end,
+                        1.0 - t.start,
+                    ));
+                });
+            for (from, to, t0, t1) in pieces.into_iter().rev() {
+                emit(from, to, t0, t1);
+            }
+        }
     }
 }
 
@@ -126,10 +148,11 @@ impl BoundarySources {
         }
         let extent = (max[0] - min[0]).max(max[1] - min[1]);
         result.cell_size = (extent / (result.edges.len() as f64).sqrt()).max(0.01);
-        // Account only for f32/overlay rounding, never artistic simplification.
-        result.epsilon += min.into_iter().chain(max).map(f64::abs).fold(0.0, f64::max)
-            * f64::from(f32::EPSILON)
-            * 2.0;
+        // Account for f32 and i_overlay fixed-grid quantization (still orders of
+        // magnitude tighter than FLATNESS = 0.1) so smoothed strokes and the
+        // underlying fills they cut reconstruct the exact same cubic curves.
+        let max_abs = min.into_iter().chain(max).map(f64::abs).fold(0.0, f64::max);
+        result.epsilon = (extent * 1.0e-6).max(max_abs * 1.0e-6).max(5.0e-4);
         for (index, edge) in result.edges.iter().enumerate() {
             let first = result.cell(
                 f64::from(edge.a.x.min(edge.b.x)) - result.epsilon,
@@ -177,11 +200,13 @@ impl BoundarySources {
             let project = |p: Vec2| {
                 let dx = f64::from(edge.b.x) - f64::from(edge.a.x);
                 let dy = f64::from(edge.b.y) - f64::from(edge.a.y);
+                let edge_len = dx.hypot(dy);
+                let snap = (edge_len * 0.25).min(self.epsilon);
                 let x = f64::from(p.x) - f64::from(edge.a.x);
                 let y = f64::from(p.y) - f64::from(edge.a.y);
-                let t = if x.hypot(y) <= self.epsilon {
+                let t = if x.hypot(y) <= snap {
                     0.0
-                } else if (x - dx).hypot(y - dy) <= self.epsilon {
+                } else if (x - dx).hypot(y - dy) <= snap {
                     1.0
                 } else {
                     ((x * dx + y * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0)
@@ -296,7 +321,7 @@ impl BoundarySources {
             .collect();
         let joins = |a: Option<Span>, b: Option<Span>| {
             matches!((a, b), (Some(a), Some(b))
-            if a.segment == b.segment && (a.t1 - b.t0).abs() < 1.0e-5 && (a.t1 - a.t0) * (b.t1 - b.t0) > 0.0)
+            if a.segment == b.segment && (a.t1 - b.t0).abs() < 1.0e-3 && (a.t1 - a.t0) * (b.t1 - b.t0) > 0.0)
         };
         // Never leave an otherwise intact cubic split at the arbitrary ring start.
         let start = (0..points.len())
@@ -318,20 +343,39 @@ impl BoundarySources {
         }
         // A clipped cubic and its closing chord can form a valid two-segment
         // cap. Raw-fill consumers require at least three anchors: split that
-        // cubic exactly instead of dropping the cap on the next edit.
+        // cubic (or longest straight edge if unmatched) instead of dropping the
+        // piece and leaving a hole.
         while chunks.len() < 3 {
-            let (i, span) = chunks
+            if let Some((i, span)) = chunks
                 .iter()
                 .enumerate()
-                .find_map(|(i, (_, span))| span.map(|s| (i, s)))?;
-            let middle = (span.t0 + span.t1) * 0.5;
-            let source = &self.segments[span.segment];
-            let p = cubic(&source.start, &source.end).sample(middle);
-            chunks[i].1.as_mut().unwrap().t1 = middle;
-            chunks.insert(
-                i + 1,
-                (Vec2::new(p.x, p.y), Some(Span { t0: middle, ..span })),
-            );
+                .find_map(|(i, (_, span))| span.map(|s| (i, s)))
+            {
+                let middle = (span.t0 + span.t1) * 0.5;
+                let source = &self.segments[span.segment];
+                let p = cubic(&source.start, &source.end).sample(middle);
+                chunks[i].1.as_mut().unwrap().t1 = middle;
+                chunks.insert(
+                    i + 1,
+                    (Vec2::new(p.x, p.y), Some(Span { t0: middle, ..span })),
+                );
+            } else {
+                let i = (0..chunks.len()).max_by(|&a, &b| {
+                    let len = |idx: usize| {
+                        let p0 = chunks[idx].0;
+                        let p1 = chunks[(idx + 1) % chunks.len()].0;
+                        distance(p0, p1)
+                    };
+                    len(a).total_cmp(&len(b))
+                })?;
+                let p0 = chunks[i].0;
+                let p1 = chunks[(i + 1) % chunks.len()].0;
+                if distance(p0, p1) <= 1.0e-6 {
+                    return None;
+                }
+                let mid = Vec2::new((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5);
+                chunks.insert(i + 1, (mid, None));
+            }
         }
         let endpoint = |span: Span, t: f32| {
             let source = &self.segments[span.segment];

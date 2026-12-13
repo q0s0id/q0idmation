@@ -70,63 +70,242 @@ struct ActiveVideoTexture {
     last_used: u64,
 }
 
+/// Convert sRGB-premultiplied RGBA bytes into an `egui::ColorImage` with zero
+/// floating-point math.
+pub(crate) fn premul_rgba_to_color_image(width: usize, height: usize, premul: &[u8]) -> ColorImage {
+    let pixels: Vec<Color32> = premul
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&[r, g, b, a]| Color32::from_rgba_premultiplied(r, g, b, a))
+        .collect();
+    ColorImage {
+        size: [width, height],
+        pixels,
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
+const Q0V_PREFETCH_MAX_FRAMES: usize = 16;
+#[cfg(not(target_arch = "wasm32"))]
+const Q0V_PREFETCH_MAX_BYTES: usize = 160 * 1024 * 1024;
+
+#[cfg(not(target_arch = "wasm32"))]
+struct Q0vDecodeJob {
+    media: std::sync::Arc<q0video::q0v::Q0vFile>,
+    frame: usize,
+    active: std::sync::Weak<std::sync::atomic::AtomicBool>,
+    result: std::sync::mpsc::SyncSender<Option<ColorImage>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_q0v_decode_job(job: Q0vDecodeJob) {
+    if !job
+        .active
+        .upgrade()
+        .is_some_and(|active| active.load(std::sync::atomic::Ordering::Relaxed))
+    {
+        return;
+    }
+    let image = job
+        .media
+        .decode_frame_premul_rgba(job.frame)
+        .ok()
+        .map(|premul| {
+            premul_rgba_to_color_image(
+                job.media.spec.width as usize,
+                job.media.spec.height as usize,
+                &premul,
+            )
+        });
+    let _ = job.result.try_send(image);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn q0v_png_decode_sender() -> Option<&'static std::sync::mpsc::SyncSender<Q0vDecodeJob>> {
+    static SENDER: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<Q0vDecodeJob>>> =
+        std::sync::OnceLock::new();
+    SENDER
+        .get_or_init(|| {
+            let (sender, receiver) =
+                std::sync::mpsc::sync_channel::<Q0vDecodeJob>(Q0V_PREFETCH_MAX_FRAMES * 2);
+            let receiver = std::sync::Arc::new(std::sync::Mutex::new(receiver));
+            let workers = std::thread::available_parallelism()
+                .map_or(1, |count| count.get().saturating_sub(1).clamp(1, 4));
+            let mut started = 0;
+            for worker in 0..workers {
+                let receiver = std::sync::Arc::clone(&receiver);
+                if std::thread::Builder::new()
+                    .name(format!("q0player-q0v-png-{worker}"))
+                    .spawn(move || loop {
+                        let job = match receiver.lock() {
+                            Ok(receiver) => match receiver.recv() {
+                                Ok(job) => job,
+                                Err(_) => break,
+                            },
+                            Err(_) => break,
+                        };
+                        run_q0v_decode_job(job);
+                    })
+                    .is_ok()
+                {
+                    started += 1;
+                }
+            }
+            (started > 0).then_some(sender)
+        })
+        .as_ref()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn q0v_gop_decode_senders() -> &'static [std::sync::mpsc::SyncSender<Q0vDecodeJob>] {
+    static SENDERS: std::sync::OnceLock<Vec<std::sync::mpsc::SyncSender<Q0vDecodeJob>>> =
+        std::sync::OnceLock::new();
+    SENDERS
+        .get_or_init(|| {
+            let cores = std::thread::available_parallelism().map_or(1, |count| count.get());
+            let slots = q0video::h264::H264_DECODER_SLOTS;
+            let desired = if cores >= 6 && slots >= 4 {
+                4
+            } else if cores >= 3 && slots >= 2 {
+                2
+            } else {
+                1
+            };
+            let mut senders = Vec::with_capacity(desired);
+            for worker in 0..desired {
+                let (sender, receiver) = std::sync::mpsc::sync_channel::<Q0vDecodeJob>(32);
+                if std::thread::Builder::new()
+                    .name(format!("q0player-q0v-h264-{worker}"))
+                    .spawn(move || {
+                        while let Ok(job) = receiver.recv() {
+                            run_q0v_decode_job(job);
+                        }
+                    })
+                    .is_ok()
+                {
+                    senders.push(sender);
+                }
+            }
+            senders
+        })
+        .as_slice()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct Q0vPendingFrame {
+    result: std::sync::mpsc::Receiver<Option<ColorImage>>,
+    active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    bytes: usize,
+    cancel_on_drop: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for Q0vPendingFrame {
+    fn drop(&mut self) {
+        if self.cancel_on_drop {
+            self.active
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct Q0vReadyFrame {
+    image: Option<ColorImage>,
+    last_used: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
 struct Q0vPrefetcher {
-    tx: std::sync::mpsc::SyncSender<(usize, usize, std::sync::Arc<q0video::q0v::Q0vFile>)>,
-    ready: std::sync::Arc<std::sync::Mutex<HashMap<(usize, usize), ColorImage>>>,
-    pending: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<(usize, usize)>>>,
+    pending: HashMap<(usize, usize), Q0vPendingFrame>,
+    ready: HashMap<(usize, usize), Q0vReadyFrame>,
+    serial: u64,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Q0vPrefetcher {
     fn spawn() -> Self {
-        let (tx, rx) =
-            std::sync::mpsc::sync_channel::<(usize, usize, std::sync::Arc<q0video::q0v::Q0vFile>)>(
-                8,
-            );
-        let ready = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
-        let pending = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
-        let worker_ready = std::sync::Arc::clone(&ready);
-        let worker_pending = std::sync::Arc::clone(&pending);
-        let _ = std::thread::Builder::new()
-            .name("q0player-q0v-prefetch".to_string())
-            .spawn(move || {
-                while let Ok((source, frame_index, media)) = rx.recv() {
-                    let key = (source, frame_index);
-                    let already = worker_ready
-                        .lock()
-                        .map(|guard| guard.contains_key(&key))
-                        .unwrap_or(false);
-                    if !already {
-                        if let Ok(rgba) = media.decode_frame_rgba(frame_index) {
-                            let image = ColorImage::from_rgba_unmultiplied(
-                                [media.spec.width as usize, media.spec.height as usize],
-                                &rgba,
-                            );
-                            if let Ok(mut guard) = worker_ready.lock() {
-                                if guard.len() >= 8 {
-                                    if let Some(evict) = guard.keys().next().copied() {
-                                        guard.remove(&evict);
-                                    }
-                                }
-                                guard.insert(key, image);
-                            }
-                        }
-                    }
-                    if let Ok(mut guard) = worker_pending.lock() {
-                        guard.remove(&key);
-                    }
-                }
-            });
-        Self { tx, ready, pending }
+        Self::default()
     }
 
-    fn take(&self, source: usize, frame_index: usize) -> Option<ColorImage> {
-        self.ready.lock().ok()?.remove(&(source, frame_index))
+    fn look_ahead(media: &q0video::q0v::Q0vFile) -> usize {
+        let Some(bytes) = u64::from(media.spec.width)
+            .checked_mul(u64::from(media.spec.height))
+            .and_then(|pixels| pixels.checked_mul(4))
+        else {
+            return 0;
+        };
+        let memory_frames = (Q0V_PREFETCH_MAX_BYTES as u64)
+            .checked_div(bytes)
+            .unwrap_or(0);
+        let max_horizon = match media.video_codec() {
+            q0video::q0v::VideoCodec::Png => 6,
+            q0video::q0v::VideoCodec::H264 | q0video::q0v::VideoCodec::H264Alpha => 12,
+        };
+        memory_frames
+            .min(max_horizon)
+            .min(Q0V_PREFETCH_MAX_FRAMES as u64) as usize
+    }
+
+    fn poll(&mut self) {
+        let mut complete = Vec::new();
+        self.pending
+            .retain(|key, pending| match pending.result.try_recv() {
+                Ok(image) => {
+                    complete.push((*key, image));
+                    false
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => true,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => false,
+            });
+        for (key, image) in complete {
+            self.serial = self.serial.wrapping_add(1);
+            self.ready.insert(
+                key,
+                Q0vReadyFrame {
+                    image,
+                    last_used: self.serial,
+                },
+            );
+        }
+    }
+
+    fn prune_outside_window(&mut self, source: usize, current_frame: usize, ahead: usize) {
+        let max_frame = current_frame.saturating_add(ahead.saturating_add(2));
+        self.pending
+            .retain(|&(a, f), _| a != source || (f >= current_frame && f <= max_frame));
+        self.ready
+            .retain(|&(a, f), _| a != source || (f >= current_frame && f <= max_frame));
+    }
+
+    fn take_or_wait(&mut self, source: usize, frame_index: usize) -> Option<Option<ColorImage>> {
+        if let Some(ready) = self.ready.remove(&(source, frame_index)) {
+            return Some(ready.image);
+        }
+        if let Some(mut pending) = self.pending.remove(&(source, frame_index)) {
+            pending.cancel_on_drop = false;
+            return pending.result.recv().ok();
+        }
+        None
+    }
+
+    fn reserved_bytes(&self) -> usize {
+        self.pending
+            .values()
+            .map(|frame| frame.bytes)
+            .sum::<usize>()
+            + self
+                .ready
+                .values()
+                .filter_map(|frame| frame.image.as_ref())
+                .map(|image| image.pixels.len() * std::mem::size_of::<Color32>())
+                .sum::<usize>()
     }
 
     fn enqueue(
-        &self,
+        &mut self,
         source: usize,
         frame_index: usize,
         media: &std::sync::Arc<q0video::q0v::Q0vFile>,
@@ -135,39 +314,72 @@ impl Q0vPrefetcher {
             return;
         }
         let key = (source, frame_index);
-        if self
-            .ready
-            .lock()
-            .map(|guard| guard.contains_key(&key))
-            .unwrap_or(false)
-        {
+        if self.pending.contains_key(&key) || self.ready.contains_key(&key) {
             return;
         }
-        if let Ok(mut pending) = self.pending.lock() {
-            if !pending.insert(key) {
+        let Some(bytes) = u64::from(media.spec.width)
+            .checked_mul(u64::from(media.spec.height))
+            .and_then(|pixels| pixels.checked_mul(4))
+        else {
+            return;
+        };
+        let Ok(bytes) = usize::try_from(bytes) else {
+            return;
+        };
+        if bytes > Q0V_PREFETCH_MAX_BYTES {
+            return;
+        }
+        while self.pending.len() + self.ready.len() >= Q0V_PREFETCH_MAX_FRAMES
+            || self.reserved_bytes().saturating_add(bytes) > Q0V_PREFETCH_MAX_BYTES
+        {
+            let Some(oldest) = self
+                .ready
+                .iter()
+                .min_by_key(|(_, frame)| frame.last_used)
+                .map(|(key, _)| *key)
+            else {
                 return;
-            }
-        } else {
-            return;
+            };
+            self.ready.remove(&oldest);
         }
-        if self
-            .tx
-            .try_send((source, frame_index, std::sync::Arc::clone(media)))
-            .is_err()
-        {
-            if let Ok(mut pending) = self.pending.lock() {
-                pending.remove(&key);
+        let sender = match media.video_codec() {
+            q0video::q0v::VideoCodec::Png => q0v_png_decode_sender(),
+            q0video::q0v::VideoCodec::H264 | q0video::q0v::VideoCodec::H264Alpha => {
+                let senders = q0v_gop_decode_senders();
+                if senders.is_empty() {
+                    None
+                } else {
+                    Some(&senders[media.gop_index(frame_index) % senders.len()])
+                }
             }
+        };
+        let Some(sender) = sender else {
+            return;
+        };
+        let (result, receiver) = std::sync::mpsc::sync_channel(1);
+        let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let job = Q0vDecodeJob {
+            media: std::sync::Arc::clone(media),
+            frame: frame_index,
+            active: std::sync::Arc::downgrade(&active),
+            result,
+        };
+        if sender.try_send(job).is_ok() {
+            self.pending.insert(
+                key,
+                Q0vPendingFrame {
+                    result: receiver,
+                    active,
+                    bytes,
+                    cancel_on_drop: true,
+                },
+            );
         }
     }
 
-    fn clear(&self) {
-        if let Ok(mut ready) = self.ready.lock() {
-            ready.clear();
-        }
-        if let Ok(mut pending) = self.pending.lock() {
-            pending.clear();
-        }
+    fn clear(&mut self) {
+        self.pending.clear();
+        self.ready.clear();
     }
 }
 
@@ -552,7 +764,7 @@ impl TextureCache {
         self.masked_q0rg_frames.clear();
         self.q0v_media.clear();
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(prefetch) = self.q0v_prefetch.as_ref() {
+        if let Some(prefetch) = self.q0v_prefetch.as_mut() {
             prefetch.clear();
         }
         self.fx_placement_textures.clear();
@@ -1680,6 +1892,10 @@ fn collect_solid_q0rg(
         for active in active {
             let placement = &layer.placements[active.index];
             let mut visual = active.fx;
+            visual.opacity *= scene.instance_alpha(InstanceKey::new(owner, placement.instance_id));
+            if visual.opacity <= 1.0e-6 {
+                continue;
+            }
             visual.tint = None;
             if !visual.is_identity() {
                 return false;
@@ -2027,13 +2243,15 @@ fn paint_q0rg(
             continue;
         }
         let shape_morph = active_morph(project, layer, local_frame, &active);
-        for active in active {
-            if active.fx.opacity <= 1.0e-6 {
-                continue;
-            }
+        for mut active in active {
             let Some(placement) = layer.placements.get(active.index) else {
                 continue;
             };
+            active.fx.opacity *=
+                scene_state.instance_alpha(InstanceKey::new(q0rg_id, placement.instance_id));
+            if active.fx.opacity <= 1.0e-6 {
+                continue;
+            }
             let authored_affine = rig_pose
                 .as_ref()
                 .and_then(|pose| pose.binding_transform(placement.instance_id))
@@ -2692,8 +2910,8 @@ fn bitmap_texture(
 
 /// The texture of the video frame `elapsed_host_frames` into the clip, with
 /// the clip's size. Reuses one GPU texture per clip (`glTexSubImage2D`) and
-/// prefetches the next 2 frames on a background thread so PNG decoding never
-/// stalls playback.
+/// prefetches upcoming frames across GOP-sharded background workers so video
+/// decoding never stalls playback.
 fn video_frame_texture(
     cache: &mut TextureCache,
     ctx: &Context,
@@ -2714,11 +2932,13 @@ fn video_frame_texture(
     let frame_nr = ctx.frame_nr();
 
     #[cfg(not(target_arch = "wasm32"))]
-    {
+    let ahead = {
+        let ahead = Q0vPrefetcher::look_ahead(&media);
         let prefetch = cache.q0v_prefetch.get_or_insert_with(Q0vPrefetcher::spawn);
-        prefetch.enqueue(source, frame_index + 1, &media);
-        prefetch.enqueue(source, frame_index + 2, &media);
-    }
+        prefetch.poll();
+        prefetch.prune_outside_window(source, frame_index, ahead);
+        ahead
+    };
 
     // Reuse one texture handle per clip across sequential frames; only split
     // into a separate slot if two placements show different frames of the same
@@ -2730,84 +2950,85 @@ fn video_frame_texture(
         _ => source,
     };
 
-    if let Some(cached) = cache.by_q0v_clip.get_mut(&slot_key) {
-        cached.last_used = frame_nr;
-        if cached.frame_index == frame_index {
-            return Some((cached.texture.clone(), size.0, size.1));
-        }
+    let fetch_frame_image = |cache: &mut TextureCache| -> Option<ColorImage> {
         #[cfg(not(target_arch = "wasm32"))]
         let prefetched = cache
             .q0v_prefetch
-            .as_ref()
-            .and_then(|prefetch| prefetch.take(source, frame_index));
+            .as_mut()
+            .and_then(|prefetch| prefetch.take_or_wait(source, frame_index));
         #[cfg(target_arch = "wasm32")]
-        let prefetched: Option<ColorImage> = None;
+        let prefetched: Option<Option<ColorImage>> = None;
 
-        let image = match prefetched {
+        match prefetched {
             Some(image) => image,
             None => {
-                let rgba = media.decode_frame_rgba(frame_index).ok()?;
-                ColorImage::from_rgba_unmultiplied(
-                    [media.spec.width as usize, media.spec.height as usize],
-                    &rgba,
-                )
+                let premul = media.decode_frame_premul_rgba(frame_index).ok()?;
+                Some(premul_rgba_to_color_image(
+                    media.spec.width as usize,
+                    media.spec.height as usize,
+                    &premul,
+                ))
             }
-        };
-        let bytes = image.pixels.len() * std::mem::size_of::<Color32>();
-        let cached = cache.by_q0v_clip.get_mut(&slot_key)?;
-        cached.texture.set(image, TextureOptions::LINEAR);
-        cached.frame_index = frame_index;
-        cached.bytes = bytes;
-        cached.last_used = frame_nr;
-        return Some((cached.texture.clone(), size.0, size.1));
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    let prefetched = cache
-        .q0v_prefetch
-        .as_ref()
-        .and_then(|prefetch| prefetch.take(source, frame_index));
-    #[cfg(target_arch = "wasm32")]
-    let prefetched: Option<ColorImage> = None;
-
-    let image = match prefetched {
-        Some(image) => image,
-        None => {
-            let rgba = media.decode_frame_rgba(frame_index).ok()?;
-            ColorImage::from_rgba_unmultiplied(
-                [media.spec.width as usize, media.spec.height as usize],
-                &rgba,
-            )
         }
     };
-    let bytes = image.pixels.len() * std::mem::size_of::<Color32>();
-    let texture = ctx.load_texture(
-        format!("q0player_q0v_clip_{slot_key}"),
-        image,
-        TextureOptions::LINEAR,
-    );
-    cache.by_q0v_clip.insert(
-        slot_key,
-        ActiveVideoTexture {
-            frame_index,
-            texture: texture.clone(),
-            bytes,
-            last_used: frame_nr,
-        },
-    );
-    let mut total_bytes: usize = cache.by_q0v_clip.values().map(|frame| frame.bytes).sum();
-    while total_bytes > 128 * 1024 * 1024 || cache.by_q0v_clip.len() > 32 {
-        let oldest = cache
-            .by_q0v_clip
-            .iter()
-            .filter(|(_, frame)| frame.last_used != frame_nr)
-            .min_by_key(|(_, frame)| frame.last_used)
-            .map(|(key, _)| *key);
-        let Some(oldest) = oldest else { break };
-        if let Some(frame) = cache.by_q0v_clip.remove(&oldest) {
-            total_bytes = total_bytes.saturating_sub(frame.bytes);
+
+    let texture = if let Some(cached) = cache.by_q0v_clip.get_mut(&slot_key) {
+        cached.last_used = frame_nr;
+        if cached.frame_index == frame_index {
+            cached.texture.clone()
+        } else {
+            let image = fetch_frame_image(cache)?;
+            let bytes = image.pixels.len() * std::mem::size_of::<Color32>();
+            let cached = cache.by_q0v_clip.get_mut(&slot_key)?;
+            cached.texture.set(image, TextureOptions::LINEAR);
+            cached.frame_index = frame_index;
+            cached.bytes = bytes;
+            cached.last_used = frame_nr;
+            cached.texture.clone()
+        }
+    } else {
+        let image = fetch_frame_image(cache)?;
+        let bytes = image.pixels.len() * std::mem::size_of::<Color32>();
+        let texture = ctx.load_texture(
+            format!("q0player_q0v_clip_{slot_key}"),
+            image,
+            TextureOptions::LINEAR,
+        );
+        cache.by_q0v_clip.insert(
+            slot_key,
+            ActiveVideoTexture {
+                frame_index,
+                texture: texture.clone(),
+                bytes,
+                last_used: frame_nr,
+            },
+        );
+        let mut total_bytes: usize = cache.by_q0v_clip.values().map(|frame| frame.bytes).sum();
+        while total_bytes > 128 * 1024 * 1024 || cache.by_q0v_clip.len() > 32 {
+            let oldest = cache
+                .by_q0v_clip
+                .iter()
+                .filter(|(_, frame)| frame.last_used != frame_nr)
+                .min_by_key(|(_, frame)| frame.last_used)
+                .map(|(key, _)| *key);
+            let Some(oldest) = oldest else { break };
+            if let Some(frame) = cache.by_q0v_clip.remove(&oldest) {
+                total_bytes = total_bytes.saturating_sub(frame.bytes);
+            }
+        }
+        texture
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(prefetch) = cache.q0v_prefetch.as_mut() {
+        for offset in 1..=ahead {
+            let next = frame_index.saturating_add(offset);
+            if next < media.frames.len() {
+                prefetch.enqueue(source, next, &media);
+            }
         }
     }
+
     Some((texture, size.0, size.1))
 }
 
@@ -3134,8 +3355,13 @@ fn collect_masked_layer(
     let active = active_states(project, cache, q0rg_id, layer, local_frame);
     let morph = active_morph(project, layer, local_frame, &active);
     let mut placements = Vec::new();
-    for active in active {
+    for mut active in active {
         let placement = layer.placements.get(active.index)?;
+        active.fx.opacity *=
+            scene_state.instance_alpha(InstanceKey::new(q0rg_id, placement.instance_id));
+        if active.fx.opacity <= 1.0e-6 {
+            continue;
+        }
         // Opacity/blending stay on the GPU; only unsupported symbol contents
         // are rasterized, in their own bounded tile.
         let mut plain = active.fx;

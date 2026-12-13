@@ -209,6 +209,7 @@ pub const BUILTIN_LIBRARIES: &[BuiltinLibrary] = &[
             "mouse.up",
             "mouse.move",
             "mouse.click",
+            "mouse.right",
             "mouse.double",
             "mouse.wheel",
             "mouse.over",
@@ -241,6 +242,11 @@ pub const BUILTIN_LIBRARIES: &[BuiltinLibrary] = &[
             "input.down",
             "input.action",
             "input.action_pressed",
+            "input.shift",
+            "input.ctrl",
+            "input.alt",
+            "key.down",
+            "key.up",
         ],
     },
     BuiltinLibrary {
@@ -257,6 +263,9 @@ pub const BUILTIN_LIBRARIES: &[BuiltinLibrary] = &[
             "player.width",
             "player.height",
             "q0scene.switch!",
+            "q0scene.pose!",
+            "q0scene.hit",
+            "q0scene.hide!",
         ],
     },
     BuiltinLibrary {
@@ -264,10 +273,14 @@ pub const BUILTIN_LIBRARIES: &[BuiltinLibrary] = &[
         symbols: &["time.dt", "time.tick"],
     },
     BuiltinLibrary {
+        name: "q0.data",
+        symbols: &["q0data.get", "q0data.set"],
+    },
+    BuiltinLibrary {
         name: "q0.math",
         symbols: &[
             "pi", "tau", "sin", "cos", "tan", "sqrt", "abs", "min", "max", "clamp", "lerp",
-            "floor", "ceil", "round",
+            "floor", "ceil", "round", "atan2",
         ],
     },
     BuiltinLibrary {
@@ -415,11 +428,14 @@ pub const HOST_FUNCTIONS: &[(&str, usize)] = &[
     ("q0layer.box", 5),
     ("q0layer.visible", 1),
     ("q0layer.count", 1),
+    ("q0scene.hit", 3),
+    ("q0data.get", 2),
+    ("q0data.set", 3),
 ];
 
 /// Whether `name` belongs to a host library's functions, known or not.
 pub fn is_host_function_name(name: &str) -> bool {
-    name.starts_with("q0layer.")
+    name == "q0scene.hit" || name.starts_with("q0layer.") || name.starts_with("q0data.")
 }
 
 /// `q0app.save!` and friends ride the window channel as `app.save`.
@@ -749,7 +765,7 @@ impl<'a> Parser<'a> {
             self.diagnostics.push(Diagnostic {
                 line: line_no,
                 message: format!(
-                    "unknown event `{event}`; events are time.tick and the q0.mouse ones"
+                    "unknown event `{event}`; expected time.tick, key.down, key.up or a mouse event"
                 ),
             });
         }
@@ -1227,7 +1243,7 @@ fn is_ident_continue(b: u8) -> bool {
 }
 
 fn is_event(src: &str) -> bool {
-    src == "time.tick"
+    matches!(src, "time.tick" | "key.down" | "key.up")
         || BUILTIN_LIBRARIES
             .iter()
             .find(|library| library.name == "q0.mouse")

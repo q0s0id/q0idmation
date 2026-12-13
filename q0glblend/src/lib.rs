@@ -1810,8 +1810,30 @@ pub fn paint_gradient_mesh_run(painter: &Painter, items: Vec<(Arc<Mesh>, Gradien
                         info.pixels_per_point,
                         info.screen_size_px,
                     );
+                    let mut blend_additive = false;
                     for (mesh, paint) in items.iter() {
-                        resources.draw_gradient(gl, mesh, paint);
+                        if paint.additive != blend_additive {
+                            blend_additive = paint.additive;
+                            gl.blend_func_separate(
+                                glow::ONE,
+                                if blend_additive {
+                                    glow::ONE
+                                } else {
+                                    glow::ONE_MINUS_SRC_ALPHA
+                                },
+                                glow::ONE_MINUS_DST_ALPHA,
+                                glow::ONE,
+                            );
+                        }
+                        resources.draw_gradient_raw(gl, mesh, paint);
+                    }
+                    if blend_additive {
+                        gl.blend_func_separate(
+                            glow::ONE,
+                            glow::ONE_MINUS_SRC_ALPHA,
+                            glow::ONE_MINUS_DST_ALPHA,
+                            glow::ONE,
+                        );
                     }
                 }
             });
@@ -2815,10 +2837,32 @@ impl GlResources {
         gl.uniform_1_i32(self.gradient_offscreen_uniform.as_ref(), 0);
     }
 
-    /// One mesh through the gradient program, which must be in use with its
-    /// target uniforms set. The mesh stays on the GPU between frames; only
-    /// its transform and colours are sent.
+    /// One mesh through the gradient program, switching blend mode for additive
+    /// paints and restoring standard premultiplied-alpha blending afterwards.
     unsafe fn draw_gradient(
+        &mut self,
+        gl: &glow::Context,
+        mesh: &Arc<Mesh>,
+        paint: &GradientMeshPaint,
+    ) {
+        if paint.additive {
+            gl.blend_func_separate(glow::ONE, glow::ONE, glow::ONE_MINUS_DST_ALPHA, glow::ONE);
+        }
+        self.draw_gradient_raw(gl, mesh, paint);
+        if paint.additive {
+            gl.blend_func_separate(
+                glow::ONE,
+                glow::ONE_MINUS_SRC_ALPHA,
+                glow::ONE_MINUS_DST_ALPHA,
+                glow::ONE,
+            );
+        }
+    }
+
+    /// One mesh through the gradient program, which must be in use with its
+    /// target uniforms and blend state already set. The mesh stays on the GPU
+    /// between frames; only its transform and colours are sent.
+    unsafe fn draw_gradient_raw(
         &mut self,
         gl: &glow::Context,
         mesh: &Arc<Mesh>,
@@ -4858,8 +4902,11 @@ void main() {
     vec4 color = u_uniform != 0 ? u_uniform_color : sample_gradient(t);
     color *= u_tint;
     color.rgb = color.rgb * u_color_scale + u_color_offset;
-    // q0/egui compositing is premultiplied-alpha; no alpha adds the light.
-    out_color = vec4(color.rgb * color.a, u_additive != 0 ? 0.0 : color.a);
+    // q0/egui compositing is premultiplied-alpha; additive light switches the
+    // RGB blend factor to (ONE, ONE) while keeping Porter-Duff alpha coverage
+    // (ONE_MINUS_DST_ALPHA, ONE) so transparent offscreen effect groups (glow,
+    // blur, opacity) still receive the particle's real alpha.
+    out_color = vec4(color.rgb * color.a, color.a);
 }
 "#;
     let vertex = gl

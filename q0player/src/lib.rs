@@ -811,6 +811,40 @@ impl Player {
             || self.has_autonomous_objects()
     }
 
+    pub fn script_value(&self, name: &str) -> Option<&RuntimeValue> {
+        self.q0lang.as_ref()?.vars.get(name)
+    }
+
+    pub fn listens_for_keys(&self) -> bool {
+        self.q0lang.as_ref().is_some_and(|r| {
+            r.listeners.contains_key("key.down") || r.listeners.contains_key("key.up")
+        })
+    }
+
+    pub fn set_modifiers(&mut self, shift: bool, ctrl: bool, alt: bool) {
+        if let Some(runtime) = self.q0lang.as_mut() {
+            for (key, value) in [
+                ("input.shift", shift),
+                ("input.ctrl", ctrl),
+                ("input.alt", alt),
+            ] {
+                runtime.vars.insert(key.into(), RuntimeValue::Bool(value));
+            }
+        }
+    }
+
+    pub fn dispatch_key_event(&mut self, key: &str, pressed: bool) {
+        let event = if pressed { "key.down" } else { "key.up" };
+        if self
+            .q0lang
+            .as_ref()
+            .is_some_and(|r| r.listeners.contains_key(event))
+        {
+            self.sync_q0lang_host_globals();
+            self.dispatch_stage_event(event, &[RuntimeValue::String(key.to_ascii_lowercase())]);
+        }
+    }
+
     /// Feed a stage-space pointer event into q0lang. Mouse coordinates are
     /// exposed through `mouse.*` globals; every mouse handler receives one
     /// `target` argument (`"stage"` for the root runtime, object name for
@@ -848,10 +882,15 @@ impl Player {
                 RuntimeValue::Number(f64::from(wheel_y)),
             );
         }
+        self.dispatch_stage_event(event, &stage_args);
+        self.dispatch_object_pointer(event, &stage_args);
+    }
+
+    fn dispatch_stage_event(&mut self, event: &str, args: &[RuntimeValue]) {
         let report = self.script_parts().map(|(runtime, mut host)| {
             runtime.dispatch_event_with_host(
                 event,
-                &stage_args,
+                args,
                 objects::OBJECT_INSTRUCTION_BUDGET,
                 &mut host,
             )
@@ -865,7 +904,6 @@ impl Player {
             let mut transition_budget = MAX_FRAME_SCRIPT_TRANSITIONS;
             self.apply_q0lang_actions_with_budget(&report.actions, &mut transition_budget);
         }
-        self.dispatch_object_pointer(event, &stage_args);
     }
 
     /// `listen time.tick handler`: the movie's own handlers, once a tick,
@@ -985,6 +1023,19 @@ impl Player {
         }
         let rgba = media.decode_frame_rgba(*frame_index as usize).ok()?;
         Some((media.spec, rgba))
+    }
+
+    /// Decode the current q0v frame directly into sRGB-premultiplied RGBA
+    /// bytes matching `egui::Color32::from_rgba_unmultiplied` bit-for-bit.
+    pub fn q0v_current_frame_premul_rgba(&self) -> Option<(Q0vSpec, Vec<u8>)> {
+        let Inner::Q0v { media, frame_index } = &self.inner else {
+            return None;
+        };
+        if !media.spec.video {
+            return None;
+        }
+        let premul = media.decode_frame_premul_rgba(*frame_index as usize).ok()?;
+        Some((media.spec, premul))
     }
 
     pub fn q0v_audio_data(&self) -> Option<Q0vAudioData> {
@@ -1582,6 +1633,52 @@ impl Player {
                     }
                 }
                 RuntimeAction::ShellCommand { .. } => {}
+                RuntimeAction::ScenePose { instance, pose } => {
+                    use q0s_format::q0lang::runtime::InstanceRef;
+                    use q0s_format::v2::{InstanceKey, Target};
+                    let (Some(project), Some(owner)) =
+                        (self.project_v2(), self.current_entry_q0rg_id())
+                    else {
+                        continue;
+                    };
+                    let id = match instance {
+                        InstanceRef::Id(id) => Some(*id),
+                        InstanceRef::Name(name) => project
+                            .runtime
+                            .instance_names
+                            .iter()
+                            .find(|(key, value)| key.q0rg_id == owner && *value == name)
+                            .map(|(key, _)| key.instance_id),
+                    };
+                    let placement = id.and_then(|id| {
+                        project
+                            .q0rgs
+                            .iter()
+                            .find(|q| q.q0rg_id == owner)?
+                            .layers
+                            .iter()
+                            .flat_map(|l| &l.placements)
+                            .find(|p| p.instance_id == id)
+                    });
+                    let Some(p) = placement else {
+                        if self.initial_script_diagnostics.len() < objects::MAX_RUNTIME_DIAGNOSTICS
+                        {
+                            self.initial_script_diagnostics.push(RuntimeDiagnostic {
+                                line: 0,
+                                message: format!("unknown scene instance {instance:?}"),
+                            });
+                        }
+                        continue;
+                    };
+                    let key = InstanceKey::new(owner, p.instance_id);
+                    let mut pose = *pose;
+                    if let (Some(pose), Target::Q0rg(id)) = (&mut pose, p.target) {
+                        if let Some(q) = project.q0rgs.iter().find(|q| q.q0rg_id == id) {
+                            pose.frame = pose.frame.min(q.frame_count.saturating_sub(1));
+                        }
+                    }
+                    self.scene_runtime.set_pose(key, pose);
+                }
                 RuntimeAction::SceneSwitch { alias } => {
                     self.switch_to_bundled_scene(alias, transition_budget);
                 }
@@ -2354,7 +2451,7 @@ mod tests {
             .map(|value| value.display_lossy())
     }
 
-    fn q0s_v2_game_fixture(module_source: &str) -> Vec<u8> {
+    pub(super) fn q0s_v2_game_fixture(module_source: &str) -> Vec<u8> {
         use q0s_format::v2::{
             Anchor, Asset, FrameScript, InstanceKey, Layer, Path, Placement, ProjectDependencyKind,
             ProjectDependencyNode, ProjectDependencySource, ProjectMeta, ProjectV2, Q0rg, Rgba,
@@ -3128,6 +3225,75 @@ pb func update current_vy {
         player.tick(1.0 / 24.0);
         assert_eq!(player.current_frame(), 1);
         assert_eq!(runtime_var(&player, "result").as_deref(), Some("10"));
+        assert!(player.initial_script_diagnostics().is_empty());
+    }
+
+    #[test]
+    fn stage_pose_picks_the_mirrored_frame_and_handles_secondary_input() {
+        use q0s_format::v2::{Asset, BitmapAsset, InstanceKey, Target};
+        let mut project = q0s_format::parse_q0s_v2(&q0s_v2_game_fixture("")).unwrap();
+        project.runtime.frame_scripts.clear();
+        project.runtime.project_graph.nodes.clear();
+        project.assets.push(Asset::Bitmap(BitmapAsset {
+            asset_id: 2,
+            width: 2,
+            height: 1,
+            rgba: vec![255, 0, 0, 255, 0, 0, 0, 0].into(),
+        }));
+        let child = &mut project.q0rgs[1];
+        child.frame_count = 2;
+        let mut bitmap = child.layers[0].placements[0].clone();
+        bitmap.instance_id = 23;
+        bitmap.frame = 1;
+        bitmap.target = Target::Asset(2);
+        child.layers[0].placements.push(bitmap);
+        let mut other = project.q0rgs[0].layers[0].placements[0].clone();
+        other.instance_id = 12;
+        project.q0rgs[0].layers[0].placements.push(other);
+        project.q0rgs[0].script = r#"import q0.input
+import q0.mouse
+import q0.scene
+q0scene.pose! "player", 40, 20, -10, 10, 0, 1, 1
+q0scene.pose! 12, 55, 40, 1, 1, 0, 0, 1
+pb func right target {
+  game.hit = q0scene.hit(11, mouse.x, mouse.y)
+}
+pb func pressed key {
+  game.key = key
+  if input.ctrl {
+    q0scene.hide! 11
+  }
+}
+listen mouse.right right
+listen key.down pressed"#
+            .into();
+        let mut player = Player::from_project_v2(project).unwrap();
+        player.tick(1.0 / 24.0);
+        let mut pixels = vec![0; 100 * 100 * 4];
+        player.render_with_quality(&mut pixels, 100, 100, 1);
+        let pixel = |x: usize, y: usize| (x + y * 100) * 4;
+        assert_eq!(pixels[pixel(35, 25) + 1], 0);
+        assert_eq!(pixels[pixel(25, 25) + 1], 255);
+        assert_eq!(pixels[pixel(60, 45)], 0);
+        for (x, expected) in [(25., false), (35., true)] {
+            player.dispatch_pointer_event("mouse.right", x, 25., true, 0., 0.);
+            assert_eq!(
+                player.script_value("game.hit"),
+                Some(&RuntimeValue::Bool(expected))
+            );
+        }
+        player.set_modifiers(false, true, false);
+        player.dispatch_key_event("F2", true);
+        assert_eq!(runtime_var(&player, "game.key").as_deref(), Some("f2"));
+        assert_eq!(
+            player
+                .scene_runtime()
+                .instance_alpha(InstanceKey::new(1, 11)),
+            0.
+        );
+        player.render_with_quality(&mut pixels, 100, 100, 1);
+        assert_eq!(pixels[pixel(35, 25) + 1], 255);
+        assert_eq!(pixels[pixel(60, 45)], 0);
         assert!(player.initial_script_diagnostics().is_empty());
     }
 
@@ -4756,6 +4922,273 @@ window.x = window.x + 30
             warm_times[0].3,
             warm_times[0].0,
             textures.summary(),
+        );
+    }
+
+    #[test]
+    fn bitmap_button_hits_only_nonzero_alpha_pixels_and_ignores_q0rg_opacity() {
+        use q0s_format::v2::{
+            Anchor, Asset, BitmapAsset, Layer, Path, Placement, PlacementFx, ProjectMeta,
+            ProjectV2, Q0rg, Rgba, Target, Transform2D, Tween, Vec2, VectorAsset,
+        };
+
+        // 20x20 bitmap:
+        // - top-left  (0..10, 0..10): alpha == 0 (completely transparent)
+        // - top-right (10..20, 0..10): alpha == 1 (barely visible)
+        // - bottom    (0..20, 10..20): alpha == 255 (opaque)
+        let mut rgba = vec![0_u8; 20 * 20 * 4];
+        for y in 0..20 {
+            for x in 0..20 {
+                let off = (y * 20 + x) * 4;
+                if y >= 10 {
+                    rgba[off..off + 4].copy_from_slice(&[255, 0, 0, 255]);
+                } else if x >= 10 {
+                    rgba[off..off + 4].copy_from_slice(&[0, 255, 0, 1]);
+                }
+            }
+        }
+
+        let rect_vector = VectorAsset {
+            asset_id: 2,
+            fill: Some(Rgba {
+                r: 255,
+                g: 255,
+                b: 255,
+                a: 255,
+            }),
+            stroke: None,
+            paths: vec![Path {
+                closed: true,
+                anchors: [(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0)]
+                    .into_iter()
+                    .map(|(x, y)| Anchor {
+                        point: Vec2::new(x, y),
+                        in_handle: None,
+                        out_handle: None,
+                    })
+                    .collect(),
+            }],
+        };
+
+        let btn_script = "\
+import q0.mouse
+import q0.object
+g.hits = 0
+pb func on_click t {
+    g.hits = g.hits + 1
+}
+listen mouse.click on_click
+"
+        .to_string();
+
+        let bitmap_btn_q0rg = Q0rg {
+            q0rg_id: 2,
+            name: "BitmapBtn".into(),
+            frame_count: 1,
+            script: btn_script.clone(),
+            layers: vec![Layer {
+                layer_id: 1,
+                timeline_frame_count: None,
+                name: "Art".into(),
+                explicit_keyframes: vec![0],
+                placements: vec![Placement {
+                    pivot: None,
+                    instance_id: 1,
+                    frame: 0,
+                    target: Target::Asset(1),
+                    transform: Transform2D::IDENTITY,
+                    tween: Tween::None,
+                    fx: PlacementFx::default(),
+                }],
+            }],
+        };
+
+        let invisible_vec_btn_q0rg = Q0rg {
+            q0rg_id: 3,
+            name: "InvisibleHitboxBtn".into(),
+            frame_count: 1,
+            script: btn_script,
+            layers: vec![Layer {
+                layer_id: 1,
+                timeline_frame_count: None,
+                name: "Hitbox".into(),
+                explicit_keyframes: vec![0],
+                placements: vec![Placement {
+                    pivot: None,
+                    instance_id: 1,
+                    frame: 0,
+                    target: Target::Asset(2),
+                    transform: Transform2D::IDENTITY,
+                    tween: Tween::None,
+                    fx: PlacementFx::default(),
+                }],
+            }],
+        };
+
+        let stage = Q0rg {
+            q0rg_id: 1,
+            name: "Main".into(),
+            frame_count: 1,
+            script: String::new(),
+            layers: vec![Layer {
+                layer_id: 1,
+                timeline_frame_count: None,
+                name: "Buttons".into(),
+                explicit_keyframes: vec![0],
+                placements: vec![
+                    // Visible bitmap button at (10, 10)
+                    Placement {
+                        pivot: None,
+                        instance_id: 10,
+                        frame: 0,
+                        target: Target::Q0rg(2),
+                        transform: Transform2D {
+                            tx: 10.0,
+                            ty: 10.0,
+                            ..Transform2D::IDENTITY
+                        },
+                        tween: Tween::None,
+                        fx: PlacementFx::default(),
+                    },
+                    // Fully invisible (opacity = 0) bitmap button at (50, 10)
+                    Placement {
+                        pivot: None,
+                        instance_id: 11,
+                        frame: 0,
+                        target: Target::Q0rg(2),
+                        transform: Transform2D {
+                            tx: 50.0,
+                            ty: 10.0,
+                            ..Transform2D::IDENTITY
+                        },
+                        tween: Tween::None,
+                        fx: PlacementFx {
+                            opacity: 0.0,
+                            ..PlacementFx::default()
+                        },
+                    },
+                    // Fully invisible (opacity = 0) vector hitbox button at (90, 10)
+                    Placement {
+                        pivot: None,
+                        instance_id: 12,
+                        frame: 0,
+                        target: Target::Q0rg(3),
+                        transform: Transform2D {
+                            tx: 90.0,
+                            ty: 10.0,
+                            ..Transform2D::IDENTITY
+                        },
+                        tween: Tween::None,
+                        fx: PlacementFx {
+                            opacity: 0.0,
+                            ..PlacementFx::default()
+                        },
+                    },
+                ],
+            }],
+        };
+
+        let project = ProjectV2 {
+            meta: ProjectMeta {
+                name: "bitmap-hit-test".into(),
+                stage_width: 200,
+                stage_height: 100,
+                fps: 24,
+                background_color: Rgba {
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                    a: 255,
+                },
+                entry_q0rg_id: 1,
+            },
+            assets: vec![
+                Asset::Bitmap(BitmapAsset {
+                    asset_id: 1,
+                    width: 20,
+                    height: 20,
+                    rgba: rgba.into(),
+                }),
+                Asset::Vector(rect_vector),
+            ],
+            asset_names: Default::default(),
+            asset_appearances: Default::default(),
+            layer_metadata: Default::default(),
+            audio_clips: Vec::new(),
+            runtime: Default::default(),
+            q0rgs: vec![stage, bitmap_btn_q0rg, invisible_vec_btn_q0rg],
+        };
+
+        let bytes = q0s_format::write_q0s_v2(&project).expect("encode project");
+        let mut player = Player::from_bytes(&bytes).expect("load player");
+
+        let click_at = |player: &mut Player, x: f32, y: f32| {
+            player.dispatch_pointer_event("mouse.move", x, y, true, 0.0, 0.0);
+            let hovered = player.is_hovering_clickable();
+            player.dispatch_pointer_event("mouse.down", x, y, true, 0.0, 0.0);
+            player.dispatch_pointer_event("mouse.up", x, y, true, 0.0, 0.0);
+            player.dispatch_pointer_event("mouse.click", x, y, true, 0.0, 0.0);
+            hovered
+        };
+
+        // 1) Visible bitmap button at (10..30, 10..30):
+        // Transparent pixel (13, 13) -> local (3, 3), alpha == 0 -> NO hover, NO click!
+        assert!(
+            !click_at(&mut player, 13.0, 13.0),
+            "alpha=0 bitmap pixel must not hover"
+        );
+        // Barely-visible pixel (25, 15) -> local (15, 5), alpha == 1 -> HOVER & CLICK!
+        assert!(
+            click_at(&mut player, 25.0, 15.0),
+            "alpha=1 bitmap pixel must hover"
+        );
+        // Opaque pixel (20, 25) -> local (10, 15), alpha == 255 -> HOVER & CLICK!
+        assert!(
+            click_at(&mut player, 20.0, 25.0),
+            "alpha=255 bitmap pixel must hover"
+        );
+
+        let btn10 = player
+            .objects
+            .runtime_at(&[q0s_format::v2::InstanceKey::new(1, 10)])
+            .expect("btn10 runtime");
+        assert_eq!(
+            btn10.vars.get("g.hits"),
+            Some(&q0s_format::q0lang::runtime::RuntimeValue::Number(2.0)),
+            "only alpha > 0 clicks should count on bitmap button"
+        );
+
+        // 2) Invisible q0rg (opacity=0) bitmap button at (50..70, 10..30):
+        // Transparent bitmap pixel -> NO hover; opaque bitmap pixel -> HOVER & CLICK!
+        assert!(
+            !click_at(&mut player, 53.0, 13.0),
+            "alpha=0 pixel still ignored on opacity=0 q0rg"
+        );
+        assert!(
+            click_at(&mut player, 60.0, 25.0),
+            "opacity=0 q0rg with alpha>0 bitmap pixel must still hit"
+        );
+        let btn11 = player
+            .objects
+            .runtime_at(&[q0s_format::v2::InstanceKey::new(1, 11)])
+            .expect("btn11 runtime");
+        assert_eq!(
+            btn11.vars.get("g.hits"),
+            Some(&q0s_format::q0lang::runtime::RuntimeValue::Number(1.0)),
+        );
+
+        // 3) Invisible q0rg (opacity=0) vector hitbox button at (90..110, 10..30):
+        assert!(
+            click_at(&mut player, 100.0, 20.0),
+            "opacity=0 q0rg vector hitbox must still hit"
+        );
+        let btn12 = player
+            .objects
+            .runtime_at(&[q0s_format::v2::InstanceKey::new(1, 12)])
+            .expect("btn12 runtime");
+        assert_eq!(
+            btn12.vars.get("g.hits"),
+            Some(&q0s_format::q0lang::runtime::RuntimeValue::Number(1.0)),
         );
     }
 }

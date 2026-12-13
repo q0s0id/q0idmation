@@ -19,8 +19,10 @@ xlisten mouse.click on_click
 
 | name | when q0player sends it |
 | --- | --- |
-| `mouse.down` | a button is pressed |
-| `mouse.up` | a button is released |
+| `mouse.down` | the primary button is pressed |
+| `mouse.up` | the primary button is released |
+| `mouse.right` | a secondary click on the desktop stage |
+| `key.down`, `key.up` | a desktop key press or release in the root script |
 | `mouse.move` | the pointer moves |
 | `mouse.click` | a press and release |
 | `mouse.double` | a double click |
@@ -46,7 +48,21 @@ pb func update target {
 listen time.tick update
 ``` The runtime stores the names without checking that the handler exists or how many parameters it takes.
 
-## delivery in q0player
+## desktop keys and cursor
+
+A root key handler gets one lowercase key name such as `"a"`, `"1"`, `"escape"` or `"f2"`. The player skips auto-repeat and leaves keyboard input to focused text controls. Use `input.ctrl`, `input.shift` and `input.alt` for modifiers. In fast preview a key listener lets the movie handle escape. Setting `mouse.hide_cursor = true` hides the desktop cursor over the stage so the movie can draw its own.
+
+```q0lang
+import q0.input
+pb func pressed key {
+  if key == "1" and input.ctrl {
+    game.slot = 1
+  }
+}
+listen key.down pressed
+```
+
+## pointer delivery in q0player
 
 q0player delivers events to vector v2 movies that import `q0.mouse` or have [object scripts](hosts.md). Each handler is called with one argument, `target`: `"stage"` in the movie's shared runtime, the object's name in an object script. On touch screens a tap counts as the mouse.
 
@@ -60,7 +76,7 @@ Before a handler runs, the shared runtime gets these values, in stage coordinate
 
 Object scripts receive events only when they concern them:
 
-- `mouse.down`, `mouse.double` and `mouse.wheel` go to the object under the pointer.
+- `mouse.down`, `mouse.right`, `mouse.double` and `mouse.wheel` go to the object under the pointer.
 - `mouse.up` goes to the object under the pointer, and to the one the press started on.
 - `mouse.click` needs the press and the release on the same object.
 - `mouse.over` and `mouse.out` are sent when the pointer crosses an object's bounds.

@@ -63,6 +63,7 @@ pub fn is_supported_bitmap_path(path: &Path) -> bool {
                 || extension.eq_ignore_ascii_case("jpg")
                 || extension.eq_ignore_ascii_case("jpeg")
                 || extension.eq_ignore_ascii_case("webp")
+                || extension.eq_ignore_ascii_case("bmp")
         })
 }
 

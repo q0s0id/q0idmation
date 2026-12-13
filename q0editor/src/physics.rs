@@ -7,7 +7,7 @@
 //! it shows: no menu entry, no window, no stage overlay.
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use egui::{Color32, Context, Painter, RichText, Stroke, Ui};
@@ -140,7 +140,10 @@ pub struct Track {
     pub start: BodyFit,
     /// Where the collider starts: the object's middle moved by the offset.
     pub start_pose: BodyPose,
-    /// One pose per frame; the first is the start frame.
+    /// First frame this body participates in the simulation (either the scene's
+    /// start frame or the later frame inside the range where it first appears).
+    pub start_frame: u16,
+    /// One pose per frame; the first is `start_frame`.
     pub poses: Vec<BodyPose>,
 }
 
@@ -154,8 +157,10 @@ pub struct LiquidTrack {
 #[derive(Debug, Clone)]
 pub struct LinkTrack {
     pub link_id: u16,
+    /// First frame this link becomes active (once all its endpoints exist).
+    pub start_frame: u16,
     /// Where the link runs on each frame, as lines from point to point
-    /// (more than one once it has snapped); the first is the start frame.
+    /// (more than one once it has snapped); the first is `start_frame`.
     pub frames: Vec<Vec<Vec<[f32; 2]>>>,
     /// Per-frame runs still attached at the original first/last end; broken
     /// tips must remain free when the rendered objects differ from the solver.
@@ -169,27 +174,35 @@ pub struct Simulation {
     pub tracks: Vec<Track>,
     pub liquids: Vec<LiquidTrack>,
     pub links: Vec<LinkTrack>,
-    /// Bodies whose object is not on the start frame.
+    /// Bodies whose object does not appear anywhere in the simulated range.
     pub missing: usize,
 }
 
 impl Simulation {
     pub fn pose_at(&self, track: &Track, frame: u16) -> Option<BodyPose> {
-        let offset = frame.checked_sub(self.start_frame)?;
+        let offset = frame.checked_sub(track.start_frame)?;
         track.poses.get(usize::from(offset)).copied()
     }
 
     pub fn last_frame(&self) -> u16 {
-        let frames = self
-            .tracks
+        let end_of = |start: u16, len: usize| {
+            start.saturating_add(u16::try_from(len.saturating_sub(1)).unwrap_or(u16::MAX))
+        };
+        self.tracks
             .iter()
-            .map(|track| track.poses.len())
-            .chain(self.liquids.iter().map(|liquid| liquid.frames.len()))
-            .chain(self.links.iter().map(|link| link.frames.len()))
+            .map(|track| end_of(track.start_frame, track.poses.len()))
+            .chain(
+                self.liquids
+                    .iter()
+                    .map(|liquid| end_of(self.start_frame, liquid.frames.len())),
+            )
+            .chain(
+                self.links
+                    .iter()
+                    .map(|link| end_of(link.start_frame, link.frames.len())),
+            )
             .max()
-            .unwrap_or(1);
-        self.start_frame
-            .saturating_add(u16::try_from(frames.saturating_sub(1)).unwrap_or(u16::MAX))
+            .unwrap_or(self.start_frame)
     }
 }
 
@@ -213,6 +226,32 @@ fn target_bounds(project: &ProjectV2, target: Target, bounds: &mut Bounds) -> Op
     })
 }
 
+fn fit_body_on_layer(
+    project: &ProjectV2,
+    layer: &q0s_format::v2::Layer,
+    instance_id: u32,
+    frame: u16,
+    bounds: &mut Bounds,
+) -> Option<BodyFit> {
+    for state in q0s_format::raster::active_placement_motion_at(layer, frame) {
+        let Some(placement) = layer.placements.get(state.index) else {
+            continue;
+        };
+        if placement.instance_id != instance_id {
+            continue;
+        }
+        let own =
+            target_bounds(project, placement.target, bounds).unwrap_or([-5.0, -5.0, 5.0, 5.0]);
+        return Some(BodyFit {
+            layer_id: layer.layer_id,
+            transform: state.transform,
+            fit: fit_bounds(own, Affine::from_transform(state.transform)),
+            bounds: own,
+        });
+    }
+    None
+}
+
 /// Finds the object `instance_id` on `frame` and fits a collider to it.
 pub fn fit_body_with(
     project: &ProjectV2,
@@ -226,21 +265,76 @@ pub fn fit_body_with(
     }
     let q0rg = project.q0rgs.iter().find(|q0rg| q0rg.q0rg_id == q0rg_id)?;
     for layer in &q0rg.layers {
-        for state in q0s_format::raster::active_placement_states_at(layer, frame) {
-            let Some(placement) = layer.placements.get(state.index) else {
-                continue;
-            };
+        if !layer
+            .placements
+            .iter()
+            .any(|placement| placement.instance_id == instance_id)
+        {
+            continue;
+        }
+        if let Some(fit) = fit_body_on_layer(project, layer, instance_id, frame, bounds) {
+            return Some(fit);
+        }
+    }
+    None
+}
+
+/// Finds the earliest frame inside `start_frame..=end_frame` on which
+/// `instance_id` is active on the timeline. Returns `Some(start_frame)` when it
+/// is already present at the start, or `Some(spawn_frame)` when it appears on a
+/// later keyframe inside the simulated range.
+pub fn body_start_frame(
+    project: &ProjectV2,
+    q0rg_id: u16,
+    instance_id: u32,
+    start_frame: u16,
+    end_frame: u16,
+) -> Option<u16> {
+    if instance_id == 0 || start_frame > end_frame {
+        return None;
+    }
+    let q0rg = project.q0rgs.iter().find(|q0rg| q0rg.q0rg_id == q0rg_id)?;
+    let mut later_candidates: Vec<(u16, usize)> = Vec::new();
+    for (layer_idx, layer) in q0rg.layers.iter().enumerate() {
+        let mut has_instance = false;
+        for placement in &layer.placements {
             if placement.instance_id != instance_id {
                 continue;
             }
-            let own =
-                target_bounds(project, placement.target, bounds).unwrap_or([-5.0, -5.0, 5.0, 5.0]);
-            return Some(BodyFit {
-                layer_id: layer.layer_id,
-                transform: state.transform,
-                fit: fit_bounds(own, Affine::from_transform(state.transform)),
-                bounds: own,
-            });
+            has_instance = true;
+            if placement.frame > start_frame && placement.frame <= end_frame {
+                later_candidates.push((placement.frame, layer_idx));
+            }
+        }
+        if !has_instance {
+            continue;
+        }
+        if q0s_format::raster::active_placement_motion_at(layer, start_frame)
+            .iter()
+            .any(|state| {
+                layer
+                    .placements
+                    .get(state.index)
+                    .is_some_and(|placement| placement.instance_id == instance_id)
+            })
+        {
+            return Some(start_frame);
+        }
+    }
+    later_candidates.sort_unstable();
+    later_candidates.dedup();
+    for (frame, layer_idx) in later_candidates {
+        let layer = &q0rg.layers[layer_idx];
+        if q0s_format::raster::active_placement_motion_at(layer, frame)
+            .iter()
+            .any(|state| {
+                layer
+                    .placements
+                    .get(state.index)
+                    .is_some_and(|placement| placement.instance_id == instance_id)
+            })
+        {
+            return Some(frame);
         }
     }
     None
@@ -255,40 +349,128 @@ pub fn fit_body(
     fit_body_with(project, q0rg_id, instance_id, frame, &mut Bounds::new())
 }
 
+type ColliderParts = Vec<Vec<[f32; 2]>>;
+
 /// Fits and names for the window and the stage overlay, which ask for them
-/// every frame. Any change to the project starts afresh.
+/// every frame. Transform-only edits keep artwork bounds, names, layer indices
+/// and spawn frames warm so dragging objects with the Physics window open stays
+/// fast even on large timelines.
 #[derive(Default)]
 struct FitCache {
     revision: u64,
+    render_revision: u64,
+    raw_graphics_revision: u64,
     q0rg_id: u16,
     bounds: Bounds,
+    names: HashMap<u32, String>,
+    instance_layers: HashMap<u32, Vec<usize>>,
+    start_frames: HashMap<(u32, u16, u16), Option<u16>>,
+    /// Cached artwork collider parts (`Hull` / `Outline`), keyed by
+    /// `(instance_id, shape as u8, if follow_art { frame } else { 0 })`. Preserved
+    /// across transform-only drags and playback frames so complex outlines are
+    /// never decomposed every frame.
+    parts: HashMap<(u32, u8, u16), ColliderParts>,
     fits: HashMap<(u32, u16), Option<BodyFit>>,
     colliders: HashMap<(u32, u16), Option<(BodyPose, ColliderGeometry)>>,
-    names: HashMap<u32, String>,
 }
 
 fn with_cache<R>(app: &EditorApp, work: impl FnOnce(&mut FitCache, &ProjectV2) -> R) -> R {
     let mut cache = app.session.physics.cache.borrow_mut();
     let q0rg_id = app.session.current_q0rg_id;
-    if cache.revision != app.state.revision || cache.q0rg_id != q0rg_id {
+    let render_revision = app.state.render_revision();
+    let raw_graphics_revision = app.state.raw_graphics_revision();
+    if cache.render_revision != render_revision
+        || cache.raw_graphics_revision != raw_graphics_revision
+        || cache.q0rg_id != q0rg_id
+    {
         *cache = FitCache {
             revision: app.state.revision,
+            render_revision,
+            raw_graphics_revision,
             q0rg_id,
             ..FitCache::default()
         };
+    } else if cache.revision != app.state.revision {
+        cache.revision = app.state.revision;
+        cache.fits.clear();
+        cache.colliders.clear();
     }
     work(&mut cache, &app.state.project)
 }
 
+fn cached_instance_layers<'a>(
+    cache: &'a mut FitCache,
+    project: &ProjectV2,
+    q0rg_id: u16,
+    instance_id: u32,
+) -> &'a [usize] {
+    cache.instance_layers.entry(instance_id).or_insert_with(|| {
+        let Some(q0rg) = project.q0rgs.iter().find(|q0rg| q0rg.q0rg_id == q0rg_id) else {
+            return Vec::new();
+        };
+        q0rg.layers
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, layer)| {
+                layer
+                    .placements
+                    .iter()
+                    .any(|placement| placement.instance_id == instance_id)
+                    .then_some(idx)
+            })
+            .collect()
+    })
+}
+
 pub(crate) fn cached_fit(app: &EditorApp, instance_id: u32, frame: u16) -> Option<BodyFit> {
+    if instance_id == 0 {
+        return None;
+    }
     let q0rg_id = app.session.current_q0rg_id;
     with_cache(app, |cache, project| {
         if let Some(fit) = cache.fits.get(&(instance_id, frame)) {
             return *fit;
         }
-        let fit = fit_body_with(project, q0rg_id, instance_id, frame, &mut cache.bounds);
+        let layer_indices = cached_instance_layers(cache, project, q0rg_id, instance_id).to_vec();
+        let fit = project
+            .q0rgs
+            .iter()
+            .find(|q0rg| q0rg.q0rg_id == q0rg_id)
+            .and_then(|q0rg| {
+                for idx in layer_indices {
+                    if let Some(layer) = q0rg.layers.get(idx) {
+                        if let Some(found) =
+                            fit_body_on_layer(project, layer, instance_id, frame, &mut cache.bounds)
+                        {
+                            return Some(found);
+                        }
+                    }
+                }
+                None
+            });
         cache.fits.insert((instance_id, frame), fit);
         fit
+    })
+}
+
+pub(crate) fn cached_body_start_frame(
+    app: &EditorApp,
+    instance_id: u32,
+    start_frame: u16,
+    end_frame: u16,
+) -> Option<u16> {
+    if instance_id == 0 || start_frame > end_frame {
+        return None;
+    }
+    let q0rg_id = app.session.current_q0rg_id;
+    with_cache(app, |cache, project| {
+        let key = (instance_id, start_frame, end_frame);
+        if let Some(found) = cache.start_frames.get(&key) {
+            return *found;
+        }
+        let found = body_start_frame(project, q0rg_id, instance_id, start_frame, end_frame);
+        cache.start_frames.insert(key, found);
+        found
     })
 }
 
@@ -300,14 +482,24 @@ pub(crate) fn cached_collider(
 ) -> Option<(BodyFit, BodyPose, ColliderGeometry)> {
     let fit = cached_fit(app, body.instance_id, frame)?;
     let collider = with_cache(app, |cache, project| {
+        if let Some(existing) = cache.colliders.get(&(body.instance_id, frame)) {
+            return existing.clone();
+        }
+        let parts: Vec<Vec<[f32; 2]>> = if body.shape.follows_artwork() {
+            let parts_frame = if body.follow_art { frame } else { 0 };
+            cache
+                .parts
+                .entry((body.instance_id, body.shape as u8, parts_frame))
+                .or_insert_with(|| body_parts(project, body, frame))
+                .clone()
+        } else {
+            Vec::new()
+        };
+        let computed = Some(collider_of(body, &fit, &parts));
         cache
             .colliders
-            .entry((body.instance_id, frame))
-            .or_insert_with(|| {
-                let parts = body_parts(project, body, frame);
-                Some(collider_of(body, &fit, &parts))
-            })
-            .clone()
+            .insert((body.instance_id, frame), computed.clone());
+        computed
     })?;
     Some((fit, collider.0, collider.1))
 }
@@ -375,7 +567,7 @@ fn motion_between(
     )
 }
 
-/// How the timeline moves `instance_id` into `scene`'s start frame.
+/// How the timeline moves `instance_id` into its spawn frame inside `scene`.
 pub fn motion_into_start(
     project: &ProjectV2,
     scene: &PhysicsScene,
@@ -388,15 +580,16 @@ pub fn motion_into_start(
         .physics
         .body(scene.q0rg_id, instance_id)
         .unwrap_or(&default_body);
-    let now = fit_body_with(
+    let spawn = body_start_frame(
         project,
         scene.q0rg_id,
         instance_id,
         scene.start_frame,
-        &mut bounds,
-    );
-    let before = scene
-        .start_frame
+        scene.end_frame,
+    )
+    .unwrap_or(scene.start_frame);
+    let now = fit_body_with(project, scene.q0rg_id, instance_id, spawn, &mut bounds);
+    let before = spawn
         .checked_sub(1)
         .and_then(|frame| fit_body_with(project, scene.q0rg_id, instance_id, frame, &mut bounds));
     motion_between(
@@ -412,7 +605,8 @@ pub fn simulate(project: &ProjectV2, q0rg_id: u16) -> Result<Simulation, String>
 }
 
 /// Runs the physics of `q0rg_id` from its start frame to its end frame.
-/// Setting `cancel` stops it early with an error.
+/// Bodies that first appear on a later frame inside the range spawn into the
+/// world on that frame. Setting `cancel` stops it early with an error.
 pub fn simulate_with(
     project: &ProjectV2,
     q0rg_id: u16,
@@ -424,7 +618,8 @@ pub fn simulate_with(
         .scene(q0rg_id)
         .ok_or("set up physics for this timeline first")?;
     let start = scene.start_frame;
-    let frames = u32::from(scene.end_frame.saturating_sub(start)) + 1;
+    let end = scene.end_frame.max(start);
+    let frames = u32::from(end.saturating_sub(start)) + 1;
     if frames > MAX_SIMULATED_FRAMES {
         return Err(format!(
             "simulate at most {MAX_SIMULATED_FRAMES} frames at once"
@@ -438,9 +633,12 @@ pub fn simulate_with(
     let mut world = World::new(scene, stage, f32::from(fps));
     let mut bounds = Bounds::new();
     let mut tracks = Vec::new();
-    let mut animated = Vec::<(usize, Vec<BodyPose>)>::new();
+    let mut track_world_indices = Vec::new();
+    // (world_index, spawn_frame, poses starting at spawn_frame)
+    let mut animated = Vec::<(usize, u16, Vec<BodyPose>)>::new();
     // Bodies whose collider takes the artwork's shape again every frame.
     let mut reshaping = Vec::<(usize, &PhysicsBody, BodyFit)>::new();
+    let mut pending_bodies = BTreeMap::<u16, Vec<&PhysicsBody>>::new();
     let mut missing = 0;
     for body in project
         .runtime
@@ -449,65 +647,129 @@ pub fn simulate_with(
         .iter()
         .filter(|body| body.q0rg_id == q0rg_id)
     {
-        let Some(fit) = fit_body_with(project, q0rg_id, body.instance_id, start, &mut bounds)
-        else {
-            missing += 1;
-            continue;
-        };
-        let parts = body_parts(project, body, start);
-        let (pose, geometry) = collider_of(body, &fit, &parts);
-        let (velocity, spin) = match body.momentum {
-            Momentum::FromMotion => {
-                let before = start.checked_sub(1).and_then(|frame| {
-                    fit_body_with(project, q0rg_id, body.instance_id, frame, &mut bounds)
-                });
-                motion_between(
-                    fps,
-                    scene,
-                    before.map(|before| collider_pose(body, &before)),
-                    Some(pose),
-                )
-            }
-            Momentum::Manual { velocity, spin } => (velocity, spin.to_radians()),
-        };
-        let index = world.add_body(BodyStart {
-            body,
-            geometry: geometry.clone(),
-            pose,
-            velocity,
-            spin,
-        });
-        if body.kind == BodyKind::Animated {
-            // Animated bodies follow the timeline; a frame where the object
-            // is gone holds its last pose.
-            let mut poses = Vec::with_capacity(frames as usize);
-            let mut last = pose;
-            for offset in 0..frames {
-                if let Some(now) = fit_body_with(
-                    project,
-                    q0rg_id,
-                    body.instance_id,
-                    start + offset as u16,
-                    &mut bounds,
-                ) {
-                    last = collider_pose(body, &now);
-                }
-                poses.push(last);
-            }
-            animated.push((index, poses));
+        match body_start_frame(project, q0rg_id, body.instance_id, start, end) {
+            Some(spawn_frame) => pending_bodies.entry(spawn_frame).or_default().push(body),
+            None => missing += 1,
         }
-        if body.follow_art && body.shape.follows_artwork() {
-            reshaping.push((index, body, fit));
-        }
-        tracks.push(Track {
-            instance_id: body.instance_id,
-            kind: body.kind,
-            geometry,
-            start: fit,
-            start_pose: pose,
-            poses: vec![pose],
-        });
     }
+
+    let mut pending_links = project
+        .runtime
+        .physics
+        .links
+        .iter()
+        .filter(|link| link.q0rg_id == q0rg_id)
+        .collect::<Vec<_>>();
+    let mut links = Vec::new();
+    let mut link_world_indices = Vec::new();
+
+    macro_rules! spawn_frame_entities {
+        ($spawn_frame:expr) => {
+            if let Some(bodies_for_frame) = pending_bodies.remove(&$spawn_frame) {
+                for body in bodies_for_frame {
+                    let Some(fit) = fit_body_with(
+                        project,
+                        q0rg_id,
+                        body.instance_id,
+                        $spawn_frame,
+                        &mut bounds,
+                    ) else {
+                        missing += 1;
+                        continue;
+                    };
+                    let parts = body_parts(project, body, $spawn_frame);
+                    let (pose, geometry) = collider_of(body, &fit, &parts);
+                    let (velocity, spin) = match body.momentum {
+                        Momentum::FromMotion => {
+                            let before = $spawn_frame.checked_sub(1).and_then(|frame| {
+                                fit_body_with(
+                                    project,
+                                    q0rg_id,
+                                    body.instance_id,
+                                    frame,
+                                    &mut bounds,
+                                )
+                            });
+                            motion_between(
+                                fps,
+                                scene,
+                                before.map(|before| collider_pose(body, &before)),
+                                Some(pose),
+                            )
+                        }
+                        Momentum::Manual { velocity, spin } => (velocity, spin.to_radians()),
+                    };
+                    let index = world.add_body(BodyStart {
+                        body,
+                        geometry: geometry.clone(),
+                        pose,
+                        velocity,
+                        spin,
+                    });
+                    if body.kind == BodyKind::Animated {
+                        let remaining = usize::from(end.saturating_sub($spawn_frame)) + 1;
+                        let mut poses = Vec::with_capacity(remaining);
+                        let mut last = pose;
+                        for step_offset in 0..remaining {
+                            if let Some(now) = fit_body_with(
+                                project,
+                                q0rg_id,
+                                body.instance_id,
+                                $spawn_frame + step_offset as u16,
+                                &mut bounds,
+                            ) {
+                                last = collider_pose(body, &now);
+                            }
+                            poses.push(last);
+                        }
+                        animated.push((index, $spawn_frame, poses));
+                    }
+                    if body.follow_art && body.shape.follows_artwork() {
+                        reshaping.push((index, body, fit));
+                    }
+                    tracks.push(Track {
+                        instance_id: body.instance_id,
+                        kind: body.kind,
+                        geometry,
+                        start: fit,
+                        start_pose: pose,
+                        start_frame: $spawn_frame,
+                        poses: vec![pose],
+                    });
+                    track_world_indices.push(index);
+                }
+            }
+            let mut still_pending = Vec::new();
+            for link in std::mem::take(&mut pending_links) {
+                let Some(to) = world.index_of(link.to) else {
+                    still_pending.push(link);
+                    continue;
+                };
+                let from = match link.from {
+                    0 => None,
+                    from => match world.index_of(from) {
+                        Some(index) => Some(index),
+                        None => {
+                            still_pending.push(link);
+                            continue;
+                        }
+                    },
+                };
+                let index = world.add_link(LinkStart { link, from, to });
+                links.push(LinkTrack {
+                    link_id: link.link_id,
+                    start_frame: $spawn_frame,
+                    frames: vec![world.link_lines(index)],
+                    attached_ends: vec![world.link_attached_ends(index)],
+                });
+                link_world_indices.push(index);
+            }
+            pending_links = still_pending;
+        };
+    }
+
+    spawn_frame_entities!(start);
+
     let mut liquids = Vec::new();
     for liquid in project
         .runtime
@@ -522,36 +784,14 @@ pub fn simulate_with(
             frames: vec![world.liquid_particles(index).to_vec()],
         });
     }
-    // Links tie bodies that made it into the world; one whose object is
-    // gone from the start frame waits for it.
-    let mut links = Vec::new();
-    for link in project
-        .runtime
-        .physics
-        .links
-        .iter()
-        .filter(|link| link.q0rg_id == q0rg_id)
-    {
-        let Some(to) = world.index_of(link.to) else {
-            continue;
-        };
-        let from = match link.from {
-            0 => None,
-            from => match world.index_of(from) {
-                Some(index) => Some(index),
-                None => continue,
-            },
-        };
-        let index = world.add_link(LinkStart { link, from, to });
-        links.push(LinkTrack {
-            link_id: link.link_id,
-            frames: vec![world.link_lines(index)],
-            attached_ends: vec![world.link_attached_ends(index)],
-        });
-    }
-    if tracks.is_empty() && liquids.is_empty() {
+
+    if tracks.is_empty() && pending_bodies.is_empty() && liquids.is_empty() {
         return Err(if missing > 0 {
-            "none of the bodies is on the start frame".to_string()
+            format!(
+                "none of the bodies appear in frames {} to {}",
+                u32::from(start) + 1,
+                u32::from(end) + 1
+            )
         } else {
             "add an object or a liquid to the physics first".to_string()
         });
@@ -561,10 +801,14 @@ pub fn simulate_with(
         if cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
             return Err("cancelled".to_string());
         }
-        for (index, poses) in &animated {
-            world.drive(*index, poses[offset]);
-        }
         let frame = start + offset as u16;
+        for (index, anim_start, poses) in &animated {
+            if let Some(anim_offset) = frame.checked_sub(*anim_start) {
+                if let Some(&target_pose) = poses.get(usize::from(anim_offset)) {
+                    world.drive(*index, target_pose);
+                }
+            }
+        }
         for (index, body, start_fit) in &reshaping {
             // Animated bodies take the timeline's placement each frame; the
             // others keep the frame they started in, which moves with them.
@@ -581,16 +825,18 @@ pub fn simulate_with(
             }
         }
         world.step_frame()?;
-        for (index, track) in tracks.iter_mut().enumerate() {
-            track.poses.push(world.pose(index));
+        for (track, &world_index) in tracks.iter_mut().zip(&track_world_indices) {
+            track.poses.push(world.pose(world_index));
         }
         for (index, liquid) in liquids.iter_mut().enumerate() {
             liquid.frames.push(world.liquid_particles(index).to_vec());
         }
-        for (index, link) in links.iter_mut().enumerate() {
-            link.frames.push(world.link_lines(index));
-            link.attached_ends.push(world.link_attached_ends(index));
+        for (link, &world_index) in links.iter_mut().zip(&link_world_indices) {
+            link.frames.push(world.link_lines(world_index));
+            link.attached_ends
+                .push(world.link_attached_ends(world_index));
         }
+        spawn_frame_entities!(frame);
     }
     Ok(Simulation {
         q0rg_id,
@@ -611,7 +857,6 @@ pub fn bake(
     options: BakeOptions,
 ) -> Result<usize, String> {
     let q0rg_id = simulation.q0rg_id;
-    let start = simulation.start_frame;
     let step = options.key_step.max(1);
     let moving = simulation
         .tracks
@@ -656,8 +901,9 @@ pub fn bake(
         let cells = moving
             .iter()
             .flat_map(|track| {
-                let last = start + (track.poses.len() - 1) as u16;
-                key_frames(start, last, step).map(move |frame| (track.start.layer_id, frame))
+                let track_start = track.start_frame;
+                let last = track_start + (track.poses.len() - 1) as u16;
+                key_frames(track_start, last, step).map(move |frame| (track.start.layer_id, frame))
             })
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -677,7 +923,8 @@ pub fn bake(
             else {
                 continue;
             };
-            let last = start + (track.poses.len() - 1) as u16;
+            let track_start = track.start_frame;
+            let last = track_start + (track.poses.len() - 1) as u16;
             // Every key of the body in the range follows the simulation, keys
             // that were there already included, and tweens to the next one.
             // An authored blank key leaves the object gone on that frame.
@@ -687,15 +934,15 @@ pub fn bake(
                 .enumerate()
                 .filter(|(_, placement)| {
                     placement.instance_id == track.instance_id
-                        && (start..=last).contains(&placement.frame)
+                        && (track_start..=last).contains(&placement.frame)
                 })
                 .map(|(index, placement)| (placement.frame, index))
                 .collect::<Vec<_>>();
             keys.sort_unstable();
             for (position, &(frame, index)) in keys.iter().enumerate() {
                 let placement = &mut layer.placements[index];
-                if frame > start {
-                    let pose = track.poses[usize::from(frame - start)];
+                if frame > track_start {
+                    let pose = track.poses[usize::from(frame - track_start)];
                     placement.transform =
                         posed_transform(track.start.transform, track.start_pose, pose);
                     keyed += 1;
@@ -820,41 +1067,44 @@ pub fn clear_baked(
         .scene(q0rg_id)
         .cloned()
         .ok_or("this timeline has no physics")?;
-    let first = scene.start_frame.saturating_add(1);
     let mut bounds = Bounds::new();
-    let layers = project
-        .runtime
-        .physics
-        .bodies
-        .iter()
-        .filter(|body| {
-            body.q0rg_id == q0rg_id
-                && body.kind == BodyKind::Dynamic
-                && only.is_none_or(|only| only == body.instance_id)
-        })
-        .filter_map(|body| {
-            fit_body_with(
-                project,
-                q0rg_id,
-                body.instance_id,
-                scene.start_frame,
-                &mut bounds,
-            )
-        })
-        .map(|fit| fit.layer_id)
-        .collect::<BTreeSet<_>>();
-    if let Some(locked) = layers
-        .iter()
+    let mut layer_starts = BTreeMap::<u16, u16>::new();
+    for body in project.runtime.physics.bodies.iter().filter(|body| {
+        body.q0rg_id == q0rg_id
+            && body.kind == BodyKind::Dynamic
+            && only.is_none_or(|only| only == body.instance_id)
+    }) {
+        let Some(spawn) = body_start_frame(
+            project,
+            q0rg_id,
+            body.instance_id,
+            scene.start_frame,
+            scene.end_frame,
+        ) else {
+            continue;
+        };
+        let Some(fit) = fit_body_with(project, q0rg_id, body.instance_id, spawn, &mut bounds)
+        else {
+            continue;
+        };
+        let first = spawn.saturating_add(1);
+        layer_starts
+            .entry(fit.layer_id)
+            .and_modify(|existing| *existing = (*existing).min(first))
+            .or_insert(first);
+    }
+    if let Some(&locked) = layer_starts
+        .keys()
         .find(|layer_id| project.layer_is_locked(q0rg_id, **layer_id))
     {
         return Err(format!(
             "unlock layer {} first",
-            layer_name(project, q0rg_id, *locked)
+            layer_name(project, q0rg_id, locked)
         ));
     }
     let mut removed = 0;
-    if first <= scene.end_frame {
-        for layer_id in layers {
+    for (layer_id, first) in layer_starts {
+        if first <= scene.end_frame {
             removed += crate::timeline_edit::remove_selected_keyframes(
                 project,
                 q0rg_id,
@@ -945,7 +1195,16 @@ pub fn for_player(project: &ProjectV2) -> ProjectV2 {
             .scenes
             .iter()
             .find(|scene| scene.q0rg_id == body.q0rg_id)
-            .map_or(0, |scene| scene.start_frame);
+            .map_or(0, |scene| {
+                body_start_frame(
+                    project,
+                    body.q0rg_id,
+                    body.instance_id,
+                    scene.start_frame,
+                    scene.end_frame,
+                )
+                .unwrap_or(scene.start_frame)
+            });
         body.outline = body_parts(project, body, frame);
     }
     copy
@@ -1007,23 +1266,40 @@ pub(crate) fn has_selection_on(app: &EditorApp, q0rg_id: u16) -> bool {
 }
 
 /// The stage area the selected object covers, min x, min y, width, height.
-pub fn selection_area(app: &EditorApp) -> Option<[f32; 4]> {
-    let project = &app.state.project;
-    let reference = crate::selection_edit::selected_object_refs(project, &app.session.selection)
-        .into_iter()
-        .next()?;
-    let placement = project
-        .q0rgs
-        .iter()
-        .find(|q0rg| q0rg.q0rg_id == reference.q0rg_id)?
-        .layers
-        .iter()
-        .find(|layer| layer.layer_id == reference.layer_id)?
-        .placements
-        .get(reference.placement_idx)?;
-    let [min_x, min_y, max_x, max_y] =
-        target_bounds(project, placement.target, &mut Bounds::new())?;
-    let affine = Affine::from_transform(placement.transform);
+pub fn selection_area(app: &mut EditorApp) -> Option<[f32; 4]> {
+    let reference =
+        crate::selection_edit::selected_object_refs(&app.state.project, &app.session.selection)
+            .into_iter()
+            .next()?;
+    let (target, transform) = {
+        let placement = app
+            .state
+            .project
+            .q0rgs
+            .iter()
+            .find(|q0rg| q0rg.q0rg_id == reference.q0rg_id)?
+            .layers
+            .iter()
+            .find(|layer| layer.layer_id == reference.layer_id)?
+            .placements
+            .get(reference.placement_idx)?;
+        (placement.target, placement.transform)
+    };
+    let revision = (
+        app.active_project_tab_id().unwrap_or(0),
+        app.state.render_revision(),
+    );
+    let (min_x, min_y, max_x, max_y) = app
+        .textures
+        .with_placement_bounds_cache(&app.state.project, revision, |bounds, _| {
+            bounds.target_local_bbox(&app.state.project, target)
+        })
+        .filter(|&(min_x, min_y, max_x, max_y)| {
+            [min_x, min_y, max_x, max_y].iter().all(|v| v.is_finite())
+                && max_x >= min_x
+                && max_y >= min_y
+        })?;
+    let affine = Affine::from_transform(transform);
     let corners = [
         Vec2::new(min_x, min_y),
         Vec2::new(max_x, min_y),
@@ -1114,7 +1390,14 @@ fn select_on_stage(app: &mut EditorApp, instance_id: u32) {
         return;
     };
     for layer in &q0rg.layers {
-        for state in q0s_format::raster::active_placement_states_at(layer, frame) {
+        if !layer
+            .placements
+            .iter()
+            .any(|placement| placement.instance_id == instance_id)
+        {
+            continue;
+        }
+        for state in q0s_format::raster::active_placement_motion_at(layer, frame) {
             if layer
                 .placements
                 .get(state.index)
@@ -1398,7 +1681,9 @@ fn render_contents(app: &mut EditorApp, ui: &mut Ui) {
             .q0rgs
             .iter()
             .find(|q0rg| q0rg.q0rg_id == q0rg_id)
-            .map_or_else(String::new, |q0rg| q0rg.name.clone());
+            .map_or_else(String::new, |q0rg| {
+                crate::graphics::display_q0rg_name(q0rg).to_string()
+            });
         ui.label(format!("\"{timeline}\" has no physics yet."));
         ui.label(
             RichText::new(
@@ -2017,11 +2302,28 @@ fn render_bodies(
                     ui.painter()
                         .circle_filled(rect.center(), 4.5, group_color(*group));
                     let selected = app.session.physics.selected_body == Some(*instance_id);
-                    let on_stage = cached_fit(app, *instance_id, scene.start_frame).is_some();
-                    let label = if on_stage {
-                        format!("{name} · {}", kind_label(*kind, mode))
-                    } else {
-                        format!("{name} · not on the start frame")
+                    let spawn_frame = cached_body_start_frame(
+                        app,
+                        *instance_id,
+                        scene.start_frame,
+                        scene.end_frame,
+                    );
+                    let label = match spawn_frame {
+                        Some(f) if f == scene.start_frame => {
+                            format!("{name} · {}", kind_label(*kind, mode))
+                        }
+                        Some(f) => {
+                            format!(
+                                "{name} · {} · from f.{}",
+                                kind_label(*kind, mode),
+                                u32::from(f) + 1
+                            )
+                        }
+                        None => format!(
+                            "{name} · outside frames {}–{}",
+                            u32::from(scene.start_frame) + 1,
+                            u32::from(scene.end_frame) + 1
+                        ),
                     };
                     if ui.selectable_label(selected, label).clicked() {
                         app.session.physics.selected_body = Some(*instance_id);
@@ -2074,15 +2376,16 @@ fn render_bodies(
         .map_or_else(String::new, |index| names[index].clone());
     ui.label(RichText::new(name).strong());
     let fps = app.state.project.meta.fps;
+    let body_start = cached_body_start_frame(app, instance_id, scene.start_frame, scene.end_frame)
+        .unwrap_or(scene.start_frame);
     let auto = motion_between(
         fps,
         scene,
-        scene
-            .start_frame
+        body_start
             .checked_sub(1)
             .and_then(|frame| cached_fit(app, instance_id, frame))
             .map(|fit| collider_pose(&body, &fit)),
-        cached_fit(app, instance_id, scene.start_frame).map(|fit| collider_pose(&body, &fit)),
+        cached_fit(app, instance_id, body_start).map(|fit| collider_pose(&body, &fit)),
     );
     let mut edit = Edit::default();
     if scene.live {
@@ -2844,15 +3147,29 @@ fn paint_live_colliders(app: &EditorApp, painter: &Painter, view: &StageView) {
             body.momentum,
             project.runtime.physics.scene(q0rg_id),
         ) {
-            if frame == scene.start_frame && velocity[0].hypot(velocity[1]) > 0.5 {
-                // Where a quarter second of the throw would take it.
-                let from = Vec2::new(fit.pose().center[0], fit.pose().center[1]);
-                let to = Vec2::new(from.x + velocity[0] * 0.25, from.y + velocity[1] * 0.25);
-                painter.arrow(
-                    view.stage_to_screen(from),
-                    view.stage_to_screen(to) - view.stage_to_screen(from),
-                    Stroke::new(2.0_f32, color),
+            if velocity[0].hypot(velocity[1]) > 0.5 {
+                let spawn_frame = cached_body_start_frame(
+                    app,
+                    body.instance_id,
+                    scene.start_frame,
+                    scene.end_frame,
                 );
+                let on_spawn = spawn_frame == Some(frame);
+                if on_spawn || selected == Some(body.instance_id) {
+                    // Where a quarter second of the throw would take it.
+                    let from = Vec2::new(fit.pose().center[0], fit.pose().center[1]);
+                    let to = Vec2::new(from.x + velocity[0] * 0.25, from.y + velocity[1] * 0.25);
+                    let arrow_color = if on_spawn {
+                        color
+                    } else {
+                        color.gamma_multiply(0.75)
+                    };
+                    painter.arrow(
+                        view.stage_to_screen(from),
+                        view.stage_to_screen(to) - view.stage_to_screen(from),
+                        Stroke::new(2.0_f32, arrow_color),
+                    );
+                }
             }
         }
     }
@@ -3011,6 +3328,13 @@ pub fn handle_stage(
     if !app.settings.physics_enabled || !app.session.physics.open || preview_running(app) {
         app.session.physics.drag = None;
         app.session.physics.link_drag = None;
+        return false;
+    }
+    if app.session.physics.drag.is_none()
+        && app.session.physics.link_drag.is_none()
+        && !response.hovered()
+        && !response.drag_started_by(egui::PointerButton::Primary)
+    {
         return false;
     }
     if app.session.physics.drag.is_none()
@@ -3857,5 +4181,172 @@ mod tests {
             .find(|layer| layer.layer_id == layer_id)
             .unwrap();
         assert!(layer.placements.iter().all(|p| p.frame == 0));
+    }
+
+    #[test]
+    fn bodies_appearing_after_start_frame_spawn_simulate_bake_and_clear() {
+        let mut proj = project(vec![
+            layer(1, vec![placed(1, 0, 200.0, 250.0)]),
+            layer(2, vec![placed(2, 10, 100.0, 60.0)]),
+        ]);
+        proj.q0rgs[0].frame_count = 26;
+        proj.runtime.physics.scenes.push(scene(25));
+        let mut floor = PhysicsBody::new(1, 1);
+        floor.kind = BodyKind::Static;
+        proj.runtime.physics.bodies.push(floor);
+        let mut late_ball = PhysicsBody::new(1, 2);
+        late_ball.momentum = Momentum::Manual {
+            velocity: [120.0, 0.0],
+            spin: 0.0,
+        };
+        proj.runtime.physics.bodies.push(late_ball);
+
+        assert_eq!(body_start_frame(&proj, 1, 2, 0, 25), Some(10));
+        let simulation = simulate(&proj, 1).expect("late-spawning body must simulate");
+        assert_eq!(simulation.missing, 0);
+        let track = simulation
+            .tracks
+            .iter()
+            .find(|t| t.instance_id == 2)
+            .expect("late body track");
+        assert_eq!(track.start_frame, 10);
+        assert_eq!(track.poses.len(), 16);
+        assert!(simulation.pose_at(track, 9).is_none());
+        let first_pose = simulation.pose_at(track, 10).expect("pose at spawn frame");
+        let final_pose = simulation.pose_at(track, 25).expect("pose at end frame");
+        assert!(
+            final_pose.center[0] > first_pose.center[0] + 40.0,
+            "throw velocity must carry late body right: {:?} -> {:?}",
+            first_pose.center,
+            final_pose.center
+        );
+        assert!(
+            final_pose.center[1] > first_pose.center[1] + 40.0,
+            "gravity must pull late body down: {:?} -> {:?}",
+            first_pose.center,
+            final_pose.center
+        );
+
+        let keyed = bake(&mut proj, &simulation, BakeOptions::default()).unwrap();
+        assert_eq!(keyed, 15);
+        let mut expected_keys = vec![0];
+        expected_keys.extend(10..=25);
+        assert_eq!(
+            proj.q0rgs[0].layers[1].keyframe_frames(),
+            expected_keys,
+            "bake must only key from spawn frame onward"
+        );
+        let baked_last = proj.q0rgs[0].layers[1]
+            .placements
+            .iter()
+            .find(|p| p.frame == 25)
+            .expect("baked end frame");
+        assert!((baked_last.transform.tx - final_pose.center[0]).abs() < 0.05);
+        assert!((baked_last.transform.ty - final_pose.center[1]).abs() < 0.05);
+
+        assert_eq!(clear_baked(&mut proj, 1, None).unwrap(), 15);
+        assert_eq!(
+            proj.q0rgs[0].layers[1].keyframe_frames(),
+            vec![0, 10],
+            "clear_baked must preserve the body's spawn keyframe"
+        );
+    }
+
+    #[test]
+    fn fit_cache_keeps_bounds_and_spawn_frames_across_transform_edits() {
+        let mut app = EditorApp::default();
+        let proj = project(vec![layer(1, vec![placed(7, 5, 120.0, 80.0)])]);
+        app.open_online_project(proj);
+        app.session.current_q0rg_id = 1;
+
+        assert_eq!(cached_body_start_frame(&app, 7, 0, 20), Some(5));
+        assert!(cached_fit(&app, 7, 5).is_some());
+        let mut outline_body = PhysicsBody::new(1, 7);
+        outline_body.shape = ColliderShape::Outline;
+        outline_body.follow_art = false;
+        assert!(cached_collider(&app, &outline_body, 5).is_some());
+        app.state.mark_artwork_dirty();
+
+        with_cache(&app, |cache, _| {
+            assert!(!cache.bounds.is_empty(), "artwork bounds must stay warm");
+            assert!(
+                cache.instance_layers.contains_key(&7),
+                "instance layer map must stay warm"
+            );
+            assert!(
+                cache.start_frames.contains_key(&(7, 0, 20)),
+                "spawn frame lookup must stay warm"
+            );
+            assert!(
+                cache.parts.contains_key(&(7, ColliderShape::Outline as u8, 0)),
+                "static outline collider parts must stay warm across transforms and playback frames"
+            );
+            assert!(cache.fits.is_empty(), "frame fits refresh after transform");
+        });
+    }
+
+    #[test]
+    fn selection_area_reuses_placement_bounds_cache_for_heavy_symbol() {
+        let mut app = EditorApp::default();
+        let mut proj = project(vec![layer(
+            1,
+            vec![Placement {
+                pivot: None,
+                instance_id: 9,
+                frame: 0,
+                target: Target::Q0rg(2),
+                transform: Transform2D {
+                    tx: 100.0,
+                    ty: 50.0,
+                    ..Transform2D::IDENTITY
+                },
+                tween: Tween::None,
+                fx: Default::default(),
+            }],
+        )]);
+        let mut particle_placements = Vec::new();
+        let mut next_id = 1u32;
+        for frame in 0..100u16 {
+            for slot in 0..30u16 {
+                particle_placements.push(Placement {
+                    pivot: None,
+                    instance_id: next_id,
+                    frame,
+                    target: Target::Asset(1),
+                    transform: Transform2D {
+                        tx: f32::from(slot) * 4.0,
+                        ty: f32::from(frame),
+                        ..Transform2D::IDENTITY
+                    },
+                    tween: Tween::None,
+                    fx: Default::default(),
+                });
+                next_id += 1;
+            }
+        }
+        proj.q0rgs.push(Q0rg {
+            q0rg_id: 2,
+            name: "Q0rgified Particles".to_string(),
+            frame_count: 100,
+            layers: vec![layer(1, particle_placements)],
+            script: String::new(),
+        });
+        app.open_online_project(proj);
+        app.session.current_q0rg_id = 1;
+        app.session.selection = Selection::Placement {
+            q0rg_id: 1,
+            layer_id: 1,
+            placement_idx: 0,
+        };
+
+        let first = selection_area(&mut app).expect("symbol bounds");
+        let second = selection_area(&mut app).expect("cached symbol bounds");
+        assert_eq!(first, second);
+        // Asset 1 is a [-10, 10]x[-10, 10] box; particles span x in [0, 116], y in [0, 99],
+        // shifted by (100, 50) -> [90, 40, 136, 119].
+        assert!((first[0] - 90.0).abs() < 0.1, "left: {:?}", first);
+        assert!((first[1] - 40.0).abs() < 0.1, "top: {:?}", first);
+        assert!((first[2] - 136.0).abs() < 0.1, "width: {:?}", first);
+        assert!((first[3] - 119.0).abs() < 0.1, "height: {:?}", first);
     }
 }

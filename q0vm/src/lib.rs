@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::Arc;
 
 pub const BYTECODE_MAGIC: [u8; 4] = *b"QVM\0";
 // Version 2 adds range iteration, version 3 host queries and the layer and
@@ -71,7 +72,7 @@ pub struct FunctionSignature {
 pub struct FunctionBytecode {
     pub visibility: Visibility,
     pub signature: FunctionSignature,
-    pub chunk: Chunk,
+    pub chunk: Arc<Chunk>,
     pub entry: usize,
     pub end: usize,
 }
@@ -134,9 +135,63 @@ impl Diagnostic {
     }
 }
 
+/// Sparse, runtime-local indexed values. No allocation proportional to the index.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct IndexedData {
+    columns: BTreeMap<String, BTreeMap<u32, Value>>,
+    cells: usize,
+    bytes: usize,
+}
+
+impl IndexedData {
+    fn access(&mut self, name: &str, args: &[Value]) -> Result<Value, String> {
+        let [Value::String(column), Value::Number(index), rest @ ..] = args else {
+            return Err(format!("{name} expects a column name and integer index"));
+        };
+        if column.len() > 128 || !(0.0..=u32::MAX as f64).contains(index) || index.fract() != 0.0 {
+            return Err(format!("{name}: invalid column or index"));
+        }
+        let index = *index as u32;
+        let old = self.columns.get(column).and_then(|c| c.get(&index));
+        let value = match (name, rest) {
+            ("q0data.get", []) => return Ok(old.cloned().unwrap_or(Value::Null)),
+            ("q0data.set", [value]) => value,
+            _ => return Err(format!("invalid call to {name}")),
+        };
+        let size = |v: &Value| match v {
+            Value::String(s) | Value::Ident(s) | Value::Raw(s) => s.len(),
+            _ => 0,
+        };
+        let bytes = self.bytes - old.map_or(0, size) + size(value);
+        if *value == Value::Null {
+            if let Some(c) = self.columns.get_mut(column) {
+                self.cells -= usize::from(c.remove(&index).is_some());
+                if c.is_empty() {
+                    self.columns.remove(column);
+                }
+            }
+        } else {
+            let cells = self.cells + usize::from(old.is_none());
+            if cells > 65536 || bytes > 4 * 1024 * 1024 {
+                return Err("q0.data storage limit exceeded".into());
+            }
+            if let Some(c) = self.columns.get_mut(column) {
+                c.insert(index, value.clone());
+            } else {
+                self.columns
+                    .insert(column.clone(), BTreeMap::from([(index, value.clone())]));
+            }
+            self.cells = cells;
+        }
+        self.bytes = bytes;
+        Ok(value.clone())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct VmState {
     pub vars: BTreeMap<String, Value>,
+    pub data: IndexedData,
     pub listeners: BTreeMap<String, Vec<String>>,
     pub imported_libraries: BTreeSet<String>,
     pub public_functions: BTreeMap<String, FunctionSignature>,
@@ -651,6 +706,9 @@ impl Vm {
         report: &mut ExecutionReport,
         host: &mut dyn HostQuery,
     ) -> Result<RunSignal, (usize, String)> {
+        // Definitions in this range share one immutable copy. Calling a function
+        // must never clone all constants and instructions of its source file.
+        let mut definitions = None;
         while self.ip < end {
             if report.instructions_executed >= budget {
                 if report.diagnostics.iter().any(|diagnostic| {
@@ -717,8 +775,12 @@ impl Vm {
                 Opcode::Listen => self.op_listener(chunk, false),
                 Opcode::Unlisten => self.op_listener(chunk, true),
                 Opcode::Import => self.op_import(chunk),
-                Opcode::DefinePublic => self.op_define_function(chunk, Visibility::Public),
-                Opcode::DefinePrivate => self.op_define_function(chunk, Visibility::Private),
+                Opcode::DefinePublic => {
+                    self.op_define_function(chunk, &mut definitions, Visibility::Public)
+                }
+                Opcode::DefinePrivate => {
+                    self.op_define_function(chunk, &mut definitions, Visibility::Private)
+                }
                 Opcode::Pop => self.pop().map(|_| ()),
                 Opcode::Jump => self.op_jump(chunk),
                 Opcode::JumpIfFalse => self.op_jump_if_false(chunk),
@@ -993,6 +1055,7 @@ impl Vm {
         };
         let result = match (name.as_str(), argc) {
             ("sin", 1) => number(0).map(f64::sin),
+            ("atan2", 2) => number(0).zip(number(1)).map(|(y, x)| y.atan2(x)),
             ("cos", 1) => number(0).map(f64::cos),
             ("tan", 1) => number(0).map(f64::tan),
             ("sqrt", 1) => number(0).map(f64::sqrt),
@@ -1040,7 +1103,12 @@ impl Vm {
         let name = self.read_named_constant(chunk)?;
         let argc = self.read_u8(chunk)? as usize;
         let args = self.pop_args(argc)?;
-        match host.query(&name, &args, &self.state.vars) {
+        let result = if name.starts_with("q0data.") {
+            self.state.data.access(&name, &args)
+        } else {
+            host.query(&name, &args, &self.state.vars)
+        };
+        match result {
             Ok(value) => self.push(value),
             Err(message) => {
                 report.diagnostics.push(Diagnostic::new(line, message));
@@ -1171,7 +1239,12 @@ impl Vm {
         Ok(())
     }
 
-    fn op_define_function(&mut self, chunk: &Chunk, visibility: Visibility) -> Result<(), String> {
+    fn op_define_function(
+        &mut self,
+        chunk: &Chunk,
+        definitions: &mut Option<Arc<Chunk>>,
+        visibility: Visibility,
+    ) -> Result<(), String> {
         let name = self.read_named_constant(chunk)?;
         let argc = self.read_u8(chunk)? as usize;
         let mut params = Vec::with_capacity(argc);
@@ -1189,7 +1262,7 @@ impl Vm {
         let function = FunctionBytecode {
             visibility,
             signature: signature.clone(),
-            chunk: chunk.clone(),
+            chunk: Arc::clone(definitions.get_or_insert_with(|| Arc::new(chunk.clone()))),
             entry: self.ip,
             end: body_end,
         };

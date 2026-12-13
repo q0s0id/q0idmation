@@ -836,7 +836,12 @@ pub(crate) fn segmented_enabled<T: Copy + PartialEq>(
     why_off: impl Fn(T) -> Option<&'static str>,
 ) -> bool {
     let height = if crate::touch::ENABLED { 30.0 } else { 22.0 };
-    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let width = width.min(ui.available_width().max(120.0));
+    // Allocate a unique Id + Rect without registering an overlapping hover
+    // widget, so every segment gets a distinct Id (even when multiple
+    // segmented controls share labels like "Modern" or "Classic Flash") and
+    // never has clicks or hovers stolen by the outer box.
+    let (base_id, rect) = ui.allocate_space(vec2(width, height));
     let visuals = ui.visuals().clone();
     ui.painter().rect(
         rect,
@@ -855,7 +860,7 @@ pub(crate) fn segmented_enabled<T: Copy + PartialEq>(
         let off = why_off(*option);
         let response = ui.interact(
             cell,
-            ui.id().with(("segment", index, *label)),
+            base_id.with(("segment", index)),
             if off.is_some() {
                 Sense::hover()
             } else {

@@ -3,12 +3,13 @@
 //! settled; the stage then draws that baked copy. The editor never waits for
 //! it, which a long range or a big liquid would otherwise make it do.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use egui::{Color32, Context, Painter};
-use q0s_format::v2::ProjectV2;
+use q0s_format::v2::{Asset, LibraryItemReference, ProjectV2};
 
 use crate::app::EditorApp;
 use crate::render::StageView;
@@ -36,6 +37,10 @@ impl Request {
 
 struct Built {
     project: ProjectV2,
+    /// Assets created or replaced inside the preview copy; their ids may be
+    /// reused across different preview bakes (for example switching particle
+    /// looks) and must be evicted from `TextureCache` on swap or teardown.
+    synthetic_assets: Vec<u16>,
     physics: Option<crate::physics::Simulation>,
     particles: Option<crate::particles::Simulation>,
 }
@@ -51,6 +56,7 @@ struct Ready {
     request: Request,
     source_revision: u64,
     project: Arc<ProjectV2>,
+    synthetic_assets: Vec<u16>,
     /// Render revision of the copy; never one the real project reaches.
     revision: u64,
     physics: Option<Arc<crate::physics::Simulation>>,
@@ -86,7 +92,9 @@ pub fn update(app: &mut EditorApp, ctx: &Context) {
     let preview = &mut app.session.sim_preview;
     if request.is_empty() {
         preview.cancel_job();
-        preview.ready = None;
+        if let Some(old) = preview.ready.take() {
+            invalidate_synthetic_assets(&mut app.textures, &old.synthetic_assets);
+        }
         return;
     }
     if preview.seen_revision != revision {
@@ -103,14 +111,22 @@ pub fn update(app: &mut EditorApp, ctx: &Context) {
                         Ok(built) => {
                             preview.serial = preview.serial.wrapping_add(1);
                             preview.failure = None;
-                            preview.ready = Some(Ready {
+                            let previous = preview.ready.replace(Ready {
                                 request: job.request,
                                 source_revision: job.source_revision,
                                 project: Arc::new(built.project),
+                                synthetic_assets: built.synthetic_assets.clone(),
                                 revision: (1 << 62) | preview.serial,
                                 physics: built.physics.map(Arc::new),
                                 particles: built.particles.map(Arc::new),
                             });
+                            if let Some(old) = previous {
+                                invalidate_synthetic_assets(
+                                    &mut app.textures,
+                                    &old.synthetic_assets,
+                                );
+                            }
+                            invalidate_synthetic_assets(&mut app.textures, &built.synthetic_assets);
                         }
                         Err(error) if error != "cancelled" => {
                             let part = if job.request.physics.is_some() {
@@ -119,7 +135,12 @@ pub fn update(app: &mut EditorApp, ctx: &Context) {
                                 Part::Particles
                             };
                             preview.failure = Some((part, error));
-                            preview.ready = None;
+                            if let Some(old) = preview.ready.take() {
+                                invalidate_synthetic_assets(
+                                    &mut app.textures,
+                                    &old.synthetic_assets,
+                                );
+                            }
                             app.session.physics.previewing = false;
                             app.session.particles.previewing = false;
                         }
@@ -176,7 +197,21 @@ pub fn update(app: &mut EditorApp, ctx: &Context) {
     }
 }
 
+fn invalidate_synthetic_assets(textures: &mut crate::render::TextureCache, assets: &[u16]) {
+    for &asset_id in assets {
+        textures.invalidate_asset(asset_id);
+    }
+}
+
+fn is_generated_sim_folder(folder: &str) -> bool {
+    folder == crate::sim_bake::PARTICLES_FOLDER
+        || folder.starts_with(&format!("{}/", crate::sim_bake::PARTICLES_FOLDER))
+        || folder == crate::sim_bake::PHYSICS_FOLDER
+        || folder.starts_with(&format!("{}/", crate::sim_bake::PHYSICS_FOLDER))
+}
+
 fn build(mut project: ProjectV2, request: &Request, cancel: &AtomicBool) -> Result<Built, String> {
+    let existing_assets: HashSet<u16> = project.assets.iter().map(Asset::id).collect();
     let physics = match request.physics {
         Some((q0rg_id, options)) => {
             let simulation = crate::physics::simulate_with(&project, q0rg_id, Some(cancel))?;
@@ -194,8 +229,22 @@ fn build(mut project: ProjectV2, request: &Request, cancel: &AtomicBool) -> Resu
         }
         None => None,
     };
+    let synthetic_assets = project
+        .assets
+        .iter()
+        .map(Asset::id)
+        .filter(|id| {
+            !existing_assets.contains(id)
+                || project
+                    .runtime
+                    .library_item_folders
+                    .get(&LibraryItemReference::Asset(*id))
+                    .is_some_and(|folder| is_generated_sim_folder(folder))
+        })
+        .collect();
     Ok(Built {
         project,
+        synthetic_assets,
         physics,
         particles,
     })
@@ -258,4 +307,102 @@ pub fn paint_banner(painter: &Painter, view: &StageView, text: &str, row: usize)
     let backdrop = egui::Rect::from_min_size(at, galley.size()).expand2(egui::vec2(6.0, 3.0));
     painter.rect_filled(backdrop, 4.0, Color32::from_black_alpha(170));
     painter.galley(at, galley, Color32::WHITE);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use q0s_format::particles::{ParticleEmitter, ParticleLook};
+    use q0s_format::v2::{Layer, ProjectMeta, Q0rg, Rgba};
+
+    fn test_project(look: ParticleLook) -> ProjectV2 {
+        let mut emitter = ParticleEmitter::new(1, 1, [200.0, 150.0]);
+        emitter.look = look;
+        emitter.start_frame = 0;
+        emitter.end_frame = 4;
+        let mut project = ProjectV2 {
+            meta: ProjectMeta {
+                name: "preview".into(),
+                fps: 24,
+                stage_width: 400,
+                stage_height: 300,
+                background_color: Rgba {
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                    a: 255,
+                },
+                entry_q0rg_id: 1,
+            },
+            assets: Vec::new(),
+            asset_names: Default::default(),
+            asset_appearances: Default::default(),
+            layer_metadata: Default::default(),
+            audio_clips: Vec::new(),
+            runtime: Default::default(),
+            q0rgs: vec![Q0rg {
+                q0rg_id: 1,
+                name: "Stage".into(),
+                frame_count: 10,
+                script: String::new(),
+                layers: vec![Layer {
+                    layer_id: 1,
+                    timeline_frame_count: None,
+                    name: "art".into(),
+                    explicit_keyframes: vec![0],
+                    placements: Vec::new(),
+                }],
+            }],
+        };
+        project.runtime.particles.emitters.push(emitter);
+        project
+    }
+
+    #[test]
+    fn switching_particle_look_in_preview_evicts_reused_asset_id() {
+        let cancel = AtomicBool::new(false);
+        let request = Request {
+            physics: None,
+            particles: Some((1, None)),
+        };
+        let spark_built =
+            build(test_project(ParticleLook::Spark), &request, &cancel).expect("spark preview");
+        let circle_built =
+            build(test_project(ParticleLook::Circle), &request, &cancel).expect("circle preview");
+
+        let Asset::Vector(spark_vec) = &spark_built.project.assets[0] else {
+            panic!("expected spark vector asset");
+        };
+        let Asset::Vector(circle_vec) = &circle_built.project.assets[0] else {
+            panic!("expected circle vector asset");
+        };
+        assert_eq!(
+            spark_vec.asset_id, circle_vec.asset_id,
+            "preview clones allocate the same first free asset_id"
+        );
+        assert!(spark_built.synthetic_assets.contains(&spark_vec.asset_id));
+        assert!(circle_built.synthetic_assets.contains(&circle_vec.asset_id));
+
+        let mut cache = crate::render::TextureCache::default();
+        let spark_bounds = cache
+            .vector_group_fill_bounds_for_test(spark_vec)
+            .expect("spark mesh cached");
+        assert!(
+            spark_bounds.height() < 4.0,
+            "spark diamond should be flat (height ~3), got {spark_bounds:?}"
+        );
+
+        // Simulating the preview swap in `update`: evicting synthetic assets
+        // must drop the stale spark mesh so Circle builds its own round mesh.
+        invalidate_synthetic_assets(&mut cache, &spark_built.synthetic_assets);
+        invalidate_synthetic_assets(&mut cache, &circle_built.synthetic_assets);
+
+        let circle_bounds = cache
+            .vector_group_fill_bounds_for_test(circle_vec)
+            .expect("circle mesh cached");
+        assert!(
+            circle_bounds.height() > 9.5 && circle_bounds.width() > 9.5,
+            "circle should have full 10x10 bounds after preview swap, got {circle_bounds:?}"
+        );
+    }
 }

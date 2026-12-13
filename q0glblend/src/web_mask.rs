@@ -1858,12 +1858,23 @@ impl Resources {
             self.gradient_u.color_offset.as_ref(),
             &paint.color_transform.offset,
         );
+        if paint.additive {
+            gl.blend_func_separate(glow::ONE, glow::ONE, glow::ONE_MINUS_DST_ALPHA, glow::ONE);
+        }
         gl.draw_elements(
             glow::TRIANGLES,
             mesh.indices.len() as i32,
             glow::UNSIGNED_INT,
             0,
         );
+        if paint.additive {
+            gl.blend_func_separate(
+                glow::ONE,
+                glow::ONE_MINUS_SRC_ALPHA,
+                glow::ONE_MINUS_DST_ALPHA,
+                glow::ONE,
+            );
+        }
     }
 
     unsafe fn remove_gradient_buffers(&mut self, gl: &glow::Context, key: usize) {

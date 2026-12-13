@@ -7,16 +7,20 @@ include!(concat!(env!("OUT_DIR"), "/window_icon.rs"));
 fn main() -> eframe::Result<()> {
     let arguments = std::env::args_os().skip(1).collect::<Vec<_>>();
     let no_vsync = arguments.iter().any(|argument| argument == "--no-vsync");
+    let new_window = arguments.iter().any(|argument| argument == "--new-window");
     let initial_path = arguments
         .into_iter()
-        .find(|argument| argument != "--no-vsync")
+        .find(|argument| argument != "--no-vsync" && argument != "--new-window")
         .map(std::path::PathBuf::from);
-    let external_open_inbox =
+    let external_open_inbox = if new_window {
+        None
+    } else {
         match q0editor::single_instance::claim_or_forward(initial_path.clone()) {
             q0editor::single_instance::LaunchDisposition::Primary(primary) => Some(primary.start()),
             q0editor::single_instance::LaunchDisposition::Forwarded => return Ok(()),
             q0editor::single_instance::LaunchDisposition::Secondary => None,
-        };
+        }
+    };
 
     q0editor::launch::run(Launch {
         initial_path,

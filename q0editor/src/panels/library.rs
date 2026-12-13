@@ -2290,7 +2290,7 @@ fn collect_rows_for_project(
     // FLA projects with thousands of symbols/assets that made Library O(items *
     // placements) every UI frame. Count all targets once instead.
     let (q0rg_uses, asset_uses) = library_use_counts(project);
-    let owners = q0s_format::graphics::vector_owners(project);
+    let owners = crate::graphics::resolve_graphics_owners(project);
     let homes: HashMap<u16, GraphicsHome> = crate::graphics::folders(project, owners.values())
         .into_iter()
         .enumerate()
@@ -2307,7 +2307,7 @@ fn collect_rows_for_project(
         .collect();
     let mut rows = Vec::with_capacity(project.q0rgs.len() + project.assets.len());
     for q0rg in &project.q0rgs {
-        if q0rg.q0rg_id == project.meta.entry_q0rg_id {
+        if q0rg.q0rg_id == project.meta.entry_q0rg_id || crate::graphics::is_group_q0rg(q0rg) {
             continue;
         }
         let uses = q0rg_uses.get(&q0rg.q0rg_id).copied().unwrap_or(0);

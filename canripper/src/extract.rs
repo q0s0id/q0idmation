@@ -267,8 +267,8 @@ fn extract_q0v(media: &q0video::q0v::Q0vFile, output: &Path) -> Result<usize, St
         fs::create_dir_all(&dir).map_err(|error| format!("create frames directory: {error}"))?;
         for (index, _) in media.frames.iter().enumerate() {
             let png = media
-                .frame_png(index)
-                .ok_or_else(|| format!("q0v frame {index} has invalid bounds"))?;
+                .encode_frame_as_png(index)
+                .map_err(|err| format!("extract q0v frame {index}: {err}"))?;
             let path = dir.join(format!("{index:06}.png"));
             fs::write(&path, png).map_err(|error| format!("write {}: {error}", path.display()))?;
             files += 1;
